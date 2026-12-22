@@ -218,11 +218,7 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
             merc(points[i + 1].pos),
         );
         // Not beside an opening bridge, where the points line the boat up.
-        let at_gate = c
-            .params
-            .gates
-            .iter()
-            .any(|g| (b[0] - g[0]).hypot(b[1] - g[1]) < c.params.gate_taper_m);
+        let at_gate = c.params.gates.near(b) < 1.0;
         // Nor where the engine starts or stops.
         let engine = points[i].motoring != points[i + 1].motoring;
         if !at_gate && !engine && (b[0] - a[0]).hypot(b[1] - a[1]) < cable && c.grid.segment_clear_by(a, n, &c.params) {

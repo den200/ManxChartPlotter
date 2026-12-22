@@ -87,6 +87,9 @@ pub struct Grid {
     /// The gates of the locks opened by `locks::open_locks`, each a line
     /// across its chamber, Mercator.
     pub locks: Vec<[[f64; 2]; 2]>,
+    /// The first and last row of a band cut off by [`Grid::split`]; every
+    /// row otherwise.
+    rows: (i64, i64),
 }
 
 /// Cap on held cells: past this the grid coarsens itself rather than eating
@@ -183,7 +186,7 @@ impl Grid {
                     );
                 }
                 let tiles = wanted.into_iter().map(|k| k.then(Tile::new)).collect();
-                return Self { origin: min, res, w, h, tw, th, tiles, gates: Vec::new(), locks: Vec::new() };
+                return Self { origin: min, res, w, h, tw, th, tiles, gates: Vec::new(), locks: Vec::new(), rows: (0, i64::MAX) };
             }
             res *= 1.5;
         }
@@ -218,6 +221,42 @@ impl Grid {
     pub fn close_all(&mut self) {
         for t in self.tiles.iter_mut().flatten() {
             t.blocked.fill(STRICT | LOOSE);
+        }
+    }
+
+    /// Move the tiles into `n` bands of rows, each a grid of its own with the
+    /// same cells, so that as many threads can stamp the same charts at once.
+    /// [`join`](Self::join) puts them back.
+    pub fn split(&mut self, n: usize) -> Vec<Grid> {
+        let held = self.tiles.iter().flatten().count();
+        let share = held.div_ceil(n.max(1)).max(1);
+        let mut bands: Vec<Grid> = Vec::new();
+        let mut taken = usize::MAX;
+        for ty in 0..self.th {
+            let row = (ty * TILE) as i64;
+            if taken >= share {
+                let mut tiles = Vec::new();
+                tiles.resize_with(self.tiles.len(), || None);
+                bands.push(Grid { tiles, gates: Vec::new(), locks: Vec::new(), rows: (row, row), ..*self });
+                taken = 0;
+            }
+            let band = bands.last_mut().unwrap();
+            band.rows.1 = row + TILE as i64 - 1;
+            for i in ty * self.tw..(ty + 1) * self.tw {
+                band.tiles[i] = self.tiles[i].take();
+                taken += band.tiles[i].is_some() as usize;
+            }
+        }
+        bands
+    }
+
+    pub fn join(&mut self, bands: Vec<Grid>) {
+        for band in bands {
+            for (mine, theirs) in self.tiles.iter_mut().zip(band.tiles) {
+                if theirs.is_some() {
+                    *mine = theirs;
+                }
+            }
         }
     }
 
@@ -517,17 +556,61 @@ impl Grid {
                 }
                 let cy0 = (ty * TILE) as i64;
                 let cx0 = (tx * TILE) as i64;
-                for y in y0.max(cy0)..=y1.min(cy0 + TILE as i64 - 1) {
-                    for x in x0.max(cx0)..=x1.min(cx0 + TILE as i64 - 1) {
-                        let c = [
-                            self.origin[0] + (x as f64 + 0.5) * self.res,
-                            self.origin[1] + (y as f64 + 0.5) * self.res,
-                        ];
-                        if point_in_triangle(c, t) {
-                            f(self, x, y);
-                        }
+                self.fill(
+                    t,
+                    [x0.max(cx0), y0.max(cy0), x1.min(cx0 + TILE as i64 - 1), y1.min(cy0 + TILE as i64 - 1)],
+                    &mut f,
+                );
+            }
+        }
+    }
+
+    /// The cells of a block whose centres the triangle covers. A block wholly
+    /// inside or outside it is settled by its corners; one it cuts is
+    /// quartered, down to a few cells asked one by one.
+    fn fill(&mut self, t: [[f64; 2]; 3], [x0, y0, x1, y1]: [i64; 4], f: &mut impl FnMut(&mut Self, i64, i64)) {
+        let centre = |g: &Self, x: i64, y: i64| {
+            [g.origin[0] + (x as f64 + 0.5) * g.res, g.origin[1] + (y as f64 + 0.5) * g.res]
+        };
+        if (x1 - x0).max(y1 - y0) < 6 {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if point_in_triangle(centre(self, x, y), t) {
+                        f(self, x, y);
                     }
                 }
+            }
+            return;
+        }
+        let corners = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| centre(self, x, y));
+        let side = |a: [f64; 2], b: [f64; 2], p: [f64; 2]| {
+            (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+        };
+        let area = side(t[0], t[1], t[2]);
+        // Closer to an edge than rounding can tell (the products run to the
+        // square of the distances), a block is not settled by its corners.
+        let far = t.iter().chain(&corners).map(|p| (p[0] - t[0][0]).abs().max((p[1] - t[0][1]).abs())).fold(1.0, f64::max);
+        let slack = far * far * 1e-12;
+        let mut inside = area != 0.0;
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let d = corners.map(|c| side(a, b, c) * area.signum());
+            if area != 0.0 && d.iter().all(|d| *d < -slack) {
+                return;
+            }
+            inside &= d.iter().all(|d| *d > slack);
+        }
+        if inside {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    f(self, x, y);
+                }
+            }
+            return;
+        }
+        let (mx, my) = ((x0 + x1) / 2, (y0 + y1) / 2);
+        for block in [[x0, y0, mx, my], [mx + 1, y0, x1, my], [x0, my + 1, mx, y1], [mx + 1, my + 1, x1, y1]] {
+            if block[0] <= block[2] && block[1] <= block[3] {
+                self.fill(t, block, f);
             }
         }
     }
@@ -552,6 +635,11 @@ impl Grid {
         b: [f64; 2],
         mut f: impl FnMut(&mut Self, i64, i64),
     ) {
+        // Nothing of it in this band, give or take a row for rounding.
+        let row = |p: [f64; 2]| ((p[1] - self.origin[1]) / self.res).floor() as i64;
+        if row(a).max(row(b)) < self.rows.0 - 1 || row(a).min(row(b)) - 1 > self.rows.1 {
+            return;
+        }
         // Only the part on the grid (plus a cell) is walked: an overview
         // chart's coastline edge can be a hundred kilometres long.
         let lo = [self.origin[0] - self.res, self.origin[1] - self.res];
@@ -654,7 +742,11 @@ impl Grid {
             return !self.is_blocked_loose(x, y);
         }
         !self.is_blocked(x, y)
-            && self.hazard_distance(x, y) >= params.floor_at(self.centre(x, y))
+            && {
+                let d = self.hazard_distance(x, y);
+                // The floor only ever fades down from the hard offing.
+                d >= params.offing_hard_m || d >= params.floor_at(self.centre(x, y))
+            }
     }
 
     /// [`segment_clear`](Self::segment_clear) under a search's rules.
@@ -673,7 +765,7 @@ impl Grid {
             let f = (i as f64 + 0.5) / steps as f64;
             let p = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
             let Some((x, y)) = self.cell_of(p) else { return f64::MAX };
-            let weight = params.multiplier(self.hazard_distance(x, y), params.fade(p)) + self.soft_cost(x, y);
+            let weight = params.weight(self.hazard_distance(x, y), p) + self.soft_cost(x, y);
             cost += weight * length / steps as f64;
             if cost > limit {
                 break;
@@ -861,13 +953,81 @@ pub struct SearchParams {
     pub ends: Vec<[f64; 2]>,
     pub taper_m: f64,
     /// Opening bridges ([`Grid::gates`]): the floor and penalties fade near
-    /// them too, over `gate_taper_m`, so the route can pass the opening.
-    pub gates: Vec<[f64; 2]>,
-    pub gate_taper_m: f64,
+    /// them too, so the route can pass the opening.
+    pub gates: Gates,
     /// Search the loose raster: the coarse pass of a two-level plan. No
     /// offing floor, and diagonal moves may cut a blocked corner — its path
     /// only says which way to go; the route comes from a strict search.
     pub loose: bool,
+}
+
+/// How near `p` is to the nearest of `points`: 0 on it, 1 at `taper` or more.
+fn nearness(points: &[[f64; 2]], taper: f64, p: [f64; 2]) -> f64 {
+    if taper <= 0.0 {
+        return 1.0;
+    }
+    points
+        .iter()
+        .map(|e| ((p[0] - e[0]).hypot(p[1] - e[1]) / taper).min(1.0))
+        .fold(1.0, f64::min)
+}
+
+/// The opening bridges and locks, looked up by place. A search asks how near
+/// they are at every cell it touches, and a coast has hundreds: asking each
+/// of them every time was four fifths of the time a long plan took.
+#[derive(Default)]
+pub struct Gates {
+    points: Vec<[f64; 2]>,
+    taper_m: f64,
+    /// Squares of at least `taper_m` over all the points and one square
+    /// round them, each with the points in it and its eight neighbours.
+    min: [f64; 2],
+    side: f64,
+    w: usize,
+    h: usize,
+    squares: Vec<Vec<u32>>,
+}
+
+impl Gates {
+    pub fn new(points: Vec<[f64; 2]>, taper_m: f64) -> Self {
+        if points.is_empty() || taper_m <= 0.0 {
+            return Self { points, taper_m, ..Self::default() };
+        }
+        let lo = |i: usize| points.iter().map(|p| p[i]).fold(f64::MAX, f64::min);
+        let hi = |i: usize| points.iter().map(|p| p[i]).fold(f64::MIN, f64::max);
+        let (lo, hi) = ([lo(0), lo(1)], [hi(0), hi(1)]);
+        let side = taper_m.max((hi[0] - lo[0]).max(hi[1] - lo[1]) / 500.0);
+        let min = [lo[0] - side, lo[1] - side];
+        let count = |i: usize| ((hi[i] - min[i]) / side) as usize + 2;
+        let (w, h) = (count(0), count(1));
+        let mut squares = vec![Vec::new(); w * h];
+        for (n, p) in points.iter().enumerate() {
+            let (x, y) = (((p[0] - min[0]) / side) as usize, ((p[1] - min[1]) / side) as usize);
+            for sy in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                for sx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
+                    squares[sy * w + sx].push(n as u32);
+                }
+            }
+        }
+        Self { points, taper_m, min, side, w, h, squares }
+    }
+
+    #[cfg(test)]
+    pub fn taper_m(&self) -> f64 {
+        self.taper_m
+    }
+
+    /// 0 at a gate, rising to 1 at the taper's length from the nearest.
+    pub fn near(&self, p: [f64; 2]) -> f64 {
+        let (x, y) = ((p[0] - self.min[0]) / self.side, (p[1] - self.min[1]) / self.side);
+        if self.squares.is_empty() || x < 0.0 || y < 0.0 || x >= self.w as f64 || y >= self.h as f64 {
+            return 1.0;
+        }
+        self.squares[y as usize * self.w + x as usize]
+            .iter()
+            .map(|&n| nearness(&[self.points[n as usize]], self.taper_m, p))
+            .fold(1.0, f64::min)
+    }
 }
 
 impl SearchParams {
@@ -880,30 +1040,29 @@ impl SearchParams {
             offing_soft_m,
             ends: Vec::new(),
             taper_m: 0.0,
-            gates: Vec::new(),
-            gate_taper_m: 0.0,
+            gates: Gates::default(),
             loose: false,
         }
     }
 
-    /// 0 at an endpoint or a gate, rising to 1 at `taper_m` (`gate_taper_m`)
-    /// from it.
+    /// 0 at an endpoint or a gate, rising to 1 at `taper_m` from it
+    /// (or the gates' own taper).
     pub fn fade(&self, p: [f64; 2]) -> f64 {
-        let near = |points: &[[f64; 2]], taper: f64| {
-            if taper <= 0.0 {
-                return 1.0;
-            }
-            points
-                .iter()
-                .map(|e| ((p[0] - e[0]).hypot(p[1] - e[1]) / taper).min(1.0))
-                .fold(1.0, f64::min)
-        };
-        near(&self.ends, self.taper_m).min(near(&self.gates, self.gate_taper_m))
+        nearness(&self.ends, self.taper_m, p).min(self.gates.near(p))
     }
 
     /// The hard offing at a place.
     pub fn floor_at(&self, p: [f64; 2]) -> f64 {
         self.offing_hard_m * self.fade(p)
+    }
+
+    /// [`multiplier`](Self::multiplier) at a place. With sea room there is
+    /// nothing to fade.
+    fn weight(&self, d: f64, p: [f64; 2]) -> f64 {
+        if d >= self.offing_min_m && d >= self.offing_soft_m {
+            return 1.0;
+        }
+        self.multiplier(d, self.fade(p))
     }
 
     /// The cost of a metre of water `d` from the nearest hazard, as a
@@ -925,7 +1084,9 @@ impl SearchParams {
 ///
 /// Costs are step length times a multiplier ≥ 1 (offing discomfort, soft
 /// areas), so plain Euclidean distance stays an admissible heuristic and the
-/// first arrival at the goal is optimal.
+/// first arrival at the goal is optimal. The length of the shortest
+/// eight-way walk is a tighter one, and was tried: no faster on a long coast
+/// passage, and among ways that cost the same it leaves the straight one.
 pub fn find_path(
     grid: &Grid,
     start: (usize, usize),
@@ -1019,8 +1180,7 @@ pub fn find_path(
                 grid.res
             };
             let d = grid.hazard_distance(n.0, n.1);
-            let fade = params.fade(grid.centre(n.0, n.1));
-            let mult = params.multiplier(d, fade) + grid.soft_cost(n.0, n.1);
+            let mult = params.weight(d, grid.centre(n.0, n.1)) + grid.soft_cost(n.0, n.1);
             let tentative = g_here + (step * mult) as f32;
             let ni = index(n);
             if tentative < g_score.get(n.0, n.1) {
@@ -1163,6 +1323,83 @@ mod tests {
 
     fn params() -> SearchParams {
         SearchParams::fixed(150.0, 400.0)
+    }
+
+    /// The lookup answers what measuring to every gate would, everywhere:
+    /// on them, between them, at the taper's edge and far outside.
+    #[test]
+    fn gates_looked_up_by_place_are_as_near_as_measured_one_by_one() {
+        let mut seed = 7u64;
+        let mut next = |span: f64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64 * span
+        };
+        for (count, span) in [(1, 1.0), (40, 5_000.0), (300, 400_000.0)] {
+            let points: Vec<[f64; 2]> = (0..count).map(|_| [1e6 + next(span), 7e6 + next(span)]).collect();
+            let gates = Gates::new(points.clone(), 600.0);
+            for i in 0..4_000 {
+                let g = points[i % count];
+                let p = match i % 2 {
+                    0 => [g[0] + next(1_600.0) - 800.0, g[1] + next(1_600.0) - 800.0],
+                    _ => [1e6 + next(span * 1.4) - span * 0.2, 7e6 + next(span * 1.4) - span * 0.2],
+                };
+                assert_eq!(gates.near(p), nearness(&points, 600.0, p), "{p:?}");
+            }
+            assert_eq!(gates.near(points[0]), 0.0);
+        }
+        assert_eq!(Gates::default().near([0.0, 0.0]), 1.0);
+    }
+
+    /// Bands stamped apart and joined are the grid stamped whole, and a
+    /// triangle's cells are those whose centres it covers plus those its
+    /// edges touch: slivers, giants reaching far off the grid, and corners
+    /// exactly on cell centres.
+    #[test]
+    fn stamping_in_bands_and_blocks_changes_no_cell() {
+        let mut seed = 11u64;
+        let mut next = |lo: f64, hi: f64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            lo + (seed >> 33) as f64 / (1u64 << 31) as f64 * (hi - lo)
+        };
+        let blank = || Grid::new([0.0, 0.0], [10_000.0, 15_000.0], 50.0);
+        for round in 0..60 {
+            let t: Vec<[[f64; 2]; 3]> = (0..3)
+                .map(|i| {
+                    let reach = [15_000.0, 200_000.0, 900.0][(round + i) % 3];
+                    let c = [next(0.0, 10_000.0), next(0.0, 15_000.0)];
+                    [(); 3].map(|_| {
+                        let p = [c[0] + next(-reach, reach), c[1] + next(-reach, reach)];
+                        if round % 4 == 0 { p.map(|v| (v / 50.0).floor() * 50.0 + 25.0) } else { p }
+                    })
+                })
+                .collect();
+            let stamp = |g: &mut Grid| {
+                g.stamp_triangle(t[0], true);
+                g.clear_triangle(t[1]);
+                g.stamp_triangle(t[2], round % 2 == 0);
+            };
+            let mut whole = blank();
+            stamp(&mut whole);
+            let mut banded = blank();
+            let mut bands = banded.split(3);
+            assert_eq!(bands.len(), 3);
+            bands.iter_mut().for_each(stamp);
+            banded.join(bands);
+            for y in 0..whole.h {
+                for x in 0..whole.w {
+                    let ((a, i), (b, j)) = (whole.at(x, y).unwrap(), banded.at(x, y).unwrap());
+                    assert_eq!((a.blocked[i], a.soft[i]), (b.blocked[j], b.soft[j]), "{x},{y} of {t:?}");
+                }
+            }
+            // Against the plain definition, cell by cell.
+            let mut one = blank();
+            one.stamp_triangle(t[0], true);
+            for y in 0..one.h {
+                for x in 0..one.w {
+                    assert_eq!(one.is_blocked_loose(x, y), point_in_triangle(one.centre(x, y), t[0]), "{x},{y} of {:?}", t[0]);
+                }
+            }
+        }
     }
 
     /// A square island in the middle, as two triangles.
@@ -1376,8 +1613,7 @@ mod tests {
         grid.finalize();
         assert!(grid.component(west, false).get(east.0, east.1), "the carved opening joins the water");
         let mut p = params();
-        p.gates = grid.gates.clone();
-        p.gate_taper_m = 400.0;
+        p.gates = Gates::new(grid.gates.clone(), 400.0);
         find_path(&grid, west, east, &p).expect("through the opening");
         // And without the fade, the offing alone closes it again.
         assert!(find_path(&grid, west, east, &params()).is_err());
@@ -1483,8 +1719,7 @@ mod tests {
             offing_soft_m: 900.0,
             ends: vec![a, b],
             taper_m: 1_850.0,
-            gates: Vec::new(),
-            gate_taper_m: 0.0,
+            gates: Gates::default(),
             loose: false,
         };
         let path = find_path(&grid, start, goal, &params).expect("out through the entrance");
@@ -1518,8 +1753,7 @@ mod tests {
             offing_soft_m: 900.0,
             ends: vec![a, b],
             taper_m: 1_850.0,
-            gates: Vec::new(),
-            gate_taper_m: 0.0,
+            gates: Gates::default(),
             loose: false,
         };
         let path = find_path(&grid, grid.cell_of(a).unwrap(), grid.cell_of(b).unwrap(), &params)

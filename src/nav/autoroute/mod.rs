@@ -378,8 +378,7 @@ pub fn corridor(
             offing_soft_m: safety.offing_soft_nm * nm,
             ends: vec![a, b],
             taper_m: reach,
-            gates: coarse.gates.clone(),
-            gate_taper_m: GATE_TAPER_NM * nm,
+            gates: grid::Gates::new(coarse.gates.clone(), GATE_TAPER_NM * nm),
             loose: true,
         };
         let way = match grid::find_path(&coarse, cs, cg, &way_params) {
@@ -562,8 +561,7 @@ fn fine_route(
         offing_soft_m: safety.offing_soft_nm * nm,
         ends: vec![a_free, b_free],
         taper_m: reach,
-        gates: fine.gates.clone(),
-        gate_taper_m: GATE_TAPER_NM * nm,
+        gates: grid::Gates::new(fine.gates.clone(), GATE_TAPER_NM * nm),
         loose: false,
     };
 
@@ -770,11 +768,28 @@ fn stamp_hazards(grid: &mut Grid, sources: &[ChartSource<'_>], safety: &SafetyCo
     grid.close_all();
     let mut ordered: Vec<&ChartSource> = sources.iter().collect();
     ordered.sort_by(|x, y| y.info.native_scale.cmp(&x.info.native_scale));
-    let mut gates = Vec::new();
-    let mut lock_gates = Vec::new();
-    for source in &ordered {
-        stamp_chart(grid, source, safety, &mut gates, &mut lock_gates);
-    }
+    // Each thread stamps every chart on its own band of rows. All of them
+    // collect the same gates.
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let mut bands = grid.split(threads);
+    let stamped: Vec<_> = std::thread::scope(|scope| {
+        let ordered = &ordered;
+        let work: Vec<_> = bands
+            .iter_mut()
+            .map(|band| {
+                scope.spawn(move || {
+                    let (mut gates, mut lock_gates) = (Vec::new(), Vec::new());
+                    for source in ordered {
+                        stamp_chart(band, source, safety, &mut gates, &mut lock_gates);
+                    }
+                    (gates, lock_gates)
+                })
+            })
+            .collect();
+        work.into_iter().map(|w| w.join().expect("a stamping thread")).collect()
+    });
+    grid.join(bands);
+    let (gates, lock_gates) = stamped.into_iter().next().unwrap_or_default();
     // Opening bridges last, over every chart: the spans either side of an
     // opening (and a finer chart's piers and fenders) are stamped over the
     // cells it shares with them, and a 30 m opening is a single cell. Carved
@@ -1609,7 +1624,7 @@ mod tests {
         assert!(close(c.params.offing_min_m, 0.2 * nm), "{}", c.params.offing_min_m);
         assert!(close(c.params.offing_soft_m, 0.5 * nm), "{}", c.params.offing_soft_m);
         assert!(close(c.params.taper_m, nm), "the offing fades over a mile: {}", c.params.taper_m);
-        assert!(close(c.params.gate_taper_m, 0.2 * nm), "{}", c.params.gate_taper_m);
+        assert!(close(c.params.gates.taper_m(), 0.2 * nm), "{}", c.params.gates.taper_m());
         assert_eq!(c.params.ends, vec![a, b]);
         assert!(!c.params.loose);
         assert!(close(c.grid.res, 50.0 * k), "{}", c.grid.res);
