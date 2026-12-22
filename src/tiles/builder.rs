@@ -1732,7 +1732,23 @@ impl<'a> TileBuilder<'a> {
                 Some(e) => e,
                 None => continue,
             };
-            let resolved = match engine.resolve_feature(feature, GeometryType::Area) {
+            // UDWHAZ03 asks the same of an area wreck or obstruction as of a
+            // point one: is it surrounded by safe water? Judged at its centre,
+            // which need not be in this tile, so that every tile it reaches
+            // into draws it alike.
+            let danger_ctx = matches!(feature.type_code, 86 | 153 | 159).then(|| {
+                crate::s52::DepthAreaIndex::around(
+                    feature,
+                    &chart.features,
+                    chart.header.ref_lat,
+                    chart.header.ref_lon,
+                )
+            });
+            let resolved = match engine.resolve_feature_ctx(
+                feature,
+                GeometryType::Area,
+                danger_ctx.as_ref().unwrap_or(crate::s52::CsContext::EMPTY),
+            ) {
                 Some(r) => r,
                 None => {
                     self.log_skip(info, feature_index, feature, "no-lup-or-display-category");

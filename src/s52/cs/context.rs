@@ -193,6 +193,20 @@ impl DepthAreaIndex {
         self.areas.is_empty()
     }
 
+    /// The surroundings of one feature among its chart's `features`, without
+    /// an index of the rest.
+    pub fn around(
+        feature: &crate::senc::Feature,
+        features: &[crate::senc::Feature],
+        ref_lat: f64,
+        ref_lon: f64,
+    ) -> CsContext {
+        match feature_position(feature) {
+            Some(p) => Self::build_near(features, ref_lat, ref_lon, Some((p, p))).context_at(p),
+            None => CsContext::default(),
+        }
+    }
+
     /// The depth areas containing `point` (global Mercator metres).
     pub fn context_at(&self, point: [f64; 2]) -> CsContext {
         let mut area_drval1 = Vec::new();
@@ -472,6 +486,7 @@ mod tests {
             };
         }
         assert_eq!(index.context_for(&obstruction).area_drval1, [10.0]);
+        assert_eq!(DepthAreaIndex::around(&obstruction, &features, REF_LAT, REF_LON).area_drval1, [10.0]);
 
         // A feature with no geometry has no surroundings.
         let mut bare = obstruction.clone();

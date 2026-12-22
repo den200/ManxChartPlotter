@@ -2115,6 +2115,10 @@ impl RenderState {
         match result {
             Ok((catalog, keys, decryptor)) => {
                 let found = catalog.charts.len();
+                let unread = match catalog.unreadable.as_slice() {
+                    [] => String::new(),
+                    bad => format!(" — {} could not be read: {}", bad.len(), bad.join(", ")),
+                };
                 log::info!("chart folder {}: {found} cells", dir.display());
                 let view = keep_view.then(|| self.camera.clone());
                 self.set_chart_root(dir.clone());
@@ -2125,7 +2129,7 @@ impl RenderState {
                 if let Some(ref mut ui) = self.ui {
                     ui.charts.loading = false;
                     ui.charts.chosen = dir.display().to_string();
-                    ui.charts.status = format!("{found} cells loaded");
+                    ui.charts.status = format!("{found} cells loaded{unread}");
                 }
                 self.refresh_installed();
                 // Only a folder that actually loaded is worth coming back to

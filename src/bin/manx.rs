@@ -2115,6 +2115,15 @@ impl App {
     fn load_single_chart(&mut self, path: PathBuf) {
         println!("Loading chart: {}", path.display());
 
+        // A free S-57 cell needs no key and no decryption.
+        if path.extension().is_some_and(|e| e == "000") {
+            match CachedDecryptor::open("license").s57_senc(&path) {
+                Ok(senc) => self.show_single_chart(senc),
+                Err(e) => eprintln!("Failed to read {}: {e}", path.display()),
+            }
+            return;
+        }
+
         // Find keys directory
         let chart_dir = path.parent().unwrap_or(&path);
         let mut keys = KeyStore::new();
@@ -2162,7 +2171,11 @@ impl App {
             }
         };
 
-        // Parse SENC
+        self.show_single_chart(senc_bytes);
+    }
+
+    /// Parse a chart and put it on screen.
+    fn show_single_chart(&mut self, senc_bytes: Vec<u8>) {
         let chart = match ChartData::parse(senc_bytes) {
             Ok(c) => {
                 println!("{}", c.summary());

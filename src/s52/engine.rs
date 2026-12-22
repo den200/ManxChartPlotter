@@ -318,7 +318,7 @@ impl S52Engine {
         const OBSTRN: u16 = 86;
         const UWTROC: u16 = 153;
         const WRECKS: u16 = 159;
-        let may_be_isolated_danger = geom_type == GeometryType::Point
+        let may_be_isolated_danger = geom_type != GeometryType::Line
             && matches!(feature.type_code, OBSTRN | UWTROC | WRECKS)
             && !ctx.is_empty();
         if category_hidden && !may_be_isolated_danger {
@@ -1034,6 +1034,17 @@ mod tests {
         // The same display does promote a rock in deep water.
         let resolved = base.resolve_feature_ctx(&rock(5.0), GeometryType::Point, &water(20.0));
         assert_eq!(s52(&resolved), ["SY(ISODGR51)"]);
+
+        // And an area obstruction as much as a point one: UDWHAZ03 is called
+        // before OBSTRN04 asks what shape the object is.
+        let foul = |valsou: f64| {
+            feature(86, ObjectClass::Obstruction, FeatureType::Area, &[("VALSOU", AttributeValue::Float(valsou))])
+        };
+        let shown = |valsou, around: f64| base.resolve_feature_ctx(&foul(valsou), GeometryType::Area, &water(around));
+        let danger = shown(5.0, 20.0);
+        assert!(s52(&danger).contains(&"SY(ISODGR51)".to_string()), "{:?}", s52(&danger));
+        assert_eq!(danger.unwrap().category, DisplayCategory::Displaybase);
+        assert!(shown(5.0, 2.0).is_none(), "shallow all round: no isolated danger");
 
         // NEWOBJ is STANDARD, so the Standard display draws its SYMINS as is.
         let standard = engine_showing(true, false);
