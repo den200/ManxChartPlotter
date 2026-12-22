@@ -30,6 +30,10 @@ use super::polar::Polar;
 /// that is how every forecast, polar and sailor speaks. TWS in knots.
 pub trait WindField {
     fn wind(&self, pos_merc: [f64; 2], time_ms: i64) -> (Bam, f64);
+    /// The gust there and then, knots, where the forecast has one.
+    fn gust(&self, _pos_merc: [f64; 2], _time_ms: i64) -> Option<f64> {
+        None
+    }
 }
 
 /// Water movement, m/s as (east, north) components — the same §8.5 rule as
@@ -61,19 +65,54 @@ impl WaveField for ConstantWaves {
     }
 }
 
-/// §7.5's hard limits at one place and time: wind over `max_tws_kt` or a sea
-/// over `max_wave_m` is a wall, not a cost. Absent wave data means no wall —
-/// the global models cannot see sheltered water, and inventing a sea there
-/// would forbid exactly the passages that have none.
+/// The weather limit broken at a place and time, with what is forecast there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LimitBroken {
+    Wind { kt: f64, max: f64 },
+    Gust { kt: f64, max: f64 },
+    Waves { m: f64, max: f64 },
+}
+
+impl std::fmt::Display for LimitBroken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Rounded up, so a value just over never reads as equal to its limit.
+        match *self {
+            LimitBroken::Wind { kt, max } => write!(f, "wind {:.0} kn, your limit is {max:.0}", kt.ceil()),
+            LimitBroken::Gust { kt, max } => write!(f, "gusts {:.0} kn, your limit is {max:.0}", kt.ceil()),
+            LimitBroken::Waves { m, max } => {
+                write!(f, "waves {:.1} m, your limit is {max:.1}", (m * 10.0).ceil() / 10.0)
+            }
+        }
+    }
+}
+
+/// §7.5's hard limits at one place and time: wind over `max_tws_kt`, gusts
+/// over `max_gust_kt` or a sea over `max_wave_m` is a wall, not a cost.
+/// Absent wave data means no wall — the global models cannot see sheltered
+/// water, and inventing a sea there would forbid exactly the passages that
+/// have none.
+pub(crate) fn limit_broken(
+    input: &IsochroneInput<'_>,
+    pos: [f64; 2],
+    time_ms: i64,
+) -> Option<LimitBroken> {
+    let c = input.config;
+    let (_, kt) = input.wind.wind(pos, time_ms);
+    if kt > c.max_tws_kt {
+        return Some(LimitBroken::Wind { kt, max: c.max_tws_kt });
+    }
+    if let Some(kt) = input.wind.gust(pos, time_ms).filter(|g| *g > c.max_gust_kt) {
+        return Some(LimitBroken::Gust { kt, max: c.max_gust_kt });
+    }
+    input
+        .waves
+        .and_then(|w| w.wave_height_m(pos, time_ms))
+        .filter(|m| *m > c.max_wave_m)
+        .map(|m| LimitBroken::Waves { m, max: c.max_wave_m })
+}
+
 fn conditions_ok(input: &IsochroneInput<'_>, pos: [f64; 2], time_ms: i64) -> bool {
-    let (_, tws) = input.wind.wind(pos, time_ms);
-    if tws > input.config.max_tws_kt {
-        return false;
-    }
-    match input.waves.and_then(|w| w.wave_height_m(pos, time_ms)) {
-        Some(hs) => hs <= input.config.max_wave_m,
-        None => true,
-    }
+    limit_broken(input, pos, time_ms).is_none()
 }
 
 /// The same limits *along* a segment, walked at about two miles of ground.
@@ -426,15 +465,12 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
         for &pi in &frontier {
             let parent = arena[pi as usize];
             let (wind_from, tws) = input.wind.wind(parent.pos, parent.time_ms);
-            if tws > cfg.max_tws_kt {
-                continue; // §7.5 hard weather limit: do not sail out of here
+            if !conditions_ok(input, parent.pos, parent.time_ms) {
+                continue; // §7.5 hard weather limits: do not sail out of here
             }
             let hs = input
                 .waves
                 .and_then(|w| w.wave_height_m(parent.pos, parent.time_ms));
-            if hs.map(|h| h > cfg.max_wave_m).unwrap_or(false) {
-                continue; // §7.5 again: seas over the limit are a wall
-            }
             let wave_f = wave_speed_factor(hs, cfg.wave_penalty_coef);
             let current_ms = input
                 .current

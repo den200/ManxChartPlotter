@@ -67,7 +67,21 @@ pub fn window(
                 ui.label(RichText::new("engine").weak());
                 edited |= crate::render::ui::stepper(ui, &mut boat.motor_kt, 0.5, 0.0..=30.0, 1, " kn");
                 ui.label(
-                    RichText::new("Cruising speed under engine. Zero means never motor.").weak(),
+                    RichText::new("Zero: used only in a calm or narrow water, at 4 kn.").weak(),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("weather").weak());
+                for c in crate::nav::Comfort::ALL {
+                    edited |= ui.selectable_value(&mut boat.comfort, c, c.label()).changed();
+                }
+                let l = boat.comfort.limits(boat.loa_m);
+                ui.label(
+                    RichText::new(format!(
+                        "Up to {:.0} kn, gusts {:.0} kn, waves {:.1} m",
+                        l.wind_kt, l.gust_kt, l.wave_m
+                    ))
+                    .weak(),
                 );
             });
             if edited {
@@ -77,8 +91,8 @@ pub fn window(
             }
             ui.label(
                 RichText::new(
-                    "Draft and air draft feed the route planners' safety margins. \
-                     Zero means \"use the cautious default\".",
+                    "Routes keep to the depth, bridges and weather set here. \
+                     Anything left at zero is estimated from the boat's length.",
                 )
                 .small()
                 .weak(),

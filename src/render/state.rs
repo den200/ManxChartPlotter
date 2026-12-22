@@ -7400,18 +7400,13 @@ impl RenderState {
     }
 
     /// The routers' safety envelope, from the boat's own numbers where the
-    /// user has entered them; the cautious defaults where not.
-    fn safety_from_boat(&self) -> crate::nav::autoroute::SafetyConfig {
-        let mut s = crate::nav::autoroute::SafetyConfig::default();
-        if let Some(ref ui) = self.ui {
-            if ui.boat.draft_m > 0.0 {
-                s.draft_m = ui.boat.draft_m;
-            }
-            if ui.boat.air_draft_m > 0.0 {
-                s.air_draft_m = ui.boat.air_draft_m;
-            }
-        }
-        s
+    /// user has entered them, and a note naming those assumed.
+    fn safety_from_boat(&self) -> (crate::nav::autoroute::SafetyConfig, Option<String>) {
+        let (loa, draft, air) = self
+            .ui
+            .as_ref()
+            .map_or((0.0, 0.0, 0.0), |u| (u.boat.loa_m, u.boat.draft_m, u.boat.air_draft_m));
+        crate::nav::autoroute::SafetyConfig::for_boat(loa, draft, air)
     }
 
     /// The menu bar's two fields, resolved and dispatched: an empty start
@@ -7486,7 +7481,7 @@ impl RenderState {
             }
             return;
         };
-        let (hours, polar_path, use_waves, use_currents, motor_kt) = self
+        let (hours, polar_path, use_waves, use_currents, motor_kt, limits) = self
             .ui
             .as_ref()
             .map(|u| {
@@ -7496,13 +7491,17 @@ impl RenderState {
                     u.weather.use_waves,
                     u.weather.use_currents,
                     u.boat.motor_kt,
+                    u.boat.comfort.limits(u.boat.loa_m),
                 )
             })
-            .unwrap_or((48, String::new(), true, true, 0.0));
+            .unwrap_or((48, String::new(), true, true, 0.0, crate::nav::Comfort::default().limits(0.0)));
         // The engine joins the plan where sailing crawls — only if the boat
         // has one worth using.
         let config = crate::nav::RoutingConfig {
             motor_speed_kt: (motor_kt > 0.0).then_some(motor_kt),
+            max_tws_kt: limits.wind_kt,
+            max_gust_kt: limits.gust_kt,
+            max_wave_m: limits.wave_m,
             ..Default::default()
         };
         if let Some(ref mut ui) = self.ui {
@@ -7510,7 +7509,7 @@ impl RenderState {
             ui.weather.planned = None;
             ui.weather.status = "starting…".into();
         }
-        let safety = self.safety_from_boat();
+        let (safety, assumed) = self.safety_from_boat();
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -7559,7 +7558,10 @@ impl RenderState {
             if crate::nav::isochrone::plan_cancelled(generation) {
                 return;
             }
-            let _ = tx.send(match result {
+            let _ = tx.send(match result.map(|mut p| {
+                p.warnings.extend(assumed);
+                p
+            }) {
                 Ok(p) => RouteNetEvent::WxPlanned {
                     summary: format!(
                         "{}: arrival {}{}",
@@ -7590,7 +7592,7 @@ impl RenderState {
             ui.weather.planned = None;
             ui.weather.status = "planning…".into();
         }
-        let safety = self.safety_from_boat();
+        let (safety, assumed) = self.safety_from_boat();
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -7606,6 +7608,7 @@ impl RenderState {
             }
             let _ = tx.send(match result {
                 Ok(mut p) => {
+                    p.warnings.extend(assumed);
                     p.route.name = name;
                     let nm: f64 = p.route.legs.iter().map(|l| l.distance_nm).sum();
                     RouteNetEvent::WxPlanned {

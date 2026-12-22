@@ -159,6 +159,7 @@ pub struct RoutingConfig {
     pub arrival_radius_nm: f64,
     pub reroute_margin: f64,
     pub max_tws_kt: f64,
+    pub max_gust_kt: f64,
     pub max_wave_m: f64,
     /// Waves slow a boat; the polar does not know it. The heuristic —
     /// stw × 1/(1 + c·Hs²) — is the standard quadratic drag guess, not
@@ -177,8 +178,57 @@ pub struct RoutingConfig {
     pub motor_threshold_kt: f64,
 }
 
+/// How much weather the crew will go out in: one choice instead of three
+/// numbers. No authority publishes operating limits for a cruising yacht;
+/// these are Manx's own, chosen on the careful side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Comfort {
+    Cautious,
+    #[default]
+    Normal,
+    Tough,
+}
+
+/// The weather a route may not pass through.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeatherLimits {
+    pub wind_kt: f64,
+    pub gust_kt: f64,
+    pub wave_m: f64,
+}
+
+impl Comfort {
+    pub const ALL: [Comfort; 3] = [Comfort::Cautious, Comfort::Normal, Comfort::Tough];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Comfort::Cautious => "Cautious",
+            Comfort::Normal => "Normal",
+            Comfort::Tough => "Tough",
+        }
+    }
+
+    /// The limits for a boat `loa_m` long (zero: not known, taken as 10 m).
+    /// A smaller boat is stopped by a smaller sea, so waves go by length, up
+    /// to a ceiling that no length raises.
+    pub fn limits(self, loa_m: f64) -> WeatherLimits {
+        let loa = if loa_m > 0.0 { loa_m } else { 10.0 };
+        let (wind_kt, per_metre, ceiling) = match self {
+            Comfort::Cautious => (20.0, 0.20, 2.5),
+            Comfort::Normal => (25.0, 0.25, 3.0),
+            Comfort::Tough => (30.0, 0.35, 4.0),
+        };
+        WeatherLimits {
+            wind_kt,
+            gust_kt: wind_kt + 10.0,
+            wave_m: (loa * per_metre).min(ceiling),
+        }
+    }
+}
+
 impl Default for RoutingConfig {
     fn default() -> Self {
+        let limits = Comfort::default().limits(0.0);
         Self {
             dt_coastal_s: 3600,
             dt_offshore_s: 10800,
@@ -191,8 +241,9 @@ impl Default for RoutingConfig {
             n_sectors: 256,
             arrival_radius_nm: 0.1,
             reroute_margin: 0.02,
-            max_tws_kt: 35.0,
-            max_wave_m: 4.0,
+            max_tws_kt: limits.wind_kt,
+            max_gust_kt: limits.gust_kt,
+            max_wave_m: limits.wave_m,
             wave_penalty_coef: 0.03,
             offing_min_nm: 0.2,
             simplify_tolerance_nm: 0.1,
@@ -331,6 +382,23 @@ pub(crate) fn rhumb(a: LatLon, b: LatLon) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each step up allows more of everything; a longer boat takes a bigger
+    /// sea, up to its ceiling; no length means the 10 m boat of the built-in
+    /// polar.
+    #[test]
+    fn weather_limits_grow_with_the_choice_and_the_boat() {
+        for loa in [0.0, 6.0, 10.0, 15.0, 30.0] {
+            for w in Comfort::ALL.windows(2) {
+                let (a, b) = (w[0].limits(loa), w[1].limits(loa));
+                assert!(a.wind_kt < b.wind_kt && a.gust_kt < b.gust_kt && a.wave_m < b.wave_m);
+            }
+        }
+        let normal = |loa| Comfort::Normal.limits(loa).wave_m;
+        assert!(normal(8.0) < normal(12.0));
+        assert_eq!(normal(12.0), normal(30.0));
+        assert_eq!(normal(0.0), normal(10.0));
+    }
 
     fn set_of(points: &[(&str, f64, f64)]) -> (WaypointSet, Vec<Uuid>) {
         let mut set = WaypointSet::default();

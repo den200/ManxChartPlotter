@@ -76,6 +76,30 @@ impl Default for SafetyConfig {
 }
 
 impl SafetyConfig {
+    /// The envelope for a boat as the Boat window knows her, zero meaning
+    /// "not entered". What is missing is assumed from her length, never less
+    /// than the defaults, and said: the second value names each assumption.
+    pub fn for_boat(loa_m: f64, draft_m: f64, air_draft_m: f64) -> (Self, Option<String>) {
+        let mut s = Self::default();
+        let mut assumed = Vec::new();
+        if draft_m > 0.0 {
+            s.draft_m = draft_m;
+        } else {
+            s.draft_m = s.draft_m.max(0.2 * loa_m);
+            assumed.push(format!("draft {:.1} m", s.draft_m));
+        }
+        if air_draft_m > 0.0 {
+            s.air_draft_m = air_draft_m;
+        } else {
+            // A tall rig for the length, and the antennas on top of it.
+            s.air_draft_m = s.air_draft_m.max(1.6 * loa_m + 1.5);
+            assumed.push(format!("mast height {:.0} m above water", s.air_draft_m));
+        }
+        let note = (!assumed.is_empty())
+            .then(|| format!("assumed {} — enter your own under Boat", assumed.join(" and ")));
+        (s, note)
+    }
+
     /// The depth that divides water into safe and not: §6.1's
     /// `draft + squat + UKC − tide_height`, with tide entered as the least
     /// height the passage window guarantees.
@@ -284,6 +308,27 @@ mod tests {
 
     fn cfg() -> SafetyConfig {
         SafetyConfig::default() // contour 2.5 m
+    }
+
+    /// Numbers entered are used as they are and nothing is said; missing ones
+    /// are never assumed smaller than the defaults, grow with the boat, and
+    /// are named.
+    #[test]
+    fn a_boats_missing_numbers_are_assumed_large_and_said() {
+        let (s, note) = SafetyConfig::for_boat(10.0, 1.4, 14.5);
+        assert_eq!((s.draft_m, s.air_draft_m, note), (1.4, 14.5, None));
+
+        let (s, note) = SafetyConfig::for_boat(0.0, 0.0, 0.0);
+        let d = SafetyConfig::default();
+        assert_eq!((s.draft_m, s.air_draft_m), (d.draft_m, d.air_draft_m));
+        let note = note.unwrap();
+        assert!(note.contains("draft 2.0 m") && note.contains("mast height 20 m"), "{note}");
+
+        let (s, note) = SafetyConfig::for_boat(15.0, 2.2, 0.0);
+        assert_eq!(s.draft_m, 2.2);
+        assert!((s.air_draft_m - 25.5).abs() < 1e-9);
+        assert!(!note.unwrap().contains("draft 2.2"));
+        assert!((SafetyConfig::for_boat(15.0, 0.0, 20.0).0.draft_m - 3.0).abs() < 1e-9);
     }
 
     #[test]

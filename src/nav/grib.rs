@@ -423,6 +423,11 @@ impl WindField for GribForecast {
         let from_deg = (-u).atan2(-v).to_degrees();
         (deg_to_bam(from_deg), tws_kt)
     }
+
+    fn gust(&self, pos_merc: [f64; 2], time_ms: i64) -> Option<f64> {
+        let (lat, lon) = Projection::to_wgs84(pos_merc[0], pos_merc[1]);
+        self.gust_kt(lat, lon, time_ms)
+    }
 }
 
 /// The NOMADS filter URL for one step of the GFS wave model. Same runs, same

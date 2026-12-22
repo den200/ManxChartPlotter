@@ -450,9 +450,12 @@ pub struct BoatView {
     pub beam_m: f64,
     pub draft_m: f64,
     pub air_draft_m: f64,
-    /// Engine cruising speed, knots. Zero: a sailing boat that does not
-    /// motor, and the planner never offers it.
+    /// Engine cruising speed, knots. Zero: not entered — open water is
+    /// planned under sail only, and 4 kn is assumed in a calm or in narrow
+    /// water with no room to tack.
     pub motor_kt: f64,
+    /// The weather she is taken out in: the sail planner's limits.
+    pub comfort: crate::nav::Comfort,
     // Live state below.
     #[serde(skip)]
     pub open: bool,
@@ -478,6 +481,7 @@ impl Default for BoatView {
             draft_m: 0.0,
             air_draft_m: 0.0,
             motor_kt: 0.0,
+            comfort: Default::default(),
             open: false,
             search: String::new(),
             country: "DEN".into(),
