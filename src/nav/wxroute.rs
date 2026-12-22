@@ -231,8 +231,11 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
     {
         warnings.push(autoroute::CAUTION_AREA_NOTE.into());
     }
+    let sailed: Vec<[f64; 2]> = points.iter().map(|p| merc(p.pos)).collect();
+    if let Some(w) = autoroute::cable_warning(&c.cables, &sailed) {
+        warnings.insert(0, w);
+    }
     if let Ok(out) = std::env::var("MANX_ROUTE_DEBUG") {
-        let sailed: Vec<[f64; 2]> = points.iter().map(|p| merc(p.pos)).collect();
         c.grid
             .debug_png(&sailed, std::path::Path::new(&format!("{out}.sailed.png")), 1600);
     }
@@ -642,6 +645,7 @@ pub fn find_corridor(
     finish: LatLon,
     safety: &SafetyConfig,
     progress: &mut impl FnMut(String),
+    under_cables: &mut Option<autoroute::CableWay>,
 ) -> Result<autoroute::Corridor, String> {
     // Before any chart is read: the box between the ends would be the world.
     if autoroute::crosses_date_line(start, finish) {
@@ -658,7 +662,14 @@ pub fn find_corridor(
         }
         let (found, unread) = with_chart_sources(chart_dir, start, finish, factor, |sources| {
             progress(format!("finding safe water across {} chart(s)", sources.len()));
-            autoroute::corridor(sources, start, finish, safety, factor)
+            let found = autoroute::corridor(sources, start, finish, safety, factor);
+            use autoroute::PlanError::{Disconnected, Unreachable};
+            if under_cables.is_none() && matches!(found, Ok(_) | Err(Unreachable | Disconnected)) {
+                let nm = found.as_ref().ok().map(|c| c.nm());
+                *under_cables =
+                    autoroute::way_under_cables(sources, start, finish, safety, factor, nm);
+            }
+            found
         })?;
         match found {
             Ok(mut c) => {
@@ -685,6 +696,16 @@ pub fn find_corridor(
     ))
 }
 
+/// The offer of a way under cables of unknown height, in words.
+pub fn cable_way_text(way: &autoroute::CableWay) -> String {
+    format!(
+        "There is a {:.0} NM way under an overhead cable near {}. The chart does not give its \
+         height, so it was not used.",
+        way.nm,
+        crate::nav::pointfx::place_label(way.at.lat, way.at.lon)
+    )
+}
+
 /// The motor route from a chart directory: the corridor itself, as a route.
 pub fn motor_plan_from_chart_dir(
     chart_dir: &std::path::Path,
@@ -692,8 +713,9 @@ pub fn motor_plan_from_chart_dir(
     finish: LatLon,
     safety: &SafetyConfig,
     mut progress: impl FnMut(String),
+    under_cables: &mut Option<autoroute::CableWay>,
 ) -> Result<autoroute::Planned, String> {
-    let corridor = find_corridor(chart_dir, start, finish, safety, &mut progress)?;
+    let corridor = find_corridor(chart_dir, start, finish, safety, &mut progress, under_cables)?;
     Ok(autoroute::route_from_corridor(&corridor, start, finish))
 }
 
@@ -719,11 +741,12 @@ pub fn plan_from_chart_dir(
     use_currents: bool,
     name: &str,
     mut progress: impl FnMut(String),
+    under_cables: &mut Option<autoroute::CableWay>,
 ) -> Result<WxPlanned, String> {
     let polar = Polar::parse(polar_text).map_err(|e| e.to_string())?;
 
     progress("loading charts".into());
-    let corridor = find_corridor(chart_dir, start, finish, safety, &mut progress)?;
+    let corridor = find_corridor(chart_dir, start, finish, safety, &mut progress, under_cables)?;
     let corridor_ll: Vec<LatLon> = corridor.points.iter().map(|p| to_latlon(*p)).collect();
     let area = super::grib::GeoBox::around(&corridor_ll, 0.75);
 
@@ -965,6 +988,7 @@ mod tests {
             finish: to_latlon(pts[1]),
             points: pts,
             warnings: Vec::new(),
+            cables: Vec::new(),
         }
     }
 
@@ -1144,6 +1168,7 @@ mod tests {
             finish: to_latlon(*pts.last().unwrap()),
             points: pts,
             warnings: Vec::new(),
+            cables: Vec::new(),
         }
     }
 

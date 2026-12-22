@@ -72,6 +72,8 @@ pub enum UiAction {
     WeatherAt { lat: f64, lon: f64 },
     /// Put away the card about the last plan.
     PlanDismiss,
+    /// Plan the way under a cable of unknown height that the card offers.
+    PlanUnderCable,
     /// Sign in to the chart shop and list what the account owns.
     ShopSignIn {
         email: String,
@@ -398,6 +400,19 @@ pub struct WeatherView {
     /// it: follow it, look at it, or throw it away.
     #[serde(skip)]
     pub planned: Option<PlannedView>,
+    /// A way under a cable of unknown height, offered beside the answer.
+    #[serde(skip)]
+    pub cable_way: Option<CableWayOffer>,
+}
+
+/// The passage to plan again, this time under cables of unknown height.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CableWayOffer {
+    pub text: String,
+    pub from: crate::geo::LatLon,
+    pub to: crate::geo::LatLon,
+    pub name: String,
+    pub sail: bool,
 }
 
 /// A finished passage plan, as the card under the chart shows it.
@@ -433,6 +448,7 @@ impl Default for WeatherView {
             busy: false,
             status: String::new(),
             planned: None,
+            cable_way: None,
         }
     }
 }

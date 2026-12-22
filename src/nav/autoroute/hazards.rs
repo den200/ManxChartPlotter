@@ -55,6 +55,10 @@ pub struct SafetyConfig {
     /// passage can meet. Zero — chart datum, roughly LAT — is the safe
     /// default; a positive value credits water the tide guarantees.
     pub tide_height_min_m: f64,
+    /// Let the route pass under overhead cables and pipes whose height the
+    /// chart does not give. Never on its own: only for the one plan where
+    /// the skipper asked to see that way.
+    pub allow_unknown_overhead: bool,
 }
 
 impl Default for SafetyConfig {
@@ -71,6 +75,7 @@ impl Default for SafetyConfig {
             fine_res_m: 10.0,
             unsare_navigable: false,
             tide_height_min_m: 0.0,
+            allow_unknown_overhead: false,
         }
     }
 }
@@ -173,6 +178,21 @@ pub fn is_gate(feature: &Feature, safety: &SafetyConfig) -> bool {
         && classify(feature, safety) == Some(Severity::Soft)
 }
 
+/// The height the chart gives an overhead cable, pipe or conveyor. A power
+/// line gives a *safe* clearance (VERCSA), which allows for the arc and is
+/// the one to respect; without it, the physical clearance.
+fn overhead_clearance(feature: &Feature) -> Option<f64> {
+    feature
+        .attribute_float("VERCSA")
+        .or_else(|| feature.attribute_float("VERCLR"))
+}
+
+/// An overhead cable, pipe or conveyor the chart gives no height for.
+pub fn is_unknown_overhead(feature: &Feature) -> bool {
+    matches!(s57_code_to_acronym(feature.type_code), "CBLOHD" | "PIPOHD" | "CONVYR")
+        && overhead_clearance(feature).is_none()
+}
+
 /// Classify one feature against the boat. `None` means the router does not
 /// care about it at all.
 ///
@@ -270,16 +290,13 @@ pub fn classify(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
             }
         }
         // Overhead cables, pipes and conveyors: what goes for a fixed bridge
-        // goes for these. A power line gives a *safe* clearance (VERCSA),
-        // which allows for the arc and is the one to respect; without it,
-        // the physical clearance. Neither stated: do not sail under it.
-        "CBLOHD" | "PIPOHD" | "CONVYR" => {
-            let clearance = feature
-                .attribute_float("VERCSA")
-                .or_else(|| feature.attribute_float("VERCLR"));
-            let fits = clearance.is_some_and(|c| safety.air_draft_m + AIR_MARGIN_M <= c);
-            (!fits).then_some(Severity::Hard)
-        }
+        // goes for these. No height stated: do not sail under it, unless the
+        // skipper asked for that way.
+        "CBLOHD" | "PIPOHD" | "CONVYR" => match overhead_clearance(feature) {
+            Some(c) => (safety.air_draft_m + AIR_MARGIN_M > c).then_some(Severity::Hard),
+            None if safety.allow_unknown_overhead => Some(Severity::Soft),
+            None => Some(Severity::Hard),
+        },
         _ => None,
     }
 }
@@ -543,6 +560,23 @@ mod tests {
         assert_eq!(of("LNDMRK", &[("CATLMK", int(19))]), Some(Severity::Hard));
         assert_eq!(of("LNDMRK", &[("CATLMK", AttributeValue::String("17,19".into()))]), Some(Severity::Hard));
         assert_eq!(of("LNDMRK", &[("CATLMK", int(17))]), None);
+    }
+
+    /// A cable of unknown height opens only when asked for, and then never one
+    /// whose height is known and too low.
+    #[test]
+    fn a_cable_of_unknown_height_opens_only_when_asked() {
+        let asked = SafetyConfig { allow_unknown_overhead: true, ..cfg() };
+        for class in ["CBLOHD", "PIPOHD", "CONVYR"] {
+            let unknown = feature(class, &[]);
+            assert!(is_unknown_overhead(&unknown));
+            assert_eq!(classify(&unknown, &cfg()), Some(Severity::Hard));
+            assert_eq!(classify(&unknown, &asked), Some(Severity::Soft));
+            let low = feature(class, &[("VERCLR", AttributeValue::Float(15.0))]);
+            assert!(!is_unknown_overhead(&low));
+            assert_eq!(classify(&low, &asked), Some(Severity::Hard));
+        }
+        assert_eq!(classify(&feature("BRIDGE", &[]), &asked), Some(Severity::Hard));
     }
 
     /// COLREG rule 10(e) lets a crossing vessel through a separation zone.

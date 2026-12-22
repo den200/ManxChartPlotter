@@ -114,6 +114,119 @@ pub struct Corridor {
     pub start: LatLon,
     pub finish: LatLon,
     pub warnings: Vec<String>,
+    /// Overhead cables of unknown height the corridor was let under, as
+    /// Mercator segments. Empty unless the skipper asked for that way.
+    pub cables: Vec<[[f64; 2]; 2]>,
+}
+
+/// A way the route did not take, because it goes under an overhead cable
+/// whose height the chart does not give.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CableWay {
+    pub nm: f64,
+    /// The first such cable on it.
+    pub at: LatLon,
+}
+
+/// Every overhead cable of unknown height, as Mercator segments.
+fn unknown_cables(sources: &[ChartSource<'_>]) -> Vec<[[f64; 2]; 2]> {
+    let mut out = Vec::new();
+    for s in sources {
+        let (rx, ry) = crate::tiles::latlon_to_mercator(s.info.ref_lat, s.info.ref_lon);
+        for f in s.data.features.iter().filter(|f| hazards::is_unknown_overhead(f)) {
+            if let Some(g) = &f.line_geometry {
+                for ring in g.resolve(&s.data.edge_table) {
+                    out.extend(ring.windows(2).map(|w| {
+                        [w[0], w[1]].map(|p| [rx + p[0] as f64, ry + p[1] as f64])
+                    }));
+                }
+            }
+            if let Some(g) = &f.area_geometry {
+                g.for_each_triangle_global(s.info.ref_lat, s.info.ref_lon, |t| {
+                    out.extend([[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]);
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Where a way (Mercator) passes under `cables`, in the order met. Places
+/// closer than 200 m are one: a line has several wires, and an area two edges.
+fn cable_crossings(cables: &[[[f64; 2]; 2]], points: &[[f64; 2]]) -> Vec<LatLon> {
+    let mut out: Vec<LatLon> = Vec::new();
+    for w in points.windows(2) {
+        let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+        let mut on_leg: Vec<f64> = cables
+            .iter()
+            .filter_map(|[p, q]| {
+                let e = [q[0] - p[0], q[1] - p[1]];
+                let det = d[0] * e[1] - d[1] * e[0];
+                let r = [p[0] - w[0][0], p[1] - w[0][1]];
+                let t = (r[0] * e[1] - r[1] * e[0]) / det;
+                let u = (r[0] * d[1] - r[1] * d[0]) / det;
+                ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
+            })
+            .collect();
+        on_leg.sort_by(f64::total_cmp);
+        for t in on_leg {
+            let (lat, lon) = Projection::to_wgs84(w[0][0] + d[0] * t, w[0][1] + d[1] * t);
+            let at = LatLon::new(lat, lon);
+            if out.last().is_none_or(|l| crate::geo::distance_m(*l, at) > 200.0) {
+                out.push(at);
+            }
+        }
+    }
+    out
+}
+
+/// What to say of a way that passes under `cables`, if it does.
+pub fn cable_warning(cables: &[[[f64; 2]; 2]], points: &[[f64; 2]]) -> Option<String> {
+    let at = cable_crossings(cables, points);
+    let places: Vec<String> =
+        at.iter().map(|p| crate::nav::pointfx::place_label(p.lat, p.lon)).collect();
+    (!places.is_empty()).then(|| {
+        format!(
+            "THIS ROUTE GOES UNDER {} OF UNKNOWN HEIGHT, near {} — the chart does not say if \
+             your mast fits. Find out the height before you go",
+            if places.len() == 1 { "AN OVERHEAD CABLE" } else { "OVERHEAD CABLES" },
+            places.join(" and near ")
+        )
+    })
+}
+
+/// The way there under cables of unknown height, if it is worth telling the
+/// skipper about: at least a tenth and a mile shorter than the route found
+/// (`found_nm`), or the only one there is.
+pub fn way_under_cables(
+    sources: &[ChartSource<'_>],
+    start: LatLon,
+    finish: LatLon,
+    safety: &SafetyConfig,
+    margin_factor: f64,
+    found_nm: Option<f64>,
+) -> Option<CableWay> {
+    let worth = |nm: f64| found_nm.is_none_or(|f| nm <= 0.9 * f && nm <= f - 1.0);
+    // Nothing is shorter than the straight line, so most passages end here.
+    if safety.allow_unknown_overhead
+        || !worth(crate::geo::distance_m(start, finish) / METRES_PER_NM)
+        || unknown_cables(sources).is_empty()
+    {
+        return None;
+    }
+    let asked = SafetyConfig { allow_unknown_overhead: true, ..*safety };
+    let c = corridor(sources, start, finish, &asked, margin_factor).ok()?;
+    let nm = c.nm();
+    let at = *cable_crossings(&c.cables, &c.points).first()?;
+    worth(nm).then_some(CableWay { nm, at })
+}
+
+impl Corridor {
+    /// Its length over the ground.
+    pub fn nm(&self) -> f64 {
+        self.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>()
+            / (METRES_PER_NM * self.k)
+    }
 }
 
 /// Said when a route crosses an area the chart asks care in.
@@ -250,6 +363,11 @@ pub fn corridor(
                     start: start_at,
                     finish: finish_at,
                     warnings,
+                    cables: if safety.allow_unknown_overhead {
+                        unknown_cables(sources)
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
             Err(FineError::Plan(e)) => return Err(e),
@@ -500,7 +618,10 @@ pub fn plan_in_box(
 /// The corridor as an ordinary route: its vertices as waypoints, named for
 /// what they are. `start` and `finish` are the requested ends, for the name.
 pub fn route_from_corridor(corridor: &Corridor, start: LatLon, finish: LatLon) -> Planned {
-    let warnings = corridor.warnings.clone();
+    let mut warnings = corridor.warnings.clone();
+    if let Some(w) = cable_warning(&corridor.cables, &corridor.points) {
+        warnings.insert(0, w);
+    }
     let points: Vec<LatLon> = corridor
         .points
         .iter()
@@ -1070,6 +1191,60 @@ mod tests {
         assert_eq!(distinct.len(), texts.len(), "each failure reads differently");
     }
 
+    /// A sea 60 km wide and split by land, with one 1 km passage through it
+    /// under a cable; `round` leaves open water past the land's north end.
+    fn cable_sound(attrs: &[(&str, AttributeValue)], round: bool) -> TestChart {
+        let top = if round { 20_000.0 } else { 40_000.0 };
+        let sea = [-10_000.0, -40_000.0, 30_000.0, 40_000.0];
+        let r = |x0, y0, x1, y1| rect(at(x0, y0), at(x1, y1));
+        Sea::new()
+            .covered(r(sea[0], sea[1], sea[2], sea[3]))
+            .area("DEPARE", &[("DRVAL1", AttributeValue::Float(20.0))], r(sea[0], sea[1], sea[2], sea[3]))
+            .land(r(9_000.0, -40_000.0, 11_000.0, -500.0))
+            .land(r(9_000.0, 500.0, 11_000.0, top))
+            .line("CBLOHD", attrs, &[at(10_000.0, -600.0), at(10_000.0, 600.0)])
+            .chart(r(sea[0], sea[1], sea[2], sea[3]))
+    }
+
+    /// The Cape Cod Canal: a cable of unknown height hangs over the short
+    /// way. It is never taken unasked, but the skipper is told of it, how
+    /// long it is and where; asked for, it is taken, and says what it does.
+    #[test]
+    fn a_way_under_a_cable_of_unknown_height_is_offered_never_taken() {
+        let (a, _) = end(at(0.0, 0.0));
+        let (b, _) = end(at(20_000.0, 0.0));
+        let cable = at(10_000.0, 0.0);
+        let s = safety();
+        let asked = SafetyConfig { allow_unknown_overhead: true, ..s };
+
+        let chart = cable_sound(&[], true);
+        let src = [chart.source()];
+        let found = corridor(&src, a, b, &s, 2.5).expect("the way round");
+        assert!(cable_crossings(&unknown_cables(&src), &found.points).is_empty());
+        assert!(found.nm() > 12.0, "{} NM", found.nm());
+
+        let straight = crate::geo::distance_m(a, b) / METRES_PER_NM;
+        let way = way_under_cables(&src, a, b, &s, 2.5, Some(found.nm())).expect("offered");
+        assert!((way.nm - straight).abs() < 0.03 * straight, "{} NM", way.nm);
+        assert!(crate::geo::distance_m(way.at, latlon(cable)) < 700.0);
+
+        let taken = corridor(&src, a, b, &asked, 2.5).unwrap();
+        let said = route_from_corridor(&taken, a, b).warnings;
+        assert!(said[0].contains("UNKNOWN HEIGHT"), "{said:?}");
+        // The ordinary route has nothing to say about it.
+        assert!(!route_from_corridor(&found, a, b).warnings.iter().any(|w| w.contains("CABLE")));
+
+        // The only way there is: offered with no route to compare it with.
+        let shut = cable_sound(&[], false);
+        let src = [shut.source()];
+        assert!(corridor(&src, a, b, &s, 1.0).is_err());
+        assert!(way_under_cables(&src, a, b, &s, 1.0, None).is_some());
+
+        // A cable known to be too low is not offered at all.
+        let low = cable_sound(&[("VERCLR", AttributeValue::Float(10.0))], true);
+        assert_eq!(way_under_cables(&[low.source()], a, b, &s, 2.5, Some(found.nm())), None);
+    }
+
     /// Fiji lies on both sides of 180°: Taveuni to Suva is a hundred miles,
     /// not once round the world.
     #[test]
@@ -1112,6 +1287,7 @@ mod tests {
             start: latlon(points[0]),
             finish: latlon(points[3]),
             warnings: vec!["a note".into()],
+            cables: Vec::new(),
         };
         let planned = route_from_corridor(&corridor, latlon(points[0]), latlon(points[3]));
         let names: Vec<&str> = planned.waypoints.iter().map(|w| w.name.as_str()).collect();

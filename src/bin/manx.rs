@@ -1383,6 +1383,7 @@ fn weather_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), hours: u32) 
     let depart = chrono::Utc::now();
     // The same function the app's Sail button runs, so the command line
     // reproduces exactly what a user saw.
+    let mut under_cables = None;
     let planned = match wxroute::plan_from_chart_dir(
         std::path::Path::new(dir_path),
         start,
@@ -1397,13 +1398,20 @@ fn weather_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), hours: u32) 
         true,
         &format!("Wx {:.2},{:.2} to {:.2},{:.2}", a.0, a.1, b.0, b.1),
         |msg| println!("  {msg}"),
+        &mut under_cables,
     ) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("No route: {e}");
+            if let Some(w) = &under_cables {
+                eprintln!("{}", manx::nav::wxroute::cable_way_text(w));
+            }
             std::process::exit(1);
         }
     };
+    if let Some(w) = &under_cables {
+        println!("  note: {}", manx::nav::wxroute::cable_way_text(w));
+    }
     for w in &planned.warnings {
         println!("  note: {w}");
     }
@@ -1448,19 +1456,27 @@ fn auto_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), draft: Option<f
         safety.draft_m
     );
     // The same function the app's Motor button runs.
+    let mut under_cables = None;
     let planned = match manx::nav::wxroute::motor_plan_from_chart_dir(
         std::path::Path::new(dir_path),
         start,
         finish,
         &safety,
         |msg| println!("  {msg}"),
+        &mut under_cables,
     ) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("No route: {e}");
+            if let Some(w) = &under_cables {
+                eprintln!("{}", manx::nav::wxroute::cable_way_text(w));
+            }
             std::process::exit(1);
         }
     };
+    if let Some(w) = &under_cables {
+        println!("  note: {}", manx::nav::wxroute::cable_way_text(w));
+    }
     for w in &planned.warnings {
         println!("  note: {w}");
     }

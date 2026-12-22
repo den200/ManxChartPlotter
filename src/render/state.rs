@@ -355,6 +355,9 @@ pub(crate) enum RouteNetEvent {
         summary: String,
     },
     WxFailed(String),
+    /// Sent before either of those: there is a way under a cable of unknown
+    /// height, which the skipper may ask to see.
+    CableWay(crate::render::ui::CableWayOffer),
     WxProgress(String),
     /// An ORC certificate search finished.
     OrcResults(Vec<crate::nav::orc::OrcHit>),
@@ -374,6 +377,24 @@ pub(crate) enum RouteNetEvent {
     /// it arrives even if the worker panicked — which is what keeps a busy
     /// flag from sticking on for the rest of the session.
     JobDone,
+}
+
+impl RouteNetEvent {
+    fn cable_way(
+        way: &crate::nav::autoroute::CableWay,
+        from: crate::geo::LatLon,
+        to: crate::geo::LatLon,
+        name: &str,
+        sail: bool,
+    ) -> Self {
+        Self::CableWay(crate::render::ui::CableWayOffer {
+            text: crate::nav::wxroute::cable_way_text(way),
+            from,
+            to,
+            name: name.to_string(),
+            sail,
+        })
+    }
 }
 
 /// Sends [`RouteNetEvent::JobDone`] when a worker thread ends, on every path
@@ -3344,7 +3365,7 @@ impl RenderState {
                         Some((r.name.clone(), a, b))
                     });
                     match endpoints {
-                        Some((name, a, b)) => self.spawn_wx_plan(a, b, format!("{name} (wx)")),
+                        Some((name, a, b)) => self.spawn_wx_plan(a, b, format!("{name} (wx)"), false),
                         None => {
                             if let Some(ref mut ui) = self.ui {
                                 ui.weather.status = "that route has no endpoints".into();
@@ -3452,9 +3473,21 @@ impl RenderState {
                 crate::render::ui::UiAction::PlanDismiss => {
                     if let Some(ref mut ui) = self.ui {
                         ui.weather.planned = None;
+                        ui.weather.cable_way = None;
                         ui.weather.status.clear();
                     }
                     self.needs_redraw = true;
+                }
+                crate::render::ui::UiAction::PlanUnderCable => {
+                    if let Some(w) = self.ui.as_mut().and_then(|ui| ui.weather.cable_way.take()) {
+                        // Named for what it is, wherever the route is listed.
+                        let name = format!("{} (UNDER CABLE)", w.name);
+                        if w.sail {
+                            self.spawn_wx_plan(w.from, w.to, name, true);
+                        } else {
+                            self.spawn_motor_plan(w.from, w.to, name, true);
+                        }
+                    }
                 }
                 crate::render::ui::UiAction::Zoom { factor } => {
                     let (w, h) = (self.camera.viewport_width, self.camera.viewport_height);
@@ -7435,9 +7468,9 @@ impl RenderState {
                     crate::nav::pointfx::place_label(b.lat, b.lon),
                 );
                 if sail {
-                    self.spawn_wx_plan(a, b, name);
+                    self.spawn_wx_plan(a, b, name, false);
                 } else {
-                    self.spawn_motor_plan(a, b, name);
+                    self.spawn_motor_plan(a, b, name, false);
                 }
                 // The window has done its job, and it sits where the route
                 // is about to be drawn: the card under the chart takes over.
@@ -7472,7 +7505,13 @@ impl RenderState {
 
     /// Weather-route between two positions on a worker thread, with the
     /// forecast, polar and sea-state settings the Routes window holds.
-    fn spawn_wx_plan(&mut self, a: crate::geo::LatLon, b: crate::geo::LatLon, name: String) {
+    fn spawn_wx_plan(
+        &mut self,
+        a: crate::geo::LatLon,
+        b: crate::geo::LatLon,
+        name: String,
+        under_cables: bool,
+    ) {
         self.ensure_route_store();
         self.save_settings();
         let Some(dir) = self.chart_root.clone() else {
@@ -7507,9 +7546,11 @@ impl RenderState {
         if let Some(ref mut ui) = self.ui {
             ui.weather.busy = true;
             ui.weather.planned = None;
+            ui.weather.cable_way = None;
             ui.weather.status = "starting…".into();
         }
-        let (safety, assumed) = self.safety_from_boat();
+        let (mut safety, assumed) = self.safety_from_boat();
+        safety.allow_unknown_overhead = under_cables;
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -7534,6 +7575,7 @@ impl RenderState {
                 }
             };
             let progress_tx = tx.clone();
+            let mut cable_way = None;
             let result = crate::nav::wxroute::plan_from_chart_dir(
                 &dir,
                 a,
@@ -7552,11 +7594,15 @@ impl RenderState {
                         let _ = progress_tx.send(RouteNetEvent::WxProgress(msg));
                     }
                 },
+                &mut cable_way,
             );
             // A cancelled plan says nothing more: the UI has moved on, and
             // may already be waiting on the next one.
             if crate::nav::isochrone::plan_cancelled(generation) {
                 return;
+            }
+            if let Some(way) = &cable_way {
+                let _ = tx.send(RouteNetEvent::cable_way(way, a, b, &name, true));
             }
             let _ = tx.send(match result.map(|mut p| {
                 p.warnings.extend(assumed);
@@ -7579,7 +7625,13 @@ impl RenderState {
 
     /// The shortest safe route between two positions — the M3 grid router on
     /// a worker thread, same charts, no weather. What you steer under engine.
-    fn spawn_motor_plan(&mut self, a: crate::geo::LatLon, b: crate::geo::LatLon, name: String) {
+    fn spawn_motor_plan(
+        &mut self,
+        a: crate::geo::LatLon,
+        b: crate::geo::LatLon,
+        name: String,
+        under_cables: bool,
+    ) {
         self.ensure_route_store();
         let Some(dir) = self.chart_root.clone() else {
             if let Some(ref mut ui) = self.ui {
@@ -7590,21 +7642,27 @@ impl RenderState {
         if let Some(ref mut ui) = self.ui {
             ui.weather.busy = true;
             ui.weather.planned = None;
+            ui.weather.cable_way = None;
             ui.weather.status = "planning…".into();
         }
-        let (safety, assumed) = self.safety_from_boat();
+        let (mut safety, assumed) = self.safety_from_boat();
+        safety.allow_unknown_overhead = under_cables;
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
             let generation = crate::nav::isochrone::begin_cancellable();
             let progress_tx = tx.clone();
+            let mut cable_way = None;
             let result = crate::nav::wxroute::motor_plan_from_chart_dir(&dir, a, b, &safety, |msg| {
                 if !crate::nav::isochrone::plan_cancelled(generation) {
                     let _ = progress_tx.send(RouteNetEvent::WxProgress(msg));
                 }
-            });
+            }, &mut cable_way);
             if crate::nav::isochrone::plan_cancelled(generation) {
                 return;
+            }
+            if let Some(way) = &cable_way {
+                let _ = tx.send(RouteNetEvent::cable_way(way, a, b, &name, false));
             }
             let _ = tx.send(match result {
                 Ok(mut p) => {
@@ -7771,6 +7829,11 @@ impl RenderState {
                             format!("{} boat(s) found", hits.len())
                         };
                         ui.boat.results = hits;
+                    }
+                }
+                RouteNetEvent::CableWay(offer) => {
+                    if let Some(ref mut ui) = self.ui {
+                        ui.weather.cable_way = Some(offer);
                     }
                 }
                 RouteNetEvent::WxFailed(msg) => {

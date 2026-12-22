@@ -720,6 +720,16 @@ fn plan_card(ctx: &Context, weather: &mut crate::render::ui::WeatherView, action
                         actions.push(UiAction::PlanDismiss);
                     }
                 }
+                if let Some(way) = weather.cable_way.as_ref().filter(|_| !weather.busy) {
+                    ui.add(egui::Label::new(&way.text).wrap());
+                    if ui
+                        .button("Show that way")
+                        .on_hover_text("Plan it and draw it on the chart, with a warning")
+                        .clicked()
+                    {
+                        actions.push(UiAction::PlanUnderCable);
+                    }
+                }
             });
         });
         ui.add_space(4.0);
