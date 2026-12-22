@@ -771,7 +771,7 @@ pub fn routing_options(
         })
         .weak(),
     );
-    ui.label(RichText::new("Wind: the middle of up to seven weather models, then checked against each").weak());
+    ui.label(RichText::new("Wind: the best local model for two days, then the middle of them all; checked against each").weak());
 }
 
 /// What a press on the chart hit of the route being drawn.

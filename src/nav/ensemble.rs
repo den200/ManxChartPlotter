@@ -1,19 +1,13 @@
 //! Wind for a passage from every free model that covers it.
 //!
-//! One model is one opinion. The point forecast ([`super::pointfx`]) already
-//! asks seven and shows how far they agree; this asks the same seven for the
-//! water a passage crosses. The router plans on their median — each hour, at
-//! each point — and the finished route is then timed on every model by
-//! itself, so the skipper hears when they disagree.
-//!
-//! Which model is best depends on where one sails, and Open-Meteo's
-//! "seamless" models settle that: each is its weather service's finest local
-//! model where it has one (DMI's 2 km for the North Sea and the Baltic, the
-//! Met Office's for Britain, NOAA's for America …) and its global one
-//! elsewhere. A model that does not cover the whole passage is left out.
+//! The router plans on the wind the point forecast ([`super::pointfx`])
+//! shows: the best local model for the first two days, and past its reach the
+//! median of all of them, each hour, at each point. The finished route is
+//! then timed on every model by itself, so the skipper hears when they
+//! disagree. A model that does not cover the whole passage is left out.
 
 use super::grib::{GeoBox, GribForecast};
-use super::pointfx::{mean_bearing, median, series, time_series, MODELS};
+use super::pointfx::{leader_name, local_leads, mean_bearing, median, series, time_series, BEST_LOCAL, MODELS};
 
 /// Spacing asked for, degrees, and the points per axis at least and at most.
 /// 64 places keep a plan a small part of the free service's daily allowance.
@@ -24,8 +18,8 @@ const AXIS: (usize, usize) = (3, 8);
 const KEEP_S: u64 = 3600;
 
 pub struct Ensemble {
-    /// The median of the models: what to plan on.
-    pub median: GribForecast,
+    /// What to plan on: the best local model, then the median.
+    pub plan: GribForecast,
     /// Each model by itself, as far ahead as it reaches.
     pub members: Vec<(&'static str, GribForecast)>,
 }
@@ -40,7 +34,7 @@ fn url(lats: &[f64], lons: &[f64], hours_ahead: u32) -> String {
     format!(
         "https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}\
          &hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m&wind_speed_unit=kn\
-         &timeformat=unixtime&timezone=UTC&cell_selection=sea&forecast_days={days}&models={}",
+         &timeformat=unixtime&timezone=UTC&cell_selection=sea&forecast_days={days}&models={},{BEST_LOCAL}",
         list(|p| p.0),
         list(|p| p.1),
         MODELS.map(|(id, _)| id).join(",")
@@ -57,6 +51,7 @@ impl Ensemble {
         };
         let (lats, lons) = (axis(area.south, area.north), axis(area.west, area.east));
         let url = url(&lats, &lons, hours_ahead);
+        let now = chrono::Utc::now().timestamp_millis();
 
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         url.hash(&mut hash);
@@ -66,7 +61,7 @@ impl Ensemble {
             .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() < KEEP_S));
         if fresh {
             if let Some(e) =
-                std::fs::read_to_string(&kept).ok().and_then(|t| Self::from_json(&t, &lats, &lons).ok())
+                std::fs::read_to_string(&kept).ok().and_then(|t| Self::from_json(&t, &lats, &lons, now).ok())
             {
                 return Ok(e);
             }
@@ -84,13 +79,13 @@ impl Ensemble {
             .body_mut()
             .read_to_string()
             .map_err(|e| e.to_string())?;
-        let e = Self::from_json(&text, &lats, &lons)?;
+        let e = Self::from_json(&text, &lats, &lons, now)?;
         let _ = std::fs::create_dir_all(cache_dir).and_then(|_| std::fs::write(&kept, &text));
-        log::info!("ensemble: {}, {}×{} places", e.median.label, lats.len(), lons.len());
+        log::info!("ensemble: {}, {}×{} places", e.plan.label, lats.len(), lons.len());
         Ok(e)
     }
 
-    fn from_json(text: &str, lats: &[f64], lons: &[f64]) -> Result<Self, String> {
+    fn from_json(text: &str, lats: &[f64], lons: &[f64], now_ms: i64) -> Result<Self, String> {
         let root: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("forecast answer unreadable: {e}"))?;
         if let Some(reason) = root.get("reason").and_then(|r| r.as_str()) {
@@ -110,27 +105,27 @@ impl Ensemble {
 
         // Per model and hour: speed, direction and gust at every place.
         type Hour = Vec<[f32; 3]>;
-        let mut models: Vec<(&'static str, Vec<Hour>)> = Vec::new();
-        for (id, name) in MODELS {
+        // As far as a model answers everywhere on the passage.
+        let answers = |id: &str| -> Vec<Hour> {
             let get = |what: &str| -> Vec<Vec<Option<f32>>> {
                 hourly.iter().map(|h| series(h, &format!("{what}_{id}"), n)).collect()
             };
             let (speed, dir, gust) = (get("wind_speed_10m"), get("wind_direction_10m"), get("wind_gusts_10m"));
-            // As far as it answers everywhere on the passage.
-            let hours: Vec<Hour> = (0..n)
+            (0..n)
                 .map_while(|t| {
                     (0..cells)
                         .map(|c| Some([speed[c][t]?, dir[c][t]?, gust[c][t].unwrap_or(f32::NAN)]))
                         .collect()
                 })
-                .collect();
-            if !hours.is_empty() {
-                models.push((name, hours));
-            }
-        }
+                .collect()
+        };
+        let models: Vec<(&'static str, Vec<Hour>)> =
+            MODELS.iter().map(|(id, name)| (*name, answers(id))).filter(|m| !m.1.is_empty()).collect();
+        let best: Vec<Hour> =
+            answers(BEST_LOCAL).into_iter().zip(&times).take_while(|(_, t)| local_leads(**t, now_ms)).map(|b| b.0).collect();
         let reach = models.iter().map(|m| m.1.len()).max().ok_or("no weather model covers the passage")?;
 
-        let middle: Vec<Hour> = (0..reach)
+        let mut wind: Vec<Hour> = (0..reach)
             .map(|t| {
                 (0..cells)
                     .map(|c| {
@@ -147,19 +142,33 @@ impl Ensemble {
                     .collect()
             })
             .collect();
+        for (hour, best) in wind.iter_mut().zip(&best) {
+            for (w, b) in hour.iter_mut().zip(best) {
+                *w = [b[0], b[1], if b[2].is_nan() { w[2] } else { b[2] }];
+            }
+        }
         let field = |label: String, hours: &[Hour]| {
             GribForecast::from_winds(label, times[..hours.len()].to_vec(), lats.to_vec(), lons.to_vec(), hours)
         };
         let names: Vec<&str> = models.iter().map(|m| m.0).collect();
+        let label = if best.is_empty() {
+            format!("Open-Meteo, median of {}", names.join(", "))
+        } else {
+            // The same model all over the passage, or it goes by no name.
+            let speeds = |hours: &[Hour]| -> Vec<Option<f32>> { hours.iter().flatten().map(|w| Some(w[0])).collect() };
+            let of: Vec<_> = models.iter().map(|m| (m.0, speeds(&m.1))).collect();
+            let leader = leader_name(&speeds(&best), of.iter().map(|m| (m.0, m.1.as_slice())));
+            format!("Open-Meteo, {leader} for two days, then the median of {}", names.join(", "))
+        };
         Ok(Self {
-            median: field(format!("Open-Meteo, median of {}", names.join(", ")), &middle),
+            plan: field(label, &wind),
             members: models.iter().map(|(name, hours)| (*name, field(name.to_string(), hours))).collect(),
         })
     }
 
     #[cfg(test)]
     pub fn for_test(text: &str, lats: &[f64], lons: &[f64]) -> Result<Self, String> {
-        Self::from_json(text, lats, lons)
+        Self::from_json(text, lats, lons, 0)
     }
 }
 
@@ -208,15 +217,35 @@ mod tests {
             ("gfs_seamless", vec![(30.0, 10.0, Some(35.0)); 2]),
         ]);
         let e = Ensemble::for_test(&text, &AT.0, &AT.1).unwrap();
-        let (from, kt) = e.median.sample(56.5, 11.5, 0).unwrap();
+        let (from, kt) = e.plan.sample(56.5, 11.5, 0).unwrap();
         assert!((kt - 12.0).abs() < 0.01, "{kt}");
         assert!(from.min(360.0 - from) < 0.1, "{from}");
-        assert!((e.median.gust_kt(56.5, 11.5, 0).unwrap() - 25.0).abs() < 0.01);
+        assert!((e.plan.gust_kt(56.5, 11.5, 0).unwrap() - 25.0).abs() < 0.01);
         assert_eq!(e.members.iter().map(|m| m.0).collect::<Vec<_>>(), ["ECMWF", "ICON", "GFS"]);
         let (from, kt) = e.members[2].1.sample(56.5, 11.5, 0).unwrap();
         assert!((kt - 30.0).abs() < 0.01 && (from - 10.0).abs() < 0.01, "{from} {kt}");
         assert_eq!(e.members[1].1.gust_kt(56.5, 11.5, 0), None);
-        assert_eq!(e.median.label, "Open-Meteo, median of ECMWF, ICON, GFS");
+        assert_eq!(e.plan.label, "Open-Meteo, median of ECMWF, ICON, GFS");
+    }
+
+    /// The best local model leads for two days, all of the passage at once;
+    /// where it gives no gust the others' stands.
+    #[test]
+    fn the_plan_follows_the_best_local_model_for_two_days() {
+        let text = answer(4, 60, &[
+            ("ecmwf_ifs025", vec![(10.0, 0.0, Some(15.0)); 60]),
+            ("metno_nordic", vec![(20.0, 90.0, None); 60]),
+            ("best_match", vec![(20.0, 90.0, None); 60]),
+        ]);
+        let e = Ensemble::for_test(&text, &AT.0, &AT.1).unwrap();
+        let at = |h: i64| e.plan.sample(56.5, 11.5, h * 3_600_000).unwrap();
+        for h in [0, 48] {
+            assert!((at(h).0 - 90.0).abs() < 0.01 && (at(h).1 - 20.0).abs() < 0.01, "{:?}", at(h));
+        }
+        assert!((at(49).0 - 45.0).abs() < 0.01 && (at(49).1 - 15.0).abs() < 0.01, "{:?}", at(49));
+        assert!((e.plan.gust_kt(56.5, 11.5, 0).unwrap() - 15.0).abs() < 0.01);
+        assert_eq!(e.plan.label, "Open-Meteo, MET Norway for two days, then the median of ECMWF, MET Norway");
+        assert_eq!(e.members.len(), 2);
     }
 
     /// A model that stops early counts as far as it goes, and one that
@@ -226,12 +255,12 @@ mod tests {
         let text = answer(4, 3, &[
             ("ecmwf_ifs025", vec![(10.0, 0.0, None); 3]),
             ("meteofrance_seamless", vec![(20.0, 0.0, None)]),
-            ("dmi_seamless", vec![(40.0, 0.0, None); 3]),
+            ("dmi_harmonie_arome_europe", vec![(40.0, 0.0, None); 3]),
         ]);
         let mut v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        v[3]["hourly"]["wind_speed_10m_dmi_seamless"] = serde_json::json!([null, null, null]);
+        v[3]["hourly"]["wind_speed_10m_dmi_harmonie_arome_europe"] = serde_json::json!([null, null, null]);
         let e = Ensemble::for_test(&v.to_string(), &AT.0, &AT.1).unwrap();
-        let kt = |t: i64| e.median.sample(56.5, 11.5, t * 3_600_000).unwrap().1;
+        let kt = |t: i64| e.plan.sample(56.5, 11.5, t * 3_600_000).unwrap().1;
         assert!((kt(0) - 15.0).abs() < 0.01 && (kt(1) - 10.0).abs() < 0.01, "{} {}", kt(0), kt(1));
         assert_eq!(e.members.iter().map(|m| m.0).collect::<Vec<_>>(), ["ECMWF", "Météo-France"]);
         assert_eq!(e.members[1].1.valid_span(), Some((0, 0)));

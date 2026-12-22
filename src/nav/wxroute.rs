@@ -334,7 +334,7 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
 }
 
 /// Sail the finished route again on each weather model by itself. The plan
-/// is made on the median of them, which no model promises: this says how far
+/// is made on the best local one and then their median: this says how far
 /// apart they are, and which of them expect more than the crew's limits.
 fn check_against_models(
     job: &WxJob<'_>,
@@ -897,7 +897,7 @@ pub fn plan_from_chart_dir(
     let near = super::grib::GeoBox::around(&corridor_ll, 0.3);
     let mut wind_warning = None;
     let (forecast, members) = match super::ensemble::Ensemble::fetch(near, hours, grib_cache) {
-        Ok(e) => (e.median, e.members),
+        Ok(e) => (e.plan, e.members),
         Err(why) => {
             log::warn!("wxroute: no ensemble: {why}");
             progress(format!("fetching {}", super::grib::GribSource::NoaaGfs025.label()));
@@ -1730,7 +1730,7 @@ mod tests {
                 depart: Utc.timestamp_millis_opt(0).single().unwrap(),
                 polar: &polar,
                 polar_name: "default",
-                forecast: &e.median,
+                forecast: &e.plan,
                 waves: None,
                 currents: None,
                 config: &config,

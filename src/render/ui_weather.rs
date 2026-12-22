@@ -11,7 +11,7 @@
 //!
 //! Five lanes, top to bottom, in the order a sailor asks the questions:
 //!
-//! * **Wind** — columns for the median of the models, a paler cap for the
+//! * **Wind** — columns for the best local model, then the median, a paler cap for the
 //!   gust, arrows above; over them a band from the lightest model to the
 //!   strongest, and a line for the worst gust any of them gave. Under it a
 //!   thin strip says how far the models agree: green, amber, red.
@@ -470,8 +470,8 @@ fn readout(
                 ui,
                 spectrum::WIND_KT.paint(kt),
                 &format!("{}{range}{gust} {}", speed(kt, 0), compass(from)),
-                "Wind: the models' median, their range in brackets, the gust, \
-                 and the point it blows from",
+                "Wind: the best local model for two days, then the models' median; \
+                 their range in brackets, the gust, and the point it blows from",
             );
         }
         if let Some(n) = s.models.filter(|&n| n > 1) {
@@ -956,7 +956,7 @@ fn draw_wind(
         );
     }
 
-    // Every model's answer, over the median's columns: a translucent band
+    // Every model's answer, over the columns: a translucent band
     // from the lightest to the strongest, and a line along the worst gust.
     // A narrow band over a column is a forecast to trust; a wide one is a
     // forecast to plan both ways for.

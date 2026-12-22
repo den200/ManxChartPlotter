@@ -11,10 +11,11 @@
 //! Two keyless calls, both Open-Meteo:
 //!
 //! * the forecast API for wind, gusts, precipitation and the day's sunrise
-//!   and sunset — the last so the sheet can shade the night. Asked of every
-//!   model in [`MODELS`] at once, not of one: no model wins consistently, and
-//!   what a skipper can actually plan on is whether they *agree*. The lanes
-//!   draw the median, the band around it is every model's answer, and the
+//!   and sunset — the last so the sheet can shade the night. The lanes draw
+//!   the best local model for as long as local models reach ([`BEST_LOCAL`]),
+//!   and past that the median of every model in [`MODELS`]: a fine model sees
+//!   the coast the global ones blur, and further ahead none wins
+//!   consistently. The band around the line is every model's answer, and the
 //!   spread of the middle of the pack becomes the hour's [`Confidence`];
 //! * the marine API for waves, surface current and sea level, the same
 //!   service [`super::currents`] already uses for routing, so the current on
@@ -34,18 +35,54 @@ pub const POINT_SOURCE_PENDING: &str = "Open-Meteo — multi-model, marine SMOC"
 
 /// The models asked for: Open-Meteo's id, and the name the sheet prints.
 ///
-/// They do not all reach as far: Météo-France stops around day five and the
-/// Met Office around day seven, so the count of models behind an hour falls
-/// with the horizon, and the confidence with it. AIFS has no gusts.
-pub(super) const MODELS: [(&str, &str); 7] = [
+/// They do not all reach as far: MET Norway and DMI stop in the third day,
+/// Météo-France around day five and the Met Office around day seven, so the
+/// count of models behind an hour falls with the horizon, and the confidence
+/// with it. AIFS has no gusts. MET Norway and DMI are asked for their own
+/// models, not the "seamless" ones, which outside northern Europe are ECMWF
+/// under another name and would count its opinion three times.
+pub(super) const MODELS: [(&str, &str); 8] = [
     ("ecmwf_ifs025", "ECMWF"),
     ("ecmwf_aifs025_single", "AIFS"),
     ("icon_seamless", "ICON"),
     ("gfs_seamless", "GFS"),
-    ("dmi_seamless", "DMI"),
+    ("dmi_harmonie_arome_europe", "DMI"),
+    ("metno_nordic", "MET Norway"),
     ("meteofrance_seamless", "Météo-France"),
     ("ukmo_seamless", "UKMO"),
 ];
+
+/// Open-Meteo's own choice of the best model for a place: MET Norway's 1 km
+/// for Scandinavia, KNMI's for the Low Countries, the Met Office's for
+/// Britain, DWD's for central Europe, Météo-France's west of it …
+pub(super) const BEST_LOCAL: &str = "best_match";
+
+/// How far ahead the best local model leads. The shortest of them end two
+/// days out; what follows in "best_match" is one global model.
+const LOCAL_REACH_MS: i64 = 48 * 3_600_000;
+
+/// Is this hour still the best local model's?
+pub(super) fn local_leads(time_ms: i64, now_ms: i64) -> bool {
+    time_ms <= now_ms + LOCAL_REACH_MS
+}
+
+/// The name of the model behind the best local forecast: the one that gives
+/// the very same wind, hour after hour. Some are asked for only this way and
+/// have no name here.
+pub(super) fn leader_name<'a>(
+    best: &[Option<f32>],
+    models: impl Iterator<Item = (&'static str, &'a [Option<f32>])>,
+) -> &'static str {
+    const ENOUGH: usize = 12;
+    for (name, wind) in models {
+        let mut both = best.iter().zip(wind).filter_map(|(a, b)| Some((*a)? == (*b)?));
+        let same = both.by_ref().take_while(|same| *same).count();
+        if same >= ENOUGH && both.next().is_none() {
+            return name;
+        }
+    }
+    "the best local model"
+}
 
 /// Fewer models than this and agreement means nothing: two that agree may
 /// share a parent, and two that differ cannot say which one is the outlier.
@@ -158,12 +195,14 @@ pub struct PointForecast {
     pub lon: f64,
     /// ms UTC, ascending, hourly.
     pub times: Vec<i64>,
-    /// The median of the models, as are gust and rain. Wind is the level at
+    /// The best local model for as long as it leads, then the median of the
+    /// models; gust and rain too. Wind is the level at
     /// the stamp; gust and rain are the maximum and the sum of the hour that
     /// *ends* at it, which is how Open-Meteo reports them.
     pub wind_kt: Vec<Option<f32>>,
     pub gust_kt: Vec<Option<f32>>,
-    /// The mean of the models' directions, taken as unit vectors (§8.5).
+    /// Past the best local model, the mean of the models' directions, taken
+    /// as unit vectors (§8.5).
     pub wind_from_deg: Vec<Option<f32>>,
     pub rain_mm: Vec<Option<f32>>,
     /// Every model's answer, as a band: lightest and strongest mean wind,
@@ -178,6 +217,8 @@ pub struct PointForecast {
     pub model_count: Vec<u8>,
     /// The models that answered at all, by the names in [`MODELS`].
     pub models: Vec<&'static str>,
+    /// Whose forecast the first two days are, where a local model leads.
+    pub leader: Option<&'static str>,
     pub wave_m: Vec<Option<f32>>,
     pub wave_from_deg: Vec<Option<f32>>,
     pub wave_period_s: Vec<Option<f32>>,
@@ -222,10 +263,10 @@ impl PointForecast {
             "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}\
              &hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation\
              &daily=sunrise,sunset&wind_speed_unit=kn&timeformat=unixtime&timezone=UTC\
-             &cell_selection=sea&forecast_days={days}&models={models}"
+             &cell_selection=sea&forecast_days={days}&models={models},{BEST_LOCAL}"
         ))
         .map_err(|e| format!("forecast fetch failed: {e}"))?;
-        let mut forecast = Self::from_air_json(&air, lat, lon)?;
+        let mut forecast = Self::from_air_json(&air, lat, lon, Utc::now().timestamp_millis())?;
 
         // The sea is a refinement, exactly as it is for the router: log the
         // failure, show the wind anyway.
@@ -256,6 +297,12 @@ impl PointForecast {
     /// What to call this forecast's source: the models that actually
     /// answered, not the ones that were asked.
     pub fn source_label(&self) -> String {
+        if let Some(leader) = self.leader {
+            return format!(
+                "Open-Meteo — {leader} for two days, then the median of the models ({}), marine SMOC",
+                self.models.join(", ")
+            );
+        }
         match self.models.as_slice() {
             [] => POINT_SOURCE_PENDING.into(),
             [one] => format!("Open-Meteo — {one} only, marine SMOC"),
@@ -273,7 +320,7 @@ impl PointForecast {
     /// model's id — `wind_speed_10m_gfs_seamless`, `sunrise_gfs_seamless`.
     /// A model with no wind anywhere in the answer did not answer, and is not
     /// counted.
-    fn from_air_json(text: &str, lat: f64, lon: f64) -> FetchResult {
+    fn from_air_json(text: &str, lat: f64, lon: f64, now_ms: i64) -> FetchResult {
         let root: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("forecast answer unreadable: {e}"))?;
         if let Some(reason) = root.get("reason").and_then(|r| r.as_str()) {
@@ -328,6 +375,7 @@ impl PointForecast {
             dir_spread_deg: vec![None; n],
             model_count: vec![0; n],
             models: members.iter().map(|m| m.name).collect(),
+            leader: None,
             wave_m: vec![None; n],
             wave_from_deg: vec![None; n],
             wave_period_s: vec![None; n],
@@ -360,6 +408,26 @@ impl PointForecast {
             if dir.len() >= 2 {
                 f.dir_spread_deg[i] = Some(trimmed_arc(&dir));
             }
+        }
+
+        let best = |what: &str| series(hourly, &format!("{what}_{BEST_LOCAL}"), n);
+        let (wind, dir) = (best("wind_speed_10m"), best("wind_direction_10m"));
+        let (gust, rain) = (best("wind_gusts_10m"), best("precipitation"));
+        for i in (0..n).filter(|&i| local_leads(f.times[i], now_ms)) {
+            let (Some(kt), Some(from)) = (wind[i], dir[i]) else { continue };
+            f.wind_kt[i] = Some(kt);
+            f.wind_from_deg[i] = Some(from);
+            // The band is every answer, this one with them.
+            f.wind_lo_kt[i] = f.wind_lo_kt[i].map(|v| v.min(kt)).or(Some(kt));
+            f.wind_hi_kt[i] = f.wind_hi_kt[i].map(|v| v.max(kt)).or(Some(kt));
+            if let Some(g) = gust[i] {
+                f.gust_kt[i] = Some(g);
+                f.gust_hi_kt[i] = f.gust_hi_kt[i].map(|v| v.max(g)).or(Some(g));
+            }
+            f.rain_mm[i] = rain[i].or(f.rain_mm[i]);
+            f.leader.get_or_insert_with(|| {
+                leader_name(&wind, members.iter().map(|m| (m.name, m.wind.as_slice())))
+            });
         }
 
         if let Some(daily) = root.get("daily") {
@@ -821,7 +889,7 @@ mod tests {
             "wind_direction_10m_gfs_seamless":[10.0,150.0],
             "wind_gusts_10m_gfs_seamless":[19.0,24.0],
             "precipitation_gfs_seamless":[0.4,0.0],
-            "wind_speed_10m_dmi_seamless":[null,null],
+            "wind_speed_10m_dmi_harmonie_arome_europe":[null,null],
             "wind_speed_10m_ukmo_seamless":[25.0,null],
             "wind_direction_10m_ukmo_seamless":[350.0,null],
             "wind_gusts_10m_ukmo_seamless":[33.0,null],
@@ -831,7 +899,7 @@ mod tests {
 
     #[test]
     fn the_lane_is_the_median_and_the_band_is_every_model() {
-        let f = PointForecast::from_air_json(&models_json(), 0.0, 0.0).unwrap();
+        let f = PointForecast::from_air_json(&models_json(), 0.0, 0.0, 0).unwrap();
         // DMI sent nothing and does not count; the label names who answered.
         assert_eq!(f.models, vec!["ECMWF", "AIFS", "ICON", "GFS", "UKMO"]);
         assert_eq!(
@@ -851,9 +919,45 @@ mod tests {
         assert_eq!(f.wind_kt[1], Some(13.0));
     }
 
+    /// Two days on the local model — here MET Norway's, known by its answers
+    /// — then the median. Its strange wind widens the band but leaves the
+    /// others' agreement to the others.
+    #[test]
+    fn the_best_local_model_leads_for_two_days_and_then_the_median() {
+        let flat = |v: f32| vec![Some(v); 60];
+        let mut hourly = serde_json::Map::new();
+        hourly.insert("time".into(), (0..60i64).map(|h| h * 3600).collect::<Vec<_>>().into());
+        let mut put = |id: &str, kt: Vec<Option<f32>>, from: f32, gust: Vec<Option<f32>>| {
+            hourly.insert(format!("wind_speed_10m_{id}"), kt.into());
+            hourly.insert(format!("wind_direction_10m_{id}"), flat(from).into());
+            hourly.insert(format!("wind_gusts_10m_{id}"), gust.into());
+        };
+        let nordic: Vec<Option<f32>> = (0..60).map(|h| Some(20.0 + (h % 3) as f32)).collect();
+        put("ecmwf_ifs025", flat(10.0), 180.0, flat(14.0));
+        put("icon_seamless", flat(11.0), 180.0, flat(15.0));
+        put("metno_nordic", nordic.clone(), 200.0, flat(28.0));
+        put("best_match", nordic, 200.0, flat(28.0));
+        let text = serde_json::json!({ "hourly": hourly }).to_string();
+        // Now is 02:00: the lead ends at 02:00 two days on, hour 50.
+        let f = PointForecast::from_air_json(&text, 57.0, 11.0, 2 * HOUR).unwrap();
+        assert_eq!((f.wind_kt[50], f.wind_from_deg[50], f.gust_kt[50]), (Some(22.0), Some(200.0), Some(28.0)));
+        assert_eq!((f.wind_kt[51], f.gust_kt[51]), (Some(11.0), Some(15.0)));
+        assert_eq!((f.wind_lo_kt[0], f.wind_hi_kt[0]), (Some(10.0), Some(20.0)));
+        assert_eq!(f.model_count[0], 3);
+        assert_eq!(
+            f.source_label(),
+            "Open-Meteo — MET Norway for two days, then the median of the models (ECMWF, ICON, MET Norway), marine SMOC"
+        );
+        // Without a twin among the others it goes by no name.
+        let anon = text.replace("wind_speed_10m_metno_nordic", "gone");
+        let f = PointForecast::from_air_json(&anon, 57.0, 11.0, 2 * HOUR).unwrap();
+        assert_eq!(f.leader, Some("the best local model"));
+        assert_eq!(f.wind_kt[0], Some(20.0));
+    }
+
     #[test]
     fn the_spread_is_the_middle_of_the_pack_once_there_are_five() {
-        let f = PointForecast::from_air_json(&models_json(), 0.0, 0.0).unwrap();
+        let f = PointForecast::from_air_json(&models_json(), 0.0, 0.0, 0).unwrap();
         // 12..14 once 25 (and one 12) are set aside.
         assert_eq!(f.wind_spread_kt[0], Some(2.0));
         // Four left in the second hour: nothing is trimmed.
@@ -867,7 +971,7 @@ mod tests {
 
     #[test]
     fn agreement_reads_good_and_disagreement_reads_poor() {
-        let f = PointForecast::from_air_json(&models_json(), 0.0, 0.0).unwrap();
+        let f = PointForecast::from_air_json(&models_json(), 0.0, 0.0, 0).unwrap();
         assert_eq!(f.at(0).confidence(), Some(Confidence::Good));
         assert_eq!(f.at(3_600_000).confidence(), Some(Confidence::Poor));
         assert_eq!(f.at(0).models, Some(5));
@@ -918,6 +1022,7 @@ mod tests {
             r#"{"hourly":{"time":[0],"wind_speed_10m_gfs_seamless":[null]}}"#,
             0.0,
             0.0,
+            0,
         )
         .unwrap_err();
         assert!(e.contains("no model"), "{e}");
@@ -925,7 +1030,7 @@ mod tests {
 
     #[test]
     fn the_wind_series_parses_and_interpolates_between_hours() {
-        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6).unwrap();
+        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6, 0).unwrap();
         assert_eq!(f.times, vec![1_000_000_000, 1_003_600_000, 1_007_200_000]);
         let mid = f.at(1_000_000_000 + HOUR / 2);
         assert!((mid.wind_kt.unwrap() - 15.0).abs() < 1e-4);
@@ -937,14 +1042,14 @@ mod tests {
 
     #[test]
     fn outside_the_span_nothing_is_reported_rather_than_extrapolated() {
-        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6).unwrap();
+        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6, 0).unwrap();
         assert_eq!(f.at(999_000_000), Sample::default());
         assert_eq!(f.at(1_100_000_000), Sample::default());
     }
 
     #[test]
     fn a_missing_hour_reads_as_missing_not_as_zero() {
-        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6).unwrap();
+        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6, 0).unwrap();
         // The third hour is null in every series; the second is not.
         assert_eq!(f.wind_kt[2], None);
         assert_eq!(f.gust_kt[2], None);
@@ -958,7 +1063,7 @@ mod tests {
 
     #[test]
     fn the_sea_lands_on_the_hours_it_shares_and_not_on_the_others() {
-        let mut f = PointForecast::from_air_json(&air_json(), 55.7, 12.6).unwrap();
+        let mut f = PointForecast::from_air_json(&air_json(), 55.7, 12.6, 0).unwrap();
         // The marine answer starts an hour later, as it may.
         f.absorb_sea_json(
             r#"{"hourly":{"time":[1003600,1007200],
@@ -994,7 +1099,7 @@ mod tests {
 
     #[test]
     fn a_marine_answer_that_shares_no_hour_is_refused() {
-        let mut f = PointForecast::from_air_json(&air_json(), 55.7, 12.6).unwrap();
+        let mut f = PointForecast::from_air_json(&air_json(), 55.7, 12.6, 0).unwrap();
         let e = f
             .absorb_sea_json(r#"{"hourly":{"time":[500],"wave_height":[1.0]}}"#)
             .unwrap_err();
@@ -1077,7 +1182,7 @@ mod tests {
     /// squall arrived an hour late.
     #[test]
     fn rain_and_gusts_belong_to_the_hour_before_their_stamp() {
-        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6).unwrap();
+        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6, 0).unwrap();
         let first_hour = 1_000_000_000 + HOUR / 2;
         assert_eq!(f.at(first_hour).rain_mm, Some(1.5));
         // The hour's maximum, whole — not a blend with the hour before.
@@ -1093,7 +1198,7 @@ mod tests {
 
     #[test]
     fn a_refusal_from_the_api_is_reported_not_parsed() {
-        let e = PointForecast::from_air_json(r#"{"error":true,"reason":"Bad latitude"}"#, 0.0, 0.0)
+        let e = PointForecast::from_air_json(r#"{"error":true,"reason":"Bad latitude"}"#, 0.0, 0.0, 0)
             .unwrap_err();
         assert!(e.contains("Bad latitude"), "{e}");
     }
@@ -1127,7 +1232,7 @@ mod tests {
     /// `air_json` rises at 999 000 s and sets at 1 006 000 s.
     #[test]
     fn sunrise_and_sunset_arrive_in_seconds_and_are_kept_in_milliseconds() {
-        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6).unwrap();
+        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6, 0).unwrap();
         assert_eq!(
             f.sun,
             vec![SunDay { sunrise_ms: 999_000_000, sunset_ms: 1_006_000_000 }]
@@ -1146,6 +1251,7 @@ mod tests {
                          "sunset_gfs_seamless":[72000,158400]}}"#,
             0.0,
             0.0,
+            0,
         )
         .unwrap();
         assert_eq!(
@@ -1178,7 +1284,7 @@ mod tests {
     /// the ones read in between.
     #[test]
     fn the_model_count_is_the_nearer_hours_and_half_way_goes_to_the_later() {
-        let f = PointForecast::from_air_json(&models_json(), 0.0, 0.0).unwrap();
+        let f = PointForecast::from_air_json(&models_json(), 0.0, 0.0, 0).unwrap();
         assert_eq!(f.model_count, vec![5, 4]);
         assert_eq!(f.at(HOUR / 2 - 1).models, Some(5));
         assert_eq!(f.at(HOUR / 2).models, Some(4));
@@ -1467,8 +1573,8 @@ mod tests {
             answers in prop::collection::vec((0.0f32..60.0, 0.0f32..360.0), 5),
             order in Just((0..5).collect::<Vec<usize>>()).prop_shuffle(),
         ) {
-            let a = PointForecast::from_air_json(&one_hour_json(&answers, &[0, 1, 2, 3, 4]), 0.0, 0.0).unwrap();
-            let b = PointForecast::from_air_json(&one_hour_json(&answers, &order), 0.0, 0.0).unwrap();
+            let a = PointForecast::from_air_json(&one_hour_json(&answers, &[0, 1, 2, 3, 4]), 0.0, 0.0, 0).unwrap();
+            let b = PointForecast::from_air_json(&one_hour_json(&answers, &order), 0.0, 0.0, 0).unwrap();
             prop_assert_eq!(a.model_count[0], 5);
             prop_assert_eq!(a.wind_kt[0], b.wind_kt[0]);
             prop_assert_eq!(a.wind_lo_kt[0], b.wind_lo_kt[0]);
