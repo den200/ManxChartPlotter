@@ -105,7 +105,7 @@ pub fn build(
     // them. A control reached for in a hurry has to be where it was.
     let chart_floor = ctx.available_rect();
     if let Some(ref g) = routes.guidance {
-        super::ui_routes::guidance_strip(ctx, g, &instruments.units);
+        super::ui_routes::guidance_strip(ctx, g, &instruments.units, routes.weather_routed && !weather.busy, actions);
     } else if let Some(ref why) = routes.guidance_waiting {
         super::ui_routes::waiting_strip(ctx, why);
     }
@@ -665,6 +665,7 @@ fn pick_card(
 /// its row and pressed Activate. The answer to "where to?" is "follow
 /// this", so that is the first button.
 fn plan_card(ctx: &Context, weather: &mut crate::render::ui::WeatherView, actions: &mut Vec<UiAction>) {
+    reroute_card(ctx, weather, actions);
     if !weather.busy && weather.planned.is_none() && weather.status.is_empty() {
         return;
     }
@@ -688,6 +689,23 @@ fn plan_card(ctx: &Context, weather: &mut crate::render::ui::WeatherView, action
                     ui.add(egui::Label::new(RichText::new(&weather.status).strong()).wrap());
                     if let Some(arrival) = &planned.arrival {
                         ui.label(arrival);
+                    }
+                    if weather.departures.len() > 1 {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Leave").weak());
+                            for (index, d) in weather.departures.iter().enumerate() {
+                                let mut text = RichText::new(&d.label);
+                                if d.best {
+                                    text = text.color(crate::render::theme::current().green).strong();
+                                }
+                                let chip = egui::SelectableLabel::new(index == weather.departure, text);
+                                let answer = ui.add_enabled(d.possible, chip);
+                                let hint = if d.best { format!("Quickest. {}", d.hint) } else { d.hint.clone() };
+                                if answer.on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
+                                    actions.push(UiAction::PlanDeparture { index });
+                                }
+                            }
+                        });
                     }
                     let route_id = planned.route_id;
                     ui.horizontal(|ui| {
@@ -730,6 +748,39 @@ fn plan_card(ctx: &Context, weather: &mut crate::render::ui::WeatherView, action
                         actions.push(UiAction::PlanUnderCable);
                     }
                 }
+            });
+        });
+        ui.add_space(4.0);
+    });
+}
+
+/// What the newest forecast says of the route being followed. Never acted on
+/// by itself: a boat does not change course because the plotter did.
+fn reroute_card(ctx: &Context, weather: &crate::render::ui::WeatherView, actions: &mut Vec<UiAction>) {
+    let Some(offer) = &weather.reroute else { return };
+    egui::TopBottomPanel::bottom("reroute-card").show(ctx, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(super::ui_routes::MOB_CORNER);
+            ui.vertical(|ui| {
+                ui.add(egui::Label::new(RichText::new(&offer.text).strong()).wrap());
+                ui.horizontal(|ui| {
+                    let Some(route_id) = offer.route_id else {
+                        if ui.button("OK").clicked() {
+                            actions.push(UiAction::RerouteKeep);
+                        }
+                        return;
+                    };
+                    if ui.button("Follow the new route").clicked() {
+                        actions.push(UiAction::RerouteTake);
+                    }
+                    if ui.button("Look at it").on_hover_text("Put the new route on the screen").clicked() {
+                        actions.push(UiAction::RouteShow { route_id });
+                    }
+                    if ui.button("Stay on this one").on_hover_text("Delete the new route").clicked() {
+                        actions.push(UiAction::RerouteKeep);
+                    }
+                });
             });
         });
         ui.add_space(4.0);

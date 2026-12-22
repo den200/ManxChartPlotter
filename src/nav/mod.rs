@@ -32,6 +32,7 @@ pub mod logbook;
 pub mod orc;
 pub mod pointfx;
 pub mod polar;
+pub mod water;
 pub mod wxroute;
 pub mod model;
 pub mod store;

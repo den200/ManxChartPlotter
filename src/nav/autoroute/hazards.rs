@@ -49,11 +49,12 @@ pub struct SafetyConfig {
     pub fine_res_m: f64,
     /// Unsurveyed areas: unsafe by default (decision §10.4).
     pub unsare_navigable: bool,
-    /// The LEAST tide height above chart datum expected during the passage,
-    /// metres. §6.1's `− tide_height(t)`, made static and conservative: the
-    /// hazard grid is built once, so it is built for the worst water the
-    /// passage can meet. Zero — chart datum, roughly LAT — is the safe
-    /// default; a positive value credits water the tide guarantees.
+    /// The LEAST height of the sea above chart datum expected during the
+    /// passage, metres. §6.1's `− tide_height(t)`, made static and
+    /// conservative: the hazard grid is built once, so it is built for the
+    /// worst water the passage can meet. Negative where the forecast puts
+    /// the sea below datum ([`allowing_for`](Self::allowing_for)); a
+    /// positive value would credit water the tide guarantees.
     pub tide_height_min_m: f64,
     /// Let the route pass under overhead cables and pipes whose height the
     /// chart does not give. Never on its own: only for the one plan where
@@ -106,6 +107,16 @@ impl SafetyConfig {
         let note = (!assumed.is_empty())
             .then(|| format!("assumed {} — enter your own under Boat", assumed.join(" and ")));
         (s, note)
+    }
+
+    /// The same boat on the lowest and the highest water forecast: less
+    /// under her keel, and her mast nearer the bridges. Never the other way.
+    pub fn allowing_for(&self, water: &crate::nav::water::Shift) -> Self {
+        Self {
+            tide_height_min_m: self.tide_height_min_m - water.lower_m,
+            air_draft_m: self.air_draft_m + water.higher_m,
+            ..*self
+        }
     }
 
     /// The depth that divides water into safe and not: §6.1's
@@ -380,6 +391,21 @@ mod tests {
         with_tide.tide_height_min_m = 1.0;
         assert_eq!(classify(&shallow, &with_tide), None);
         assert!((with_tide.safety_contour_m() - 1.5).abs() < 1e-9);
+    }
+
+    /// 0.6 m less water than charted closes 3 m to a boat that needs 2.5,
+    /// and 0.8 m more closes a bridge that leaves her 0.7 to spare.
+    #[test]
+    fn low_water_closes_shallows_and_high_water_closes_bridges() {
+        let here = (crate::geo::LatLon::new(56.0, 11.0), 0);
+        let water = crate::nav::water::Shift { lower_m: 0.6, lowest_at: here, higher_m: 0.8, highest_at: here };
+        let area = feature("DEPARE", &[("DRVAL1", AttributeValue::Float(3.0))]);
+        let bridge = feature("BRIDGE", &[("VERCLR", AttributeValue::Float(21.2))]);
+        let now = cfg().allowing_for(&water);
+        for f in [&area, &bridge] {
+            assert_eq!(classify(f, &cfg()), None);
+            assert_eq!(classify(f, &now), Some(Severity::Hard));
+        }
     }
 
     /// Every term of the contour counts: squat and under-keel clearance

@@ -1381,23 +1381,24 @@ fn weather_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), hours: u32) 
     let cache = manx::paths::config_dir()
         .map(|d| d.join("grib"))
         .unwrap_or_else(|| PathBuf::from("grib-cache"));
-    let depart = chrono::Utc::now();
     // The same function the app's Sail button runs, so the command line
     // reproduces exactly what a user saw.
     let mut under_cables = None;
-    let planned = match wxroute::plan_from_chart_dir(
-        std::path::Path::new(dir_path),
-        start,
-        finish,
-        hours,
-        &cache,
-        wxroute::DEFAULT_POLAR,
-        "built-in cruiser",
-        &manx::nav::RoutingConfig::default(),
-        &SafetyConfig::default(),
-        true,
-        true,
-        &format!("Wx {:.2},{:.2} to {:.2},{:.2}", a.0, a.1, b.0, b.1),
+    let departures = match wxroute::plan_from_chart_dir(
+        &wxroute::PlanRequest {
+            chart_dir: std::path::Path::new(dir_path),
+            start,
+            finish,
+            hours,
+            cache_dir: &cache,
+            polar_text: wxroute::DEFAULT_POLAR,
+            polar_name: "built-in cruiser",
+            config: &manx::nav::RoutingConfig::default(),
+            safety: &SafetyConfig::default(),
+            use_waves: true,
+            use_currents: true,
+            name: &format!("Wx {:.2},{:.2} to {:.2},{:.2}", a.0, a.1, b.0, b.1),
+        },
         |msg| println!("  {msg}"),
         &mut under_cables,
     ) {
@@ -1410,6 +1411,22 @@ fn weather_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), hours: u32) 
             std::process::exit(1);
         }
     };
+    let best = wxroute::best_to_leave(&departures);
+    for (i, d) in departures.iter().enumerate() {
+        let when = d.at.format("%a %H:%M UTC");
+        match &d.plan {
+            Ok(p) => {
+                let (wind, engine) = d.wind_and_engine();
+                println!(
+                    "  leave {when}: {:.1} h, wind up to {wind:.0} kn, {engine:.1} h under engine{}",
+                    (p.arrival - d.at).num_minutes() as f64 / 60.0,
+                    if best == Some(i) { "  <- quickest" } else { "" }
+                );
+            }
+            Err(e) => println!("  leave {when}: no: {e}"),
+        }
+    }
+    let Some((depart, planned)) = departures.into_iter().find_map(|d| Some((d.at, d.plan.ok()?))) else { return };
     if let Some(w) = &under_cables {
         println!("  note: {}", manx::nav::wxroute::cable_way_text(w));
     }
@@ -1465,6 +1482,7 @@ fn auto_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), draft: Option<f
         std::path::Path::new(dir_path),
         start,
         finish,
+        &manx::paths::config_dir().map_or_else(|| PathBuf::from("grib-cache"), |d| d.join("grib")),
         &safety,
         |msg| println!("  {msg}"),
         &mut under_cables,

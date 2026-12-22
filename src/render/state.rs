@@ -349,10 +349,13 @@ pub(crate) enum RouteNetEvent {
     Status(String),
     Fetched(Vec<(crate::nav::Route, Vec<crate::nav::model::Waypoint>)>),
     /// A weather-routing job finished.
-    WxPlanned {
-        route: crate::nav::Route,
-        waypoints: Vec<crate::nav::model::Waypoint>,
-        summary: String,
+    /// One plan for each departure tried, and the one to show.
+    WxPlanned { plans: Vec<ReadyPlan>, show: usize },
+    /// A followed route was held against the newest forecast.
+    Replanned {
+        followed: uuid::Uuid,
+        answer: Result<crate::nav::wxroute::Replanned, String>,
+        asked: bool,
     },
     WxFailed(String),
     /// Sent before either of those: there is a way under a cable of unknown
@@ -377,6 +380,97 @@ pub(crate) enum RouteNetEvent {
     /// it arrives even if the worker panicked — which is what keeps a busy
     /// flag from sticking on for the rest of the session.
     JobDone,
+}
+
+/// A finished plan, not yet in the store.
+pub(crate) struct ReadyPlan {
+    view: crate::render::ui::DepartureView,
+    /// When to leave, unless that is now.
+    leave: Option<chrono::DateTime<chrono::Utc>>,
+    route: Option<(crate::nav::Route, Vec<crate::nav::model::Waypoint>)>,
+    summary: String,
+}
+
+fn local_hour(t: chrono::DateTime<chrono::Utc>) -> String {
+    let (t, now) = (t.with_timezone(&chrono::Local), chrono::Local::now());
+    t.format(if t.date_naive() == now.date_naive() { "%H:%M" } else { "%a %H:%M" }).to_string()
+}
+
+/// The departures as the card shows them, and which to show first: the
+/// earliest that can be sailed.
+fn ready_plans(departures: Vec<crate::nav::wxroute::Departure>, assumed: Option<String>) -> (Vec<ReadyPlan>, usize) {
+    use crate::render::ui::{duration_text, DepartureView};
+    let best = crate::nav::wxroute::best_to_leave(&departures);
+    let show = departures.iter().position(|d| d.plan.is_ok()).unwrap_or(0);
+    let not_now = departures.first().and_then(|d| d.plan.as_ref().err().cloned());
+    let plans = departures
+        .into_iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let when = if i == 0 { "Now".to_string() } else { local_hour(d.at) };
+            let leave = (i > 0).then_some(d.at);
+            let (wind, engine) = d.wind_and_engine();
+            let mut p = match d.plan {
+                Ok(p) => p,
+                Err(why) => {
+                    let view = DepartureView { label: format!("{when}: no"), hint: why, possible: false, best: false };
+                    return ReadyPlan { view, leave, route: None, summary: String::new() };
+                }
+            };
+            p.warnings.extend(assumed.clone());
+            if let (Some(why), true) = (&not_now, i == show) {
+                p.warnings.insert(0, format!("NOT NOW: {why}"));
+            }
+            if leave.is_some() {
+                p.route.name = format!("{} (leave {})", p.route.name, d.at.with_timezone(&chrono::Local).format("%a %H:%M"));
+            }
+            let under_way = duration_text((p.arrival - d.at).num_minutes());
+            let motor = if engine >= 0.1 { format!(", {engine:.1} h under engine") } else { String::new() };
+            ReadyPlan {
+                view: DepartureView {
+                    label: format!("{when}: {under_way}"),
+                    hint: format!("Arrive {}, wind up to {wind:.0} kn{motor}", local_hour(p.arrival)),
+                    possible: true,
+                    best: best == Some(i),
+                },
+                leave,
+                summary: format!(
+                    "{}: arrival {}{}{}",
+                    p.route.name,
+                    p.arrival.with_timezone(&chrono::Local).format("%a %d %b %H:%M"),
+                    p.agreement.as_ref().map(|a| format!(" — {a}")).unwrap_or_default(),
+                    warnings_suffix(&p.warnings)
+                ),
+                route: Some((p.route, p.waypoints)),
+            }
+        })
+        .collect();
+    (plans, show)
+}
+
+/// What a sailing plan needs of the settings.
+struct WxSettings {
+    hours: u32,
+    polar_path: String,
+    use_waves: bool,
+    use_currents: bool,
+    config: crate::nav::RoutingConfig,
+}
+
+/// The polar to plan with, and what to call it.
+fn read_polar(path: &str) -> Result<(String, String), String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Ok((crate::nav::wxroute::DEFAULT_POLAR.to_string(), "built-in cruiser".to_string()));
+    }
+    // A polar saved before the rename may have moved with Manx's folder.
+    std::fs::read_to_string(crate::paths::moved(std::path::Path::new(path)))
+        .map(|t| (t, path.to_string()))
+        .map_err(|e| format!("polar unreadable: {e}"))
+}
+
+fn forecast_cache() -> std::path::PathBuf {
+    crate::paths::config_dir().map(|d| d.join("grib")).unwrap_or_else(|| "grib-cache".into())
 }
 
 impl RouteNetEvent {
@@ -540,6 +634,12 @@ pub struct RenderState {
     /// yet ended. The event loop keeps polling while any are outstanding —
     /// nothing else would wake it to collect their results.
     route_net_jobs: usize,
+    /// The plans behind the card's departures.
+    ready_plans: Vec<ReadyPlan>,
+    /// A followed route is being held against the newest forecast, and when
+    /// that was last done.
+    replanning: bool,
+    replanned_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The world position the bubble is pinned to, so it tracks the object as
     /// the chart pans rather than sitting still on the glass.
     pick_anchor: Option<[f64; 2]>,
@@ -1577,6 +1677,9 @@ impl RenderState {
             wind_forecast: None,
             current_forecast: None,
             route_net_jobs: 0,
+            ready_plans: Vec::new(),
+            replanning: false,
+            replanned_at: None,
             pick_anchor: None,
             ui_zoom: 1.0,
             route_undo: Vec::new(),
@@ -3474,10 +3577,27 @@ impl RenderState {
                     if let Some(ref mut ui) = self.ui {
                         ui.weather.planned = None;
                         ui.weather.cable_way = None;
+                        ui.weather.departures.clear();
                         ui.weather.status.clear();
                     }
+                    self.ready_plans.clear();
                     self.needs_redraw = true;
                 }
+                crate::render::ui::UiAction::PlanDeparture { index } => self.show_plan(index),
+                crate::render::ui::UiAction::ReplanNow => self.spawn_replan(true),
+                crate::render::ui::UiAction::RerouteTake => {
+                    let old = self.route_follow.as_ref().map(|f| f.route_id);
+                    let new = self.ui.as_mut().and_then(|ui| ui.weather.reroute.take()).and_then(|r| r.route_id);
+                    if let Some(new) = new {
+                        self.activate_route(new);
+                        if let (Some(ui), Some(old)) = (self.ui.as_mut(), old) {
+                            ui.routes.visible.remove(&old);
+                        }
+                        self.refresh_route_rows();
+                        self.needs_redraw = true;
+                    }
+                }
+                crate::render::ui::UiAction::RerouteKeep => self.drop_reroute(),
                 crate::render::ui::UiAction::PlanUnderCable => {
                     if let Some(w) = self.ui.as_mut().and_then(|ui| ui.weather.cable_way.take()) {
                         // Named for what it is, wherever the route is listed.
@@ -6537,6 +6657,7 @@ impl RenderState {
         match started {
             Some((f, name)) => {
                 self.route_follow = Some(f);
+                self.replanned_at = None;
                 if let Some(ref mut ui) = self.ui {
                     ui.routes.active = Some(route_id);
                     ui.routes.visible.insert(route_id);
@@ -6685,7 +6806,9 @@ impl RenderState {
     /// Stop following, and forget the guidance the strip was drawing.
     fn deactivate_route(&mut self) {
         self.route_follow = None;
+        self.drop_reroute();
         if let Some(ref mut ui) = self.ui {
+            ui.routes.weather_routed = false;
             ui.routes.active = None;
             ui.routes.guidance = None;
             ui.routes.guidance_waiting = None;
@@ -7505,6 +7628,214 @@ impl RenderState {
         }
     }
 
+    fn wx_settings(&self) -> WxSettings {
+        let (weather, motor_kt, limits) = self.ui.as_ref().map_or_else(
+            || (Default::default(), 0.0, crate::nav::Comfort::default().limits(0.0)),
+            |u| (u.weather.clone(), u.boat.motor_kt, u.boat.comfort.limits(u.boat.loa_m)),
+        );
+        WxSettings {
+            hours: weather.hours,
+            polar_path: weather.polar_path,
+            use_waves: weather.use_waves,
+            use_currents: weather.use_currents,
+            // The engine joins the plan where sailing crawls — only if the
+            // boat has one worth using.
+            config: crate::nav::RoutingConfig {
+                motor_speed_kt: (motor_kt > 0.0).then_some(motor_kt),
+                max_tws_kt: limits.wind_kt,
+                max_gust_kt: limits.gust_kt,
+                max_wave_m: limits.wave_m,
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Put one of the plans the card offers in the store and on the chart,
+    /// in place of the one there.
+    fn show_plan(&mut self, index: usize) {
+        let Some(plan) = self.ready_plans.get(index) else { return };
+        let Some((route, waypoints)) = plan.route.clone() else { return };
+        let (leave, summary) = (plan.leave, plan.summary.clone());
+        self.ensure_route_store();
+        let planned_id = route.id;
+        let before = self.ui.as_ref().and_then(|ui| ui.weather.planned.as_ref()).map(|p| p.route_id);
+        let followed = self.route_follow.as_ref().map(|f| f.route_id);
+        // Where the plan gives a time of arrival (the weather router's do),
+        // say it, and how long it takes.
+        let arrival = route.legs.last().and_then(|l| l.plan.as_ref()).map(|p| {
+            let minutes = (p.eta - leave.unwrap_or_else(chrono::Utc::now)).num_minutes();
+            format!(
+                "{}Arrive {} · {}",
+                leave.map(|t| format!("Leave {} · ", t.with_timezone(&chrono::Local).format("%a %H:%M"))).unwrap_or_default(),
+                p.eta.with_timezone(&chrono::Local).format("%a %H:%M"),
+                crate::render::ui::duration_text(minutes)
+            )
+        });
+        if let Some(store) = self.route_store.as_mut() {
+            if let Some(old) = before.filter(|id| *id != planned_id && Some(*id) != followed) {
+                let _ = store.delete_route(old);
+            }
+            for wp in waypoints {
+                store.waypoints.insert(wp);
+            }
+            if let Err(e) = store.upsert_route(route) {
+                log::warn!("wx: could not save: {e}");
+            }
+        }
+        if let Some(ref mut ui) = self.ui {
+            ui.weather.busy = false;
+            ui.weather.status = summary;
+            ui.weather.departure = index;
+            ui.weather.planned = Some(crate::render::ui::PlannedView { route_id: planned_id, arrival });
+            if let Some(old) = before {
+                ui.routes.visible.remove(&old);
+            }
+            // The plan someone just waited for belongs on the chart, not
+            // behind a checkbox.
+            ui.routes.visible.insert(planned_id);
+        }
+        self.refresh_route_rows();
+        self.needs_redraw = true;
+    }
+
+    /// Hold the route being followed against the newest forecast, from where
+    /// the boat is now. `asked`: by the crew, who then get an answer either
+    /// way; by itself it speaks up only when there is something to say.
+    fn spawn_replan(&mut self, asked: bool) {
+        if self.replanning {
+            return;
+        }
+        let at = crate::nav::alarms::live(self.own_fix());
+        let route = self.route_follow.as_ref().and_then(|f| {
+            let store = self.route_store.as_ref()?;
+            let route = store.route(f.route_id)?;
+            let rest = crate::nav::wxroute::remaining(route, &store.waypoints, f.leg);
+            Some((route.id, route.name.clone(), rest))
+        });
+        let (Some(at), Some((followed, name, rest)), Some(dir)) = (at, route, self.chart_root.clone()) else { return };
+        let Some(finish) = rest.last().map(|r| r.0) else { return };
+        self.drop_reroute();
+        let set = self.wx_settings();
+        let (safety, assumed) = self.safety_from_boat();
+        self.replanning = true;
+        self.replanned_at = Some(chrono::Utc::now());
+        if let (Some(ui), true) = (self.ui.as_mut(), asked) {
+            ui.weather.busy = true;
+            ui.weather.planned = None;
+            ui.weather.departures.clear();
+            ui.weather.status = "looking for a better way from here…".into();
+        }
+        // "… (replanned 14:20)", however often it is done.
+        let name = format!(
+            "{} (replanned {})",
+            name.split(" (replanned").next().unwrap_or_default(),
+            chrono::Local::now().format("%H:%M")
+        );
+        let tx = self.route_net_sender();
+        std::thread::spawn(move || {
+            let _done = JobGuard(tx.clone());
+            let generation = crate::nav::isochrone::begin_cancellable();
+            let answer = read_polar(&set.polar_path).and_then(|(polar_text, polar_name)| {
+                crate::nav::wxroute::replan(
+                    &crate::nav::wxroute::PlanRequest {
+                        chart_dir: &dir,
+                        start: at,
+                        finish,
+                        hours: set.hours,
+                        cache_dir: &forecast_cache(),
+                        polar_text: &polar_text,
+                        polar_name: &polar_name,
+                        config: &set.config,
+                        safety: &safety,
+                        use_waves: set.use_waves,
+                        use_currents: set.use_currents,
+                        name: &name,
+                    },
+                    &rest,
+                    |_| {},
+                )
+            });
+            let answer = answer.map(|mut a| {
+                if let crate::nav::wxroute::Replanned::Better(p, _) = &mut a {
+                    p.warnings.extend(assumed);
+                }
+                a
+            });
+            if !crate::nav::isochrone::plan_cancelled(generation) {
+                let _ = tx.send(RouteNetEvent::Replanned { followed, answer, asked });
+            }
+        });
+    }
+
+    /// Put away what the newest forecast had to say, and the route with it.
+    fn drop_reroute(&mut self) {
+        let Some(offer) = self.ui.as_mut().and_then(|ui| ui.weather.reroute.take()) else { return };
+        if let Some(id) = offer.route_id {
+            if let Some(store) = self.route_store.as_mut() {
+                let _ = store.delete_route(id);
+            }
+            if let Some(ui) = self.ui.as_mut() {
+                ui.routes.visible.remove(&id);
+            }
+            self.refresh_route_rows();
+        }
+        self.needs_redraw = true;
+    }
+
+    fn take_replanned(&mut self, followed: uuid::Uuid, answer: Result<crate::nav::wxroute::Replanned, String>, asked: bool) {
+        use crate::nav::wxroute::Replanned;
+        use crate::render::ui::RerouteView;
+        self.replanning = false;
+        if let (Some(ui), true) = (self.ui.as_mut(), asked) {
+            ui.weather.busy = false;
+            ui.weather.status.clear();
+        }
+        // The crew has gone over to something else meanwhile.
+        if self.route_follow.as_ref().map(|f| f.route_id) != Some(followed) {
+            return;
+        }
+        let say = |s: &mut Self, text: String| {
+            if let (Some(ui), true) = (s.ui.as_mut(), asked) {
+                ui.weather.status = text;
+            }
+        };
+        match answer {
+            Ok(Replanned::Keep(arrival)) => say(
+                self,
+                format!("No better way in the newest forecast. This route arrives {}.", local_hour(arrival)),
+            ),
+            Ok(Replanned::NoWay(text)) => {
+                if let Some(ui) = self.ui.as_mut() {
+                    ui.weather.reroute = Some(RerouteView { text, route_id: None });
+                }
+            }
+            Ok(Replanned::Better(p, why)) => {
+                let id = p.route.id;
+                let text = format!("{why}. Arrive {}{}", local_hour(p.arrival), warnings_suffix(&p.warnings));
+                if let Some(store) = self.route_store.as_mut() {
+                    for wp in p.waypoints {
+                        store.waypoints.insert(wp);
+                    }
+                    if let Err(e) = store.upsert_route(p.route) {
+                        log::warn!("replan: could not save: {e}");
+                        return;
+                    }
+                }
+                if let Some(ui) = self.ui.as_mut() {
+                    ui.routes.visible.insert(id);
+                    ui.weather.reroute = Some(RerouteView { text, route_id: Some(id) });
+                }
+            }
+            Err(e) => {
+                log::info!("replan: {e}");
+                say(self, format!("Could not replan: {e}"));
+                // Out of reach of a network, most likely: again in half an
+                // hour, not in three.
+                self.replanned_at = Some(chrono::Utc::now() - chrono::Duration::minutes(150));
+            }
+        }
+    }
+
     /// Weather-route between two positions on a worker thread, with the
     /// forecast, polar and sea-state settings the Routes window holds.
     fn spawn_wx_plan(
@@ -7522,33 +7853,12 @@ impl RenderState {
             }
             return;
         };
-        let (hours, polar_path, use_waves, use_currents, motor_kt, limits) = self
-            .ui
-            .as_ref()
-            .map(|u| {
-                (
-                    u.weather.hours,
-                    u.weather.polar_path.clone(),
-                    u.weather.use_waves,
-                    u.weather.use_currents,
-                    u.boat.motor_kt,
-                    u.boat.comfort.limits(u.boat.loa_m),
-                )
-            })
-            .unwrap_or((48, String::new(), true, true, 0.0, crate::nav::Comfort::default().limits(0.0)));
-        // The engine joins the plan where sailing crawls — only if the boat
-        // has one worth using.
-        let config = crate::nav::RoutingConfig {
-            motor_speed_kt: (motor_kt > 0.0).then_some(motor_kt),
-            max_tws_kt: limits.wind_kt,
-            max_gust_kt: limits.gust_kt,
-            max_wave_m: limits.wave_m,
-            ..Default::default()
-        };
+        let set = self.wx_settings();
         if let Some(ref mut ui) = self.ui {
             ui.weather.busy = true;
             ui.weather.planned = None;
             ui.weather.cable_way = None;
+            ui.weather.departures.clear();
             ui.weather.status = "starting…".into();
         }
         let (mut safety, assumed) = self.safety_from_boat();
@@ -7556,41 +7866,31 @@ impl RenderState {
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
-            let cache = crate::paths::config_dir()
-                .map(|d| d.join("grib"))
-                .unwrap_or_else(|| "grib-cache".into());
             let generation = crate::nav::isochrone::begin_cancellable();
-            let (polar_text, polar_name) = if polar_path.trim().is_empty() {
-                (crate::nav::wxroute::DEFAULT_POLAR.to_string(),
-                 "built-in cruiser".to_string())
-            } else {
-                // A polar saved before the rename may have moved with Manx's
-                // folder.
-                match std::fs::read_to_string(crate::paths::moved(std::path::Path::new(polar_path.trim()))) {
-                    Ok(t) => (t, polar_path.trim().to_string()),
-                    Err(e) => {
-                        let _ = tx.send(RouteNetEvent::WxFailed(format!(
-                            "polar unreadable: {e}"
-                        )));
-                        return;
-                    }
+            let (polar_text, polar_name) = match read_polar(&set.polar_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(RouteNetEvent::WxFailed(e));
+                    return;
                 }
             };
             let progress_tx = tx.clone();
             let mut cable_way = None;
             let result = crate::nav::wxroute::plan_from_chart_dir(
-                &dir,
-                a,
-                b,
-                hours,
-                &cache,
-                &polar_text,
-                &polar_name,
-                &config,
-                &safety,
-                use_waves,
-                use_currents,
-                &name,
+                &crate::nav::wxroute::PlanRequest {
+                    chart_dir: &dir,
+                    start: a,
+                    finish: b,
+                    hours: set.hours,
+                    cache_dir: &forecast_cache(),
+                    polar_text: &polar_text,
+                    polar_name: &polar_name,
+                    config: &set.config,
+                    safety: &safety,
+                    use_waves: set.use_waves,
+                    use_currents: set.use_currents,
+                    name: &name,
+                },
                 move |msg| {
                     if !crate::nav::isochrone::plan_cancelled(generation) {
                         let _ = progress_tx.send(RouteNetEvent::WxProgress(msg));
@@ -7606,21 +7906,11 @@ impl RenderState {
             if let Some(way) = &cable_way {
                 let _ = tx.send(RouteNetEvent::cable_way(way, a, b, &name, true));
             }
-            let _ = tx.send(match result.map(|mut p| {
-                p.warnings.extend(assumed);
-                p
-            }) {
-                Ok(p) => RouteNetEvent::WxPlanned {
-                    summary: format!(
-                        "{}: arrival {}{}{}",
-                        p.route.name,
-                        p.arrival.with_timezone(&chrono::Local).format("%a %d %b %H:%M"),
-                        p.agreement.as_ref().map(|a| format!(" — {a}")).unwrap_or_default(),
-                        warnings_suffix(&p.warnings)
-                    ),
-                    route: p.route,
-                    waypoints: p.waypoints,
-                },
+            let _ = tx.send(match result {
+                Ok(departures) => {
+                    let (plans, show) = ready_plans(departures, assumed);
+                    RouteNetEvent::WxPlanned { plans, show }
+                }
                 Err(e) => RouteNetEvent::WxFailed(e),
             });
         });
@@ -7646,6 +7936,7 @@ impl RenderState {
             ui.weather.busy = true;
             ui.weather.planned = None;
             ui.weather.cable_way = None;
+            ui.weather.departures.clear();
             ui.weather.status = "planning…".into();
         }
         let (mut safety, assumed) = self.safety_from_boat();
@@ -7656,7 +7947,7 @@ impl RenderState {
             let generation = crate::nav::isochrone::begin_cancellable();
             let progress_tx = tx.clone();
             let mut cable_way = None;
-            let result = crate::nav::wxroute::motor_plan_from_chart_dir(&dir, a, b, &safety, |msg| {
+            let result = crate::nav::wxroute::motor_plan_from_chart_dir(&dir, a, b, &forecast_cache(), &safety, |msg| {
                 if !crate::nav::isochrone::plan_cancelled(generation) {
                     let _ = progress_tx.send(RouteNetEvent::WxProgress(msg));
                 }
@@ -7672,7 +7963,14 @@ impl RenderState {
                     p.warnings.extend(assumed);
                     p.route.name = name;
                     let nm: f64 = p.route.legs.iter().map(|l| l.distance_nm).sum();
-                    RouteNetEvent::WxPlanned {
+                    let plan = ReadyPlan {
+                        view: crate::render::ui::DepartureView {
+                            label: "Now".into(),
+                            hint: String::new(),
+                            possible: true,
+                            best: false,
+                        },
+                        leave: None,
                         summary: format!(
                             "{}: {:.1} NM, {} waypoints{}",
                             p.route.name,
@@ -7680,9 +7978,9 @@ impl RenderState {
                             p.route.waypoints.len(),
                             warnings_suffix(&p.warnings)
                         ),
-                        route: p.route,
-                        waypoints: p.waypoints,
-                    }
+                        route: Some((p.route, p.waypoints)),
+                    };
+                    RouteNetEvent::WxPlanned { plans: vec![plan], show: 0 }
                 }
                 Err(e) => RouteNetEvent::WxFailed(e),
             });
@@ -7798,6 +8096,7 @@ impl RenderState {
                     // own result, and without this the spinner would turn
                     // for the rest of the session.
                     if self.route_net_jobs == 0 {
+                        self.replanning = false;
                         if let Some(ref mut ui) = self.ui {
                             ui.routes.net_busy = false;
                             ui.wind.busy = false;
@@ -7845,42 +8144,16 @@ impl RenderState {
                         ui.weather.status = msg;
                     }
                 }
-                RouteNetEvent::WxPlanned {
-                    route,
-                    waypoints,
-                    summary,
-                } => {
-                    self.ensure_route_store();
-                    let planned_id = route.id;
-                    // Where the plan gives a time of arrival (the weather
-                    // router's do), say it, and how long from now.
-                    let arrival = route.legs.last().and_then(|l| l.plan.as_ref()).map(|p| {
-                        let minutes = (p.eta - chrono::Utc::now()).num_minutes();
-                        format!(
-                            "Arrive {} · {}",
-                            p.eta.with_timezone(&chrono::Local).format("%a %H:%M"),
-                            crate::render::ui::duration_text(minutes)
-                        )
-                    });
-                    if let Some(store) = self.route_store.as_mut() {
-                        for wp in waypoints {
-                            store.waypoints.insert(wp);
-                        }
-                        if let Err(e) = store.upsert_route(route) {
-                            log::warn!("wx: could not save: {e}");
-                        }
-                    }
+                RouteNetEvent::WxPlanned { plans, show } => {
                     if let Some(ref mut ui) = self.ui {
                         ui.weather.busy = false;
-                        ui.weather.status = summary;
-                        ui.weather.planned = Some(crate::render::ui::PlannedView {
-                            route_id: planned_id,
-                            arrival,
-                        });
-                        // The plan someone just waited for belongs on the
-                        // chart, not behind a checkbox.
-                        ui.routes.visible.insert(planned_id);
+                        ui.weather.departures = plans.iter().map(|p| p.view.clone()).collect();
                     }
+                    self.ready_plans = plans;
+                    self.show_plan(show);
+                }
+                RouteNetEvent::Replanned { followed, answer, asked } => {
+                    self.take_replanned(followed, answer, asked);
                 }
                 RouteNetEvent::Fetched(routes) => {
                     self.ensure_route_store();
@@ -7990,6 +8263,20 @@ impl RenderState {
                     cog_deg,
                 )
         };
+        let followed = self
+            .route_follow
+            .as_ref()
+            .and_then(|f| self.route_store.as_ref()?.route(f.route_id));
+        let by_weather = followed.is_some_and(|r| r.generated.as_ref().is_some_and(|g| g.grib_source.is_some()));
+        let due = followed.is_some_and(|r| crate::nav::wxroute::replan_due(r, self.replanned_at, chrono::Utc::now()));
+        let finished = update.as_ref().is_none_or(|g| g.finished);
+        if let Some(ref mut ui) = self.ui {
+            ui.routes.weather_routed = by_weather && !finished;
+        }
+        let planning = self.ui.as_ref().is_some_and(|u| u.weather.busy);
+        if due && !finished && !planning {
+            self.spawn_replan(false);
+        }
         let Some(guidance) = update else {
             // Nothing left to steer to — the route lost its legs under us.
             self.clear_guidance();
@@ -8350,6 +8637,8 @@ const LAKARE: u16 = 69;  // Lake
 
 impl Drop for RenderState {
     fn drop(&mut self) {
+        // A better route nobody answered is not one of the crew's own.
+        self.drop_reroute();
         // The logbook's last minutes.
         self.logbook.flush();
         // Shut down background tile worker thread cleanly

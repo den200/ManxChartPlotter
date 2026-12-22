@@ -652,7 +652,13 @@ pub fn waiting_strip(ctx: &Context, why: &str) {
         });
 }
 
-pub fn guidance_strip(ctx: &Context, g: &Guidance, units: &crate::signalk::UnitPrefs) {
+pub fn guidance_strip(
+    ctx: &Context,
+    g: &Guidance,
+    units: &crate::signalk::UnitPrefs,
+    can_replan: bool,
+    actions: &mut Vec<UiAction>,
+) {
     egui::TopBottomPanel::bottom("guidance-strip")
         .exact_height(34.0)
         .show(ctx, |ui| {
@@ -703,6 +709,16 @@ pub fn guidance_strip(ctx: &Context, g: &Guidance, units: &crate::signalk::UnitP
                         // Rounded as the TTG tile rounds, so the two agree.
                         let (ttg, unit) = super::ui_instruments::time_to_go(hours);
                         ui.label(format!("TTG {ttg}{unit}"));
+                    }
+                }
+                if can_replan {
+                    ui.separator();
+                    if ui
+                        .small_button("Replan")
+                        .on_hover_text("Is there a better way from here in the newest forecast? Looked at every three hours by itself.")
+                        .clicked()
+                    {
+                        actions.push(UiAction::ReplanNow);
                     }
                 }
             });

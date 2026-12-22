@@ -368,6 +368,16 @@ pub fn this_plan_cancelled() -> bool {
     STARTED_UNDER.with(|c| c.get()).is_some_and(plan_cancelled)
 }
 
+/// Whose plan this thread works on, to hand to a helper's [`join_plan`].
+pub fn plan_of_this_thread() -> Option<u64> {
+    STARTED_UNDER.with(|c| c.get())
+}
+
+/// Work on another thread's plan, and stop when it is cancelled.
+pub fn join_plan(plan: Option<u64>) {
+    STARTED_UNDER.with(|c| c.set(plan));
+}
+
 pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
     let start_m = merc(input.start);
     let finish_m = merc(input.finish);

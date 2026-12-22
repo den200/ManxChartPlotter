@@ -41,10 +41,51 @@ fn url(lats: &[f64], lons: &[f64], hours_ahead: u32) -> String {
     )
 }
 
+/// The answer to a request, from the cache if it was asked within `keep_s`.
+/// Only an answer that reads well is kept.
+pub(super) fn fetch_kept<T>(
+    url: &str,
+    kind: &str,
+    keep_s: u64,
+    cache_dir: &std::path::Path,
+    read: impl Fn(&str) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hash);
+    let kept = cache_dir.join(format!("{kind}-{:016x}.json", hash.finish()));
+    let fresh = std::fs::metadata(&kept)
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() < keep_s));
+    if fresh {
+        if let Some(answer) = std::fs::read_to_string(&kept).ok().and_then(|t| read(&t).ok()) {
+            return Ok(answer);
+        }
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(60)))
+        // Out of reach of a network, a plan should not wait a minute to
+        // find out.
+        .timeout_connect(Some(std::time::Duration::from_secs(8)))
+        // A refusal comes with its reason in the body.
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let text = agent
+        .get(url)
+        .call()
+        .map_err(|e| e.to_string())?
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let answer = read(&text)?;
+    let _ = std::fs::create_dir_all(cache_dir).and_then(|_| std::fs::write(&kept, &text));
+    Ok(answer)
+}
+
 impl Ensemble {
     /// Fetch the wind over `area` out to `hours_ahead`. Blocking.
     pub fn fetch(area: GeoBox, hours_ahead: u32, cache_dir: &std::path::Path) -> Result<Self, String> {
-        use std::hash::{Hash, Hasher};
         let axis = |lo: f64, hi: f64| -> Vec<f64> {
             let n = (((hi - lo) / STEP_DEG).ceil() as usize + 1).clamp(AXIS.0, AXIS.1);
             (0..n).map(|i| lo + (hi - lo) * i as f64 / (n - 1) as f64).collect()
@@ -53,34 +94,7 @@ impl Ensemble {
         let url = url(&lats, &lons, hours_ahead);
         let now = chrono::Utc::now().timestamp_millis();
 
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        url.hash(&mut hash);
-        let kept = cache_dir.join(format!("models-{:016x}.json", hash.finish()));
-        let fresh = std::fs::metadata(&kept)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() < KEEP_S));
-        if fresh {
-            if let Some(e) =
-                std::fs::read_to_string(&kept).ok().and_then(|t| Self::from_json(&t, &lats, &lons, now).ok())
-            {
-                return Ok(e);
-            }
-        }
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(60)))
-            // A refusal comes with its reason in the body.
-            .http_status_as_error(false)
-            .build()
-            .into();
-        let text = agent
-            .get(&url)
-            .call()
-            .map_err(|e| e.to_string())?
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| e.to_string())?;
-        let e = Self::from_json(&text, &lats, &lons, now)?;
-        let _ = std::fs::create_dir_all(cache_dir).and_then(|_| std::fs::write(&kept, &text));
+        let e = fetch_kept(&url, "models", KEEP_S, cache_dir, |text| Self::from_json(text, &lats, &lons, now))?;
         log::info!("ensemble: {}, {}×{} places", e.plan.label, lats.len(), lons.len());
         Ok(e)
     }

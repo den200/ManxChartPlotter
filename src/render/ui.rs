@@ -74,6 +74,13 @@ pub enum UiAction {
     PlanDismiss,
     /// Plan the way under a cable of unknown height that the card offers.
     PlanUnderCable,
+    /// Take the plan for another departure instead.
+    PlanDeparture { index: usize },
+    /// Hold the route being followed against the newest forecast now.
+    ReplanNow,
+    /// Change over to the better route that was found, or stay.
+    RerouteTake,
+    RerouteKeep,
     /// Sign in to the chart shop and list what the account owns.
     ShopSignIn {
         email: String,
@@ -405,6 +412,35 @@ pub struct WeatherView {
     /// A way under a cable of unknown height, offered beside the answer.
     #[serde(skip)]
     pub cable_way: Option<CableWayOffer>,
+    /// The hours the plan was tried for, and which of them it shows.
+    #[serde(skip)]
+    pub departures: Vec<DepartureView>,
+    #[serde(skip)]
+    pub departure: usize,
+    /// What the newest forecast says of the route being followed, when the
+    /// crew should know.
+    #[serde(skip)]
+    pub reroute: Option<RerouteView>,
+}
+
+/// One departure on the plan's card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DepartureView {
+    /// "Now: 7 h 30 min", "17:00: 6 h 10 min", "20:00: no".
+    pub label: String,
+    /// The arrival, the wind and the engine; or why it cannot be sailed.
+    pub hint: String,
+    pub possible: bool,
+    /// Worth waiting for.
+    pub best: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerouteView {
+    pub text: String,
+    /// The better route, drawn beside the one being followed; none if there
+    /// is no other way.
+    pub route_id: Option<uuid::Uuid>,
 }
 
 /// The passage to plan again, this time under cables of unknown height.
@@ -452,6 +488,9 @@ impl Default for WeatherView {
             status: String::new(),
             planned: None,
             cable_way: None,
+            departures: Vec::new(),
+            departure: 0,
+            reroute: None,
         }
     }
 }
@@ -577,6 +616,9 @@ pub struct RoutesView {
     /// Why a route being followed has no guidance right now. The strip says
     /// so rather than vanishing, which read as "following is off".
     pub guidance_waiting: Option<String>,
+    /// The route followed came from a forecast, and can be held against a
+    /// newer one.
+    pub weather_routed: bool,
     pub status: String,
     /// The route open in the editor. While one is open its waypoints are
     /// listed and a chart tap appends to it.
