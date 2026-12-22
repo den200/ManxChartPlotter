@@ -185,6 +185,7 @@ struct Node {
     twa_deg: f64,
     tws_kt: f64,
     stw_kt: f64,
+    motoring: bool,
 }
 
 /// One leg of an analytic final approach.
@@ -379,6 +380,7 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
         twa_deg: 0.0,
         tws_kt: 0.0,
         stw_kt: 0.0,
+        motoring: false,
     }];
     let mut frontier: Vec<u32> = vec![0];
     let mut propagations: u64 = 0;
@@ -633,7 +635,6 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
                 if !admitted {
                     continue;
                 }
-                let _ = motoring; // recorded via twa/stw; stepped motor legs are rare
                 arena.push(Node {
                     pos: child_pos,
                     time_ms: child_time,
@@ -643,6 +644,7 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
                     twa_deg: twa_signed,
                     tws_kt: tws,
                     stw_kt: stw,
+                    motoring,
                 });
                 any_child = true;
             }
@@ -1130,7 +1132,7 @@ fn extract(
                 tws_kt: n.tws_kt,
                 stw_kt: n.stw_kt,
                 tack: n.tack,
-                motoring: false,
+                motoring: n.motoring,
             }
         })
         .collect();
@@ -1560,6 +1562,17 @@ mod tests {
             "Zermelo says {expected_h:.3} h, engine {got:.3} h"
         );
         assert!(!r.pruning_fallback, "C/V = 0.4 must not trip the guard");
+    }
+
+    /// Forty miles in a flat calm takes several steps, every one of them under
+    /// engine, and the plan must say so of each.
+    #[test]
+    fn stepped_legs_under_engine_are_marked_as_motored() {
+        let mut cfg = config();
+        cfg.motor_speed_kt = Some(5.0);
+        let r = run(ConstantWind { from_deg: 0.0, tws_kt: 0.0 }, START, mark(START, 0.0, 40.0), &cfg, 600).expect("motor on");
+        assert!(r.points.len() > 1);
+        assert!(r.points[1..].iter().all(|p| p.motoring), "{:?}", r.points);
     }
 
     /// The set of a current is where the water goes. A fair stream along
@@ -2152,6 +2165,7 @@ mod tests {
                 twa_deg: if tack == TackState::Port { 90.0 } else { -90.0 },
                 tws_kt: 10.0,
                 stw_kt: 6.0,
+                motoring: false,
             })
             .collect()
     }

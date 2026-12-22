@@ -102,19 +102,19 @@ fn watlev_dangerous(watlev: Option<i32>) -> bool {
     matches!(watlev, Some(1) | Some(2) | Some(4) | Some(5))
 }
 
-/// The RESTRN codes on a feature.
-fn restrictions(feature: &Feature) -> Vec<i32> {
+/// The codes in one of a feature's list attributes, such as RESTRN.
+fn codes(feature: &Feature, attribute: &str) -> Vec<i32> {
     let mut v: Vec<i32> = feature
-        .attribute_str("RESTRN")
+        .attribute_str(attribute)
         .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
         .unwrap_or_default();
-    v.extend(feature.attribute_int("RESTRN"));
+    v.extend(feature.attribute_int(attribute));
     v
 }
 
 /// Does the RESTRN list prohibit entry? Value 7 is "entry prohibited".
 fn entry_prohibited(feature: &Feature) -> bool {
-    restrictions(feature).contains(&7)
+    codes(feature, "RESTRN").contains(&7)
 }
 
 /// Does it restrict passage short of prohibiting it — "entry restricted"
@@ -123,7 +123,7 @@ fn entry_prohibited(feature: &Feature) -> bool {
 /// she may sail through, and a route should not pay for them: NOAA wraps
 /// whole bays in right-whale and no-discharge areas.
 fn passage_restricted(feature: &Feature) -> bool {
-    restrictions(feature).iter().any(|r| matches!(r, 8 | 14))
+    codes(feature, "RESTRN").iter().any(|r| matches!(r, 8 | 14))
 }
 
 /// An opening bridge — opening, swing, lifting, bascule or draw (CATBRG
@@ -185,6 +185,22 @@ pub fn classify(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
         "PONTON" | "DAMCON" | "SLCONS" | "FLODOC" | "HULKES" | "DYKCON" | "CAUSWY" | "GATCON" => {
             Some(Severity::Hard)
         }
+        // And those that stand or float in open water: bridge and power-line
+        // pylons, piles, dolphins, platforms, booms and log ponds.
+        "PYLONS" | "PILPNT" | "OFSPLF" | "OILBAR" | "LOGPON" => Some(Severity::Hard),
+        // A mooring buoy (CATMOR 7) is a thing to steer round, not a wall.
+        "MORFAC" => Some(match codes(feature, "CATMOR").contains(&7) {
+            true => Severity::Soft,
+            false => Severity::Hard,
+        }),
+        // Stakes, traps, weirs and tunny nets: gone round where there is room.
+        "FSHFAC" => Some(Severity::Soft),
+        // Windmills and wind turbines (CATLMK 18, 19), which stand in the sea
+        // as well as on land.
+        "LNDMRK" => codes(feature, "CATLMK")
+            .iter()
+            .any(|c| matches!(c, 18 | 19))
+            .then_some(Severity::Hard),
         "UNSARE" => (!safety.unsare_navigable).then_some(Severity::Hard),
         "MARCUL" => Some(Severity::Hard),
         "RESARE" => {
@@ -462,6 +478,24 @@ mod tests {
         let mut relaxed = cfg();
         relaxed.unsare_navigable = true;
         assert_eq!(classify(&feature("UNSARE", &[]), &relaxed), None);
+    }
+
+    /// S-57 Appendix A: PYLONS, PILPNT, MORFAC, OFSPLF, OILBAR and LOGPON are
+    /// solid; CATMOR 7 is a mooring buoy; CATLMK 18 is a windmill, 19 a
+    /// windmotor and 17 a tower.
+    #[test]
+    fn what_stands_in_the_water_is_gone_round() {
+        let int = AttributeValue::Integer;
+        let of = |acronym: &str, attrs: &[(&str, AttributeValue)]| classify(&feature(acronym, attrs), &cfg());
+        for solid in ["PYLONS", "PILPNT", "MORFAC", "OFSPLF", "OILBAR", "LOGPON"] {
+            assert_eq!(of(solid, &[]), Some(Severity::Hard), "{solid}");
+        }
+        assert_eq!(of("MORFAC", &[("CATMOR", int(1))]), Some(Severity::Hard));
+        assert_eq!(of("MORFAC", &[("CATMOR", int(7))]), Some(Severity::Soft));
+        assert_eq!(of("FSHFAC", &[]), Some(Severity::Soft));
+        assert_eq!(of("LNDMRK", &[("CATLMK", int(19))]), Some(Severity::Hard));
+        assert_eq!(of("LNDMRK", &[("CATLMK", AttributeValue::String("17,19".into()))]), Some(Severity::Hard));
+        assert_eq!(of("LNDMRK", &[("CATLMK", int(17))]), None);
     }
 
     #[test]

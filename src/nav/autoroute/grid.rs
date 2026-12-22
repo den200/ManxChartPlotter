@@ -654,6 +654,26 @@ impl Grid {
         self.segment_clear_with(a, b, |g, x, y| g.passable_by(x, y, params))
     }
 
+    /// What the straight segment costs by the search's reckoning: its length,
+    /// each metre weighed by the offing kept there and any soft area. Stops
+    /// adding once past `limit`.
+    fn segment_cost(&self, a: [f64; 2], b: [f64; 2], params: &SearchParams, limit: f64) -> f64 {
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let steps = (length / (self.res * 0.5)).ceil().max(1.0) as usize;
+        let mut cost = 0.0;
+        for i in 0..steps {
+            let f = (i as f64 + 0.5) / steps as f64;
+            let p = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+            let Some((x, y)) = self.cell_of(p) else { return f64::MAX };
+            let weight = params.multiplier(self.hazard_distance(x, y), params.fade(p)) + self.soft_cost(x, y);
+            cost += weight * length / steps as f64;
+            if cost > limit {
+                break;
+            }
+        }
+        cost
+    }
+
     /// Does the segment pass through a soft area — a caution area, a
     /// restricted area short of prohibition, an exercise area? The route may,
     /// but the skipper should be told.
@@ -788,7 +808,7 @@ fn clip_segment(
     })
 }
 
-fn point_in_triangle(p: [f64; 2], t: [[f64; 2]; 3]) -> bool {
+pub(super) fn point_in_triangle(p: [f64; 2], t: [[f64; 2]; 3]) -> bool {
     let sign = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
         (a[0] - c[0]) * (b[1] - c[1]) - (b[0] - c[0]) * (a[1] - c[1])
     };
@@ -1060,23 +1080,66 @@ pub fn nudge_into(
     None
 }
 
-/// Pull the cell path taut: keep only the corners that matter, each surviving
-/// leg verified clear by the same supercover the rasterizer used.
+/// Pull the cell path taut: keep only the corners that matter.
+///
+/// Every surviving leg is verified clear by the same supercover the
+/// rasterizer used, and costs no more than the piece of path it replaces, by
+/// the search's own reckoning. Clear alone is not enough: the search goes
+/// round a point at the offing the skipper asked for, and the straight line
+/// that merely misses the rocks would undo it.
 pub fn string_pull(grid: &Grid, path: &[(usize, usize)], params: &SearchParams) -> Vec<[f64; 2]> {
     if path.is_empty() {
         return Vec::new();
     }
     let pts: Vec<[f64; 2]> = path.iter().map(|&(x, y)| grid.centre(x, y)).collect();
-    let mut out = vec![pts[0]];
-    let mut i = 0;
-    while i + 1 < pts.len() {
-        // Furthest j visible from i.
-        let mut j = pts.len() - 1;
-        while j > i + 1 && !grid.segment_clear_by(pts[i], pts[j], params) {
-            j -= 1;
+    // What the path has cost up to each of its cells.
+    let mut spent = vec![0.0];
+    for w in pts.windows(2) {
+        spent.push(spent.last().unwrap() + grid.segment_cost(w[0], w[1], params, f64::MAX));
+    }
+    let good = |i: usize, j: usize| {
+        // A hundredth and a cell over: the straight line crosses other cells
+        // than the path did, and their distances are rounded to the grid.
+        let limit = (spent[j] - spent[i]) * 1.01 + grid.res;
+        j == i + 1
+            || (grid.segment_clear_by(pts[i], pts[j], params)
+                && grid.segment_cost(pts[i], pts[j], params, limit) <= limit)
+    };
+
+    // Split where the path strays furthest from a leg that will not do …
+    let mut corners = vec![0];
+    let mut todo = vec![(0, pts.len() - 1)];
+    while let Some((i, j)) = todo.pop() {
+        if i == j {
+            continue;
         }
-        out.push(pts[j]);
-        i = j;
+        if good(i, j) {
+            corners.push(j);
+            continue;
+        }
+        let (a, b) = (pts[i], pts[j]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let off = |m: &usize| ((pts[*m][0] - a[0]) * dy - (pts[*m][1] - a[1]) * dx).abs();
+        // The middle one of equals, so that a straight run is halved.
+        let mid = (i + j) as i64 / 2;
+        let m = (i + 1..j)
+            .max_by(|p, q| {
+                let near = |m: &usize| -(*m as i64 - mid).abs();
+                off(p).total_cmp(&off(q)).then(near(p).cmp(&near(q)))
+            })
+            .unwrap();
+        todo.push((m, j));
+        todo.push((i, m));
+    }
+    // … then, from each corner, go to the furthest one that will.
+    let mut out = vec![pts[0]];
+    let mut at = 0;
+    while at + 1 < corners.len() {
+        at = (at + 2..corners.len())
+            .rev()
+            .find(|&next| good(corners[at], corners[next]))
+            .unwrap_or(at + 1);
+        out.push(pts[corners[at]]);
     }
     out
 }
@@ -1129,6 +1192,30 @@ mod tests {
         assert!(pulled
             .iter()
             .any(|p| p[1] < 3_800.0 || p[1] > 6_200.0));
+    }
+
+    /// With the default offings — never within 0.005 NM, 0.2 NM wanted,
+    /// 0.5 NM better — and open sea all round, the route passes an island at
+    /// the 370 m asked for. The search did; the pulled line used to shave the
+    /// corner at 13 m.
+    #[test]
+    fn pulling_the_route_taut_keeps_the_offing_the_search_kept() {
+        let mut grid = Grid::new([0.0, 0.0], [20_000.0, 20_000.0], 50.0);
+        let (a, b, c, d) =
+            ([9_000.0, 9_000.0], [11_000.0, 9_000.0], [11_000.0, 11_000.0], [9_000.0, 11_000.0]);
+        grid.stamp_triangle([a, b, c], true);
+        grid.stamp_triangle([a, c, d], true);
+        grid.finalize();
+        let p = SearchParams { offing_hard_m: 9.0, ..SearchParams::fixed(370.0, 926.0) };
+        // Aimed so that the straight line just misses the island's corner.
+        let start = grid.cell_of([1_000.0, 11_000.0]).unwrap();
+        let goal = grid.cell_of([19_000.0, 11_300.0]).unwrap();
+        let path = find_path(&grid, start, goal, &p).unwrap();
+        let pulled = string_pull(&grid, &path, &p);
+        for w in pulled.windows(2) {
+            assert!(grid.segment_clear(w[0], w[1], 370.0), "{pulled:?}");
+        }
+        assert!(pulled.len() <= 8, "and still taut: {} points", pulled.len());
     }
 
     #[test]

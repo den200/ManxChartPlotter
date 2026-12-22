@@ -607,6 +607,20 @@ fn stamp_chart(
     // the truth, so whatever a coarser chart said there is wiped — and on a
     // grid that starts closed, this is also what opens charted water.
     let mut covered = false;
+    // An opening bridge on a coarser chart, where this one looks closer: if
+    // it opens, this chart says so itself, and if it does not, the coarser
+    // chart's opening must not be carved through what this one shows there.
+    let mut overrule = |tri: [[f64; 2]; 3]| {
+        gates.retain(|span| {
+            let pts: Vec<_> = span.iter().flatten().collect();
+            let n = pts.len().max(1) as f64;
+            let centre = [
+                pts.iter().map(|p| p[0]).sum::<f64>() / n,
+                pts.iter().map(|p| p[1]).sum::<f64>() / n,
+            ];
+            !grid::point_in_triangle(centre, tri)
+        });
+    };
     for feature in &data.features {
         if !feature.is_coverage() || feature.attribute_int("CATCOV") != Some(1) {
             continue;
@@ -614,6 +628,7 @@ fn stamp_chart(
         if let Some(geom) = &feature.area_geometry {
             geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |tri| {
                 grid.clear_triangle(tri);
+                overrule(tri);
                 covered = true;
             });
         }
@@ -628,8 +643,10 @@ fn stamp_chart(
             [e.max_x, e.max_y],
             [e.min_x, e.max_y],
         );
-        grid.clear_triangle([sw, se, ne]);
-        grid.clear_triangle([sw, ne, nw]);
+        for tri in [[sw, se, ne], [sw, ne, nw]] {
+            grid.clear_triangle(tri);
+            overrule(tri);
+        }
     }
 
     let contour = safety.safety_contour_m();
@@ -1802,6 +1819,39 @@ mod tests {
         let (start, _) = end(at(0.0, 0.0));
         let (finish, _) = end(at(x1 + 5_000.0, 0.0));
         Choice { chart: sea.chart(cover), start, finish, land, half_width: h, island_top }
+    }
+
+    /// A small-scale chart shows an opening bridge between two shores; the
+    /// harbour chart over it shows the same bridge fixed. The harbour chart
+    /// is right, and there is no way through. Where it shows the bridge
+    /// opening as well, there is.
+    #[test]
+    fn a_finer_charts_fixed_bridge_is_not_opened_by_a_coarser_chart() {
+        let cover = rect(at(-6_000.0, -4_000.0), at(6_000.0, 4_000.0));
+        let bridged = |catbrg: i32| {
+            Sea::new()
+                .covered(cover)
+                .land(rect(at(-20.0, 100.0), at(20.0, 4_000.0)))
+                .land(rect(at(-20.0, -4_000.0), at(20.0, -100.0)))
+                .area(
+                    "BRIDGE",
+                    &[("CATBRG", AttributeValue::Integer(catbrg))],
+                    rect(at(-20.0, -100.0), at(20.0, 100.0)),
+                )
+        };
+        // CATBRG 1 is a fixed bridge, 5 a bascule.
+        let coarse = bridged(5).scale(90_000).chart(cover);
+        let (start, _) = end(at(-3_000.0, 0.0));
+        let (finish, _) = end(at(3_000.0, 0.0));
+        let through = |catbrg: i32| {
+            let fine = bridged(catbrg).scale(10_000).chart(cover);
+            // Shut in, the router moves an end to water that connects: it is
+            // crossing the bridge's line that tells.
+            corridor(&[fine.source(), coarse.source()], start, finish, &safety(), MARGIN_FACTORS[0])
+                .is_ok_and(|c| c.points[0][0] < at(-20.0, 0.0)[0] && c.points.last().unwrap()[0] > at(20.0, 0.0)[0])
+        };
+        assert!(through(5));
+        assert!(!through(1));
     }
 
     #[test]

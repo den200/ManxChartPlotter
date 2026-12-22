@@ -234,6 +234,9 @@ pub struct ChartCatalog {
     pub charts: Vec<ChartInfo>,
     /// Combined extent of all charts
     pub combined_extent: TileBounds,
+    /// Cells that are in the folder, with a key where they need one, and
+    /// could not be read: damaged, or refused by the decryption helper.
+    pub unreadable: Vec<String>,
 }
 
 impl ChartCatalog {
@@ -242,6 +245,7 @@ impl ChartCatalog {
         Self {
             charts: Vec::new(),
             combined_extent: TileBounds::default(),
+            unreadable: Vec::new(),
         }
     }
 
@@ -311,27 +315,32 @@ impl ChartCatalog {
 
         // Converting a cell is the slow step the first time (it is cached
         // after), and each cell is independent: do them side by side.
-        let s57_infos: Vec<ChartInfo> = {
+        let s57_infos: Vec<Result<ChartInfo, String>> = {
             use rayon::prelude::*;
             let shared: &CachedDecryptor = decryptor;
             s57_cells
                 .par_iter()
-                .filter_map(|path| {
-                    let bytes = match shared.s57_senc(path) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            log::warn!("S-57 {}: {e}", path.display());
-                            return None;
-                        }
+                .map(|path| {
+                    let failed = |why: String| {
+                        log::warn!("S-57 {}: {why}", path.display());
+                        path.file_stem().unwrap_or_default().to_string_lossy().into_owned()
                     };
-                    let header = SencReader::parse_header_only(&bytes)
-                        .map_err(|e| log::warn!("S-57 {}: {e:?}", path.display()))
-                        .ok()?;
-                    ChartInfo::from_header(header, path.clone())
+                    let bytes = shared.s57_senc(path).map_err(|e| failed(e.to_string()))?;
+                    let header =
+                        SencReader::parse_header_only(&bytes).map_err(|e| failed(format!("{e:?}")))?;
+                    ChartInfo::from_header(header, path.clone()).ok_or_else(|| failed("no extent".into()))
                 })
                 .collect()
         };
+        let mut unreadable = Vec::new();
         for info in s57_infos {
+            let info = match info {
+                Ok(info) => info,
+                Err(name) => {
+                    unreadable.push(name);
+                    continue;
+                }
+            };
             combined = Some(match combined {
                 Some(c) => c.union(&info.extent_mercator),
                 None => info.extent_mercator,
@@ -374,6 +383,7 @@ impl ChartCatalog {
                 Ok(b) => b,
                 Err(e) => {
                     log::warn!("Failed to decrypt {}: {}", chart_name, e);
+                    unreadable.push(chart_name);
                     continue;
                 }
             };
@@ -383,6 +393,7 @@ impl ChartCatalog {
                 Ok(h) => h,
                 Err(e) => {
                     log::warn!("Failed to parse header for {}: {:?}", chart_name, e);
+                    unreadable.push(chart_name);
                     continue;
                 }
             };
@@ -391,6 +402,7 @@ impl ChartCatalog {
                 Some(i) => i,
                 None => {
                     log::warn!("Chart {} has no extent, skipping", chart_name);
+                    unreadable.push(chart_name);
                     continue;
                 }
             };
@@ -460,6 +472,7 @@ impl ChartCatalog {
         Ok(Self {
             charts,
             combined_extent,
+            unreadable,
         })
     }
 
@@ -785,6 +798,11 @@ mod tests {
         assert_eq!(catalog.charts[0].name, "DK4TEST");
         assert_eq!(catalog.charts[0].native_scale, 22_000);
         assert_eq!(catalog.charts[0].extent_wgs84.max_lat, 56.0);
+
+        // A cell beside it that cannot be read is named, not just left out.
+        std::fs::write(cells.join("US5BAD.000"), b"not an S-57 cell").unwrap();
+        assert_eq!(scan(&index_file).unwrap().unreadable, ["US5BAD"]);
+        std::fs::remove_file(cells.join("US5BAD.000")).unwrap();
 
         // The file changes (a new edition): the index no longer speaks for it.
         std::fs::write(&cell, b"a different, longer encrypted file").unwrap();

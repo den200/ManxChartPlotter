@@ -193,7 +193,13 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
             merc(points[i].pos),
             merc(points[i + 1].pos),
         );
-        if (b[0] - a[0]).hypot(b[1] - a[1]) < cable && c.grid.segment_clear_by(a, n, &c.params) {
+        // Not beside an opening bridge, where the points line the boat up.
+        let at_gate = c
+            .params
+            .gates
+            .iter()
+            .any(|g| (b[0] - g[0]).hypot(b[1] - g[1]) < c.params.gate_taper_m);
+        if !at_gate && (b[0] - a[0]).hypot(b[1] - a[1]) < cable && c.grid.segment_clear_by(a, n, &c.params) {
             points.remove(i);
         } else {
             i += 1;
@@ -432,7 +438,7 @@ fn time_polyline(
     let mut t = depart_ms;
     // No tack until the first leg is sailed: leaving on either is free.
     let mut tack: Option<TackState> = None;
-    let (mut warned_calm, mut warned_limit) = (false, false);
+    let (mut warned_calm, mut warned_limit, mut warned_stream) = (false, false, false);
     for w in pts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let (lat, _) = Projection::to_wgs84(a[0], a[1]);
@@ -467,18 +473,40 @@ fn time_polyline(
                 .current
                 .map(|c| c.current(p, t))
                 .unwrap_or((0.0, 0.0));
+            let ground_m = (q[0] - p[0]).hypot(q[1] - p[1]) / k;
+            // How long the leg takes when still water would take `still_ms`:
+            // the stream along it helps or hinders. One the boat cannot stem
+            // has no answer, and is said rather than hidden.
+            let foul = std::cell::Cell::new(false);
+            let in_stream = |still_ms: i64| -> i64 {
+                if ground_m < 1.0 || still_ms <= 0 {
+                    return still_ms;
+                }
+                let along = (current.0 * (q[0] - p[0]) + current.1 * (q[1] - p[1])) / (ground_m * k);
+                let over_ground = ground_m / (still_ms as f64 / 1000.0) + along;
+                // Less than half a knot made good is not a passage.
+                if over_ground < 0.25 {
+                    foul.set(true);
+                    return still_ms;
+                }
+                (ground_m / over_ground * 1000.0) as i64
+            };
             // With the stream folded in first; if the heading-against-drift
             // iteration will not settle (a cross-stream at the edge of the
-            // no-go zone), the leg is timed on the wind alone rather than
-            // written off as calm.
+            // no-go zone), the leg is timed on the wind, and the stream's
+            // push along it, rather than written off as calm.
             let legs = isochrone::closing_legs(
                 &input, p, t, tack, q, k, wind_from, tws, current, wave_f, tack_pen, gybe_pen,
             )
             .or_else(|| {
-                isochrone::closing_legs(
+                let mut legs = isochrone::closing_legs(
                     &input, p, t, tack, q, k, wind_from, tws, (0.0, 0.0), wave_f, tack_pen,
                     gybe_pen,
-                )
+                )?;
+                if let Some(end) = legs.last_mut() {
+                    end.end_time_ms = t + in_stream(end.end_time_ms - t);
+                }
+                Some(legs)
             });
             match legs {
                 Some(legs) if !legs.is_empty() => {
@@ -497,10 +525,18 @@ fn time_polyline(
                              at {v:.0} kn under engine"
                         ));
                     }
-                    let ground_m = (q[0] - p[0]).hypot(q[1] - p[1]) / k;
-                    t += (ground_m / (v * crate::geo::METRES_PER_NM / 3600.0) * 1000.0) as i64;
+                    t += in_stream((ground_m / (v * crate::geo::METRES_PER_NM / 3600.0) * 1000.0) as i64);
                     first.get_or_insert((0.0, tws, v, tack.unwrap_or(TackState::Starboard), true));
                 }
+            }
+            if foul.get() && !warned_stream {
+                warned_stream = true;
+                let at = to_latlon(p);
+                warnings.push(format!(
+                    "the stream near {} runs against the boat as fast as she sails, or \
+                     faster — wait for it to turn; the times from there on leave it out",
+                    crate::nav::pointfx::place_label(at.lat, at.lon)
+                ));
             }
         }
         let (twa, tws, stw, leg_tack, motoring) =
@@ -566,12 +602,16 @@ pub fn find_corridor(
         if attempt > 0 {
             progress("no way through nearby — searching a wider area".into());
         }
-        let found = with_chart_sources(chart_dir, start, finish, factor, |sources| {
+        let (found, unread) = with_chart_sources(chart_dir, start, finish, factor, |sources| {
             progress(format!("finding safe water across {} chart(s)", sources.len()));
             autoroute::corridor(sources, start, finish, safety, factor)
         })?;
         match found {
-            Ok(c) => return Ok(c),
+            Ok(mut c) => {
+                // First, where it will be read.
+                c.warnings.splice(0..0, unread);
+                return Ok(c);
+            }
             Err(e @ (autoroute::PlanError::Unreachable | autoroute::PlanError::Disconnected)) => {
                 let span_nm = crate::geo::distance_m(start, finish) / crate::geo::METRES_PER_NM;
                 searched_nm = (span_nm * factor).max(8.0);
@@ -711,7 +751,8 @@ pub fn plan_from_chart_dir(
 ///
 /// A callback rather than a return value because the sources borrow the
 /// catalog, the keys and the decryptor: the whole chain has to outlive the
-/// use, and the closure scope is the honest way to say so. The box is the
+/// use, and the closure scope is the honest way to say so. With its answer
+/// comes a warning naming any chart that could not be read. The box is the
 /// same [`autoroute::passage_box`] the grid is built on, so no part of the
 /// grid is left to coarser charts than it should be.
 pub fn with_chart_sources<T>(
@@ -720,7 +761,7 @@ pub fn with_chart_sources<T>(
     finish: LatLon,
     margin_factor: f64,
     f: impl FnOnce(&[ChartSource<'_>]) -> T,
-) -> Result<T, String> {
+) -> Result<(T, Option<String>), String> {
     use crate::cache::CachedDecryptor;
     use crate::decrypt::KeyStore;
     use crate::senc::ChartCatalog;
@@ -742,7 +783,7 @@ pub fn with_chart_sources<T>(
     let decryptor = Mutex::new(decryptor);
     let builder = TileBuilder::with_cache(&catalog, &keys, &decryptor, &chart_cache, &coverage_cache);
     let mut loaded = Vec::new();
-    let mut skipped = 0usize;
+    let mut unread = catalog.unreadable.clone();
     for info in catalog.charts.iter().filter(|c| {
         c.extent_mercator.min_x <= max[0]
             && c.extent_mercator.max_x >= min[0]
@@ -755,21 +796,35 @@ pub fn with_chart_sources<T>(
         match builder.load_chart(info) {
             Ok(chart) => loaded.push((chart, info)),
             Err(e) => {
-                skipped += 1;
+                unread.push(info.name.clone());
                 log::warn!("route: skipping {}: {e}", info.name);
             }
         }
-    }
-    if skipped > 0 {
-        // Their water stays closed on the grid, which is safe; it may also
-        // be why no route is found.
-        log::warn!("route: {skipped} chart(s) could not be read and count as land");
     }
     let sources: Vec<ChartSource> = loaded
         .iter()
         .map(|(data, info)| ChartSource { data, info })
         .collect();
-    Ok(f(&sources))
+    Ok((f(&sources), unread_warning(&unread)))
+}
+
+/// What to say about charts that could not be read. Water only they cover
+/// stays closed, but where a coarser chart lies beneath, the route goes by
+/// that one — and knows nothing of the rocks only the missing chart shows.
+fn unread_warning(names: &[String]) -> Option<String> {
+    const NAMED: usize = 5;
+    if names.is_empty() {
+        return None;
+    }
+    let more = match names.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Some(format!(
+        "CHARTS NOT READ: {}{more}. Dangers only they show are not avoided — do not use the \
+         route where they lie until they load",
+        names[..names.len().min(NAMED)].join(", ")
+    ))
 }
 
 fn merc(p: LatLon) -> [f64; 2] {
@@ -780,6 +835,49 @@ fn merc(p: LatLon) -> [f64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names, but not two hundred of them.
+    #[test]
+    fn charts_that_could_not_be_read_are_named() {
+        assert_eq!(unread_warning(&[]), None);
+        let names: Vec<String> = (1..=7).map(|i| format!("DK{i}")).collect();
+        assert!(unread_warning(&names[..1]).unwrap().contains("DK1. "));
+        assert!(unread_warning(&names).unwrap().contains("DK5 and 2 more"));
+    }
+
+    struct Stream(f64, f64);
+    impl isochrone::CurrentField for Stream {
+        fn current(&self, _: [f64; 2], _: i64) -> (f64, f64) {
+            (self.0, self.1)
+        }
+        fn max_speed_ms(&self) -> f64 {
+            self.0.hypot(self.1)
+        }
+    }
+
+    /// Two miles east in a flat calm, 4 kn under engine, against 6 kn of
+    /// stream: nobody arrives, and the route has to say so instead of giving
+    /// half an hour. Against 2 kn it is 2 NM at 2 kn made good, an hour; with
+    /// 2 kn behind her, 20 minutes.
+    #[test]
+    fn a_stream_she_cannot_stem_is_reported() {
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let config = RoutingConfig { motor_speed_kt: None, ..RoutingConfig::default() };
+        let calm = ConstantWind { from_deg: 0.0, tws_kt: 0.0 };
+        let pts = [here(), sail_from(here(), 90.0, 2.0)];
+        let kn = crate::geo::METRES_PER_NM / 3600.0;
+        let go = |set_kt: f64| {
+            let stream = Stream(set_kt * kn, 0.0);
+            let input = IsochroneInput { current: Some(&stream), ..timing_input(&polar, &calm, None, &config) };
+            let (hours, notes, _) = hours_and_notes(&input, &pts);
+            (hours, notes.iter().filter(|n| n.contains("runs against the boat")).count())
+        };
+        assert_eq!(go(-6.0).1, 1);
+        let (against, with) = (go(-2.0), go(2.0));
+        assert_eq!((against.1, with.1), (0, 0));
+        assert!((against.0 - 1.0).abs() < 0.01, "{against:?}");
+        assert!((with.0 - 1.0 / 3.0).abs() < 0.01, "{with:?}");
+    }
 
     #[test]
     fn the_shipped_polar_parses_and_sails() {
