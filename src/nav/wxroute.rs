@@ -601,7 +601,6 @@ fn time_polyline(
         for i in 0..chunks {
             let p = lerp(a, b, i as f64 / chunks as f64);
             let q = lerp(a, b, (i + 1) as f64 / chunks as f64);
-            let (wind_from, tws) = base.wind.wind(p, t);
             let hs = base.waves.and_then(|w| w.wave_height_m(p, t));
             within_limits(p, t)?;
             let wave_f = match hs {
@@ -614,6 +613,8 @@ fn time_polyline(
                 .current
                 .map(|c| c.current(p, t))
                 .unwrap_or((0.0, 0.0));
+            let (over_ground, kt) = base.wind.wind(p, t);
+            let (wind_from, tws) = isochrone::wind_on_water(over_ground, kt, current);
             let ground_m = (q[0] - p[0]).hypot(q[1] - p[1]) / k;
             // How long the leg takes when still water would take `still_ms`:
             // the stream along it helps or hinders. One the boat cannot stem
@@ -639,6 +640,11 @@ fn time_polyline(
             let legs = isochrone::closing_legs(
                 &input, p, t, tack, q, k, wind_from, tws, current, wave_f, tack_pen, gybe_pen,
             )
+            // Nor is it one under sail, however long she would hold out.
+            .filter(|legs| {
+                let takes = legs.last().map_or(0, |l| l.end_time_ms - t) - tack_pen - gybe_pen;
+                current == (0.0, 0.0) || takes as f64 / 1000.0 * 0.25 <= ground_m
+            })
             .or_else(|| {
                 let mut legs = isochrone::closing_legs(
                     &input, p, t, tack, q, k, wind_from, tws, (0.0, 0.0), wave_f, tack_pen,
@@ -646,6 +652,10 @@ fn time_polyline(
                 )?;
                 if let Some(end) = legs.last_mut() {
                     end.end_time_ms = t + in_stream(end.end_time_ms - t);
+                }
+                // Sails that cannot stem it are no way along: the engine may.
+                if foul.replace(false) {
+                    return None;
                 }
                 Some(legs)
             });
@@ -691,7 +701,7 @@ fn time_polyline(
                     if !warned_calm {
                         warned_calm = true;
                         warnings.push(format!(
-                            "no sailing wind for part of the route; that part is timed \
+                            "too little wind to sail part of the route; that part is timed \
                              at {engine_kt:.0} kn under engine"
                         ));
                     }
@@ -1441,6 +1451,14 @@ mod tests {
         assert_eq!((against.1, with.1), (0, 0));
         assert!((against.0 - 1.0).abs() < 0.01, "{against:?}");
         assert!((with.0 - 1.0 / 3.0).abs() < 0.01, "{with:?}");
+        // Two knots of wind does not sail her against two of stream either:
+        // the engine takes that hour too, and the route says so.
+        let light = ConstantWind { from_deg: 0.0, tws_kt: 2.0 };
+        let stream = Stream(-2.0 * kn, 0.0);
+        let input = IsochroneInput { current: Some(&stream), ..timing_input(&polar, &light, None, &config) };
+        let (hours, notes, _) = hours_and_notes(&input, &pts);
+        assert!((hours - 1.0).abs() < 0.01, "{hours} h");
+        assert_eq!(count(&notes, NO_WIND), 1, "{notes:?}");
     }
 
     #[test]
@@ -1750,7 +1768,7 @@ mod tests {
     }
 
     const NO_BETTER_WAY: &str = "no better way was found across";
-    const NO_WIND: &str = "no sailing wind for part of the route";
+    const NO_WIND: &str = "too little wind to sail part of the route";
     const OUTRUNS: &str = "the passage outruns the forecast";
 
     // ---- errors ----

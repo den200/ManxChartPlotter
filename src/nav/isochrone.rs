@@ -133,6 +133,23 @@ pub(crate) fn limit_broken(
         .map(|m| LimitBroken::Waves { m, max: c.max_wave_m })
 }
 
+/// The wind the sails feel, from the wind over the ground (from, knots) and
+/// the current (m/s east, north): a boat is carried by the water, and so
+/// loses the wind that runs with it and gains the wind against it. The polar
+/// is entered with this one (§5); the forecast, and the crew's limits, are of
+/// the other. A calm (Beaufort 0, under a knot) stays one: nobody sets sail
+/// for the draught of the stream, they start the engine.
+pub(crate) fn wind_on_water(from: Bam, kt: f64, current_ms: (f64, f64)) -> (Bam, f64) {
+    if kt < 1.0 || current_ms == (0.0, 0.0) {
+        return (from, kt);
+    }
+    // Vectors to where the wind comes from; the current adds to that.
+    let rad = bam_to_rad(from);
+    let east = kt * rad.sin() + current_ms.0 * MS_TO_KNOTS_INV;
+    let north = kt * rad.cos() + current_ms.1 * MS_TO_KNOTS_INV;
+    (deg_to_bam(east.atan2(north).to_degrees()), east.hypot(north))
+}
+
 /// The share of the polar the crew sails there and then.
 fn crew_factor(input: &IsochroneInput<'_>, pos: [f64; 2], time_ms: i64) -> f64 {
     let c = input.config;
@@ -507,7 +524,6 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
 
         for &pi in &frontier {
             let parent = arena[pi as usize];
-            let (wind_from, tws) = input.wind.wind(parent.pos, parent.time_ms);
             if !conditions_ok(input, parent.pos, parent.time_ms) {
                 continue; // §7.5 hard weather limits: do not sail out of here
             }
@@ -520,6 +536,8 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
                 .current
                 .map(|c| c.current(parent.pos, parent.time_ms))
                 .unwrap_or((0.0, 0.0));
+            let (over_ground, kt) = input.wind.wind(parent.pos, parent.time_ms);
+            let (wind_from, tws) = wind_on_water(over_ground, kt, current_ms);
             let (lat, _) = Projection::to_wgs84(parent.pos[0], parent.pos[1]);
             let k = 1.0 / lat.to_radians().cos();
 
@@ -2764,6 +2782,17 @@ mod tests {
         }
     }
 
+    /// A northerly that stays 10 kn over the water while the stream of
+    /// [`SetBackForAnHour`] runs, so that the stream is all that changes.
+    struct NortherlyOnThatWater;
+
+    impl WindField for NortherlyOnThatWater {
+        fn wind(&self, _pos: [f64; 2], t: i64) -> (Bam, f64) {
+            // Going 10 kn south over water that goes 8 kn west.
+            if t < 3_600_000 { (deg_to_bam(8f64.atan2(10.0).to_degrees()), 164f64.sqrt()) } else { (0, 10.0) }
+        }
+    }
+
     /// Losing ground for a few rings is not a stall: 40 rings is. Every
     /// heading loses ground for the first hour (six rings); then the stream
     /// is slack and the passage goes on. Stemming it at 6 kn is the best
@@ -2773,10 +2802,9 @@ mod tests {
     fn being_set_back_for_a_few_rings_is_not_a_stall() {
         let p = polar();
         let cfg = config();
-        let wind = ConstantWind { from_deg: 0.0, tws_kt: 10.0 };
         let r = solve(&IsochroneInput {
             current: Some(&SetBackForAnHour),
-            ..open_water(&p, &wind, &cfg, mark(START, 90.0, 6.0), 600)
+            ..open_water(&p, &NortherlyOnThatWater, &cfg, mark(START, 90.0, 6.0), 600)
         })
         .expect("the stream turns; the passage goes on");
         let best = 1.0 + 8.0 / 6.0;
@@ -2789,10 +2817,9 @@ mod tests {
     fn being_set_back_the_route_stems_the_stream() {
         let p = polar();
         let cfg = config();
-        let wind = ConstantWind { from_deg: 0.0, tws_kt: 10.0 };
         let r = solve(&IsochroneInput {
             current: Some(&SetBackForAnHour),
-            ..open_water(&p, &wind, &cfg, mark(START, 90.0, 6.0), 600)
+            ..open_water(&p, &NortherlyOnThatWater, &cfg, mark(START, 90.0, 6.0), 600)
         })
         .expect("the stream turns; the passage goes on");
         let best = 1.0 + 8.0 / 6.0;
@@ -3856,27 +3883,70 @@ twa/tws\t6\t20
     }
 
     /// Sailing across a stream, the course to steer lies well off the
-    /// bearing of the mark: a westerly, a mark 12 nm north, 3 kn setting
-    /// east, and the boat must hold some 30° to windward of the rhumb line
-    /// to stem it — a heading only the full fan offers, neither VMG heading
-    /// nor the ring behind. Zermelo's optimum for the polar in uniform
-    /// water is the bound either way.
+    /// bearing of the mark: a 10 kn westerly, a mark 12 nm north, 2 kn
+    /// setting east, which leaves 8 kn of wind on the water. She makes some
+    /// 5 kn there and must hold 24° to windward of the rhumb line to stem it
+    /// — a heading only the full fan offers, neither VMG heading nor the
+    /// ring behind. Zermelo's optimum for the polar in uniform water is the
+    /// bound either way. In 3 kn she has 7 kn of wind and at best 2.7 kn to
+    /// windward at 45°: she cannot hold her ground, and there is no route.
     #[test]
     fn a_cross_stream_is_stemmed_with_the_full_fan() {
         let p = polar();
         let cfg = config();
         let wind = ConstantWind { from_deg: 270.0, tws_kt: 10.0 };
-        let stream = ConstantCurrent { set_deg: 90.0, drift_kt: 3.0 };
         let l_nm = 12.0;
-        let r = solve(&IsochroneInput {
-            current: Some(&stream),
-            ..open_water(&p, &wind, &cfg, mark(START, 0.0, l_nm), 600)
-        })
-        .expect("a 6 kn boat stems a 3 kn stream");
-        let best_h = l_nm / best_made_good_in_stream_kt(&p, 270.0, 10.0, 0.0, (3.0, 0.0));
+        let go = |drift_kt| {
+            let stream = ConstantCurrent { set_deg: 90.0, drift_kt };
+            solve(&IsochroneInput {
+                current: Some(&stream),
+                ..open_water(&p, &wind, &cfg, mark(START, 0.0, l_nm), 600)
+            })
+        };
+        assert!(go(3.0).is_err());
+        let r = go(2.0).expect("a 5 kn boat stems a 2 kn stream");
+        let best_h = l_nm / best_made_good_in_stream_kt(&p, 270.0, 8.0, 0.0, (2.0, 0.0));
         let got = hours(&r);
         assert!(got >= best_h * 0.995, "{got:.3} h beats Zermelo's {best_h:.3} h");
         assert!(got <= best_h * 1.015, "{got:.3} h against Zermelo's {best_h:.3} h");
+    }
+
+    /// The polar is entered with the wind over the water (§5). Beating
+    /// north in 10 kn, 1.5 kn of stream running with the wind takes as much
+    /// off it, and 1.5 kn against adds it: 8.5 and 11.5 kn on the sails.
+    /// Zermelo's optimum in each is the time to beat her against.
+    #[test]
+    fn a_beat_is_sailed_in_the_wind_over_the_water() {
+        let p = polar();
+        let cfg = RoutingConfig { tack_penalty_day_s: 0, ..config() };
+        let wind = ConstantWind { from_deg: 0.0, tws_kt: 10.0 };
+        for (north_kt, on_water) in [(-1.5, 8.5), (1.5, 11.5)] {
+            let stream = ConstantCurrent { set_deg: if north_kt > 0.0 { 0.0 } else { 180.0 }, drift_kt: 1.5 };
+            let input = open_water(&p, &wind, &cfg, mark(START, 0.0, 6.0), 600);
+            let got = hours(&solve(&IsochroneInput { current: Some(&stream), ..input }).unwrap());
+            let best_h = 6.0 / best_made_good_in_stream_kt(&p, 0.0, on_water, 0.0, (0.0, north_kt));
+            assert!((got - best_h).abs() / best_h < 0.015, "{got:.3} h against {best_h:.3} h");
+        }
+    }
+
+    #[test]
+    fn the_wind_on_the_water_is_the_wind_less_the_stream() {
+        let on = |from_deg: f64, kt: f64, east_kt: f64, north_kt: f64| {
+            let c = (east_kt / MS_TO_KNOTS_INV, north_kt / MS_TO_KNOTS_INV);
+            let (from, kt) = wind_on_water(deg_to_bam(from_deg), kt, c);
+            (bam_to_rad(from).to_degrees().rem_euclid(360.0), kt)
+        };
+        let near = |a: (f64, f64), b: (f64, f64)| {
+            assert!(signed_diff_deg(deg_to_bam(a.0), deg_to_bam(b.0)).abs() < 0.02 && (a.1 - b.1).abs() < 0.01, "{a:?} {b:?}");
+        };
+        near(on(0.0, 10.0, 0.0, 3.0), (0.0, 13.0));
+        near(on(0.0, 10.0, 0.0, -3.0), (0.0, 7.0));
+        // Ten knots each way: from the north-east, 14.1 kn.
+        near(on(0.0, 10.0, 10.0, 0.0), (45.0, 200f64.sqrt()));
+        // A calm is a calm, however the water moves.
+        assert_eq!(on(0.0, 0.0, -2.0, 0.0).1, 0.0);
+        // Drifting with the wind at its own speed there is none.
+        assert!(on(90.0, 2.0, -2.0, 0.0).1 < 1e-3);
     }
 
     /// The mark lies exactly on one tack's course made good, the stream
