@@ -235,13 +235,31 @@ pub fn install(
 
     // Swap it in.
     let dest = region_dir(root, code);
-    let _ = std::fs::remove_dir_all(&dest);
-    std::fs::rename(&staging, &dest).map_err(|e| {
+    swap_in(&staging, &dest, &base.join(format!(".{code}.old"))).map_err(|e| {
         cleanup();
         format!("cannot move the charts into place: {e}")
     })?;
     let _ = std::fs::remove_file(&part);
     Ok(record)
+}
+
+/// Put `new` where `dest` is. What was there is kept aside until that has
+/// worked, and put back if it does not: a failed update must not leave the
+/// boat with no charts at all.
+fn swap_in(new: &Path, dest: &Path, aside: &Path) -> std::io::Result<()> {
+    let replacing = dest.exists();
+    if replacing {
+        let _ = std::fs::remove_dir_all(aside);
+        std::fs::rename(dest, aside)?;
+    }
+    if let Err(e) = std::fs::rename(new, dest) {
+        if replacing {
+            std::fs::rename(aside, dest)?;
+        }
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(aside);
+    Ok(())
 }
 
 /// Download a package to `part`, resuming after a request that ends early.
@@ -378,6 +396,26 @@ pub fn update_available(installed: &Installed, remote: &Remote) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The new package replaces the old one; one that cannot be moved in
+    /// leaves the old one where it was.
+    #[test]
+    fn a_failed_swap_keeps_the_charts_there_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::create_dir(at("MA")).unwrap();
+        std::fs::write(at("MA").join("edition"), "old").unwrap();
+        let edition = || std::fs::read_to_string(at("MA").join("edition")).unwrap();
+
+        assert!(swap_in(&at("no such package"), &at("MA"), &at("aside")).is_err());
+        assert_eq!(edition(), "old");
+
+        std::fs::create_dir(at("new")).unwrap();
+        std::fs::write(at("new").join("edition"), "new").unwrap();
+        swap_in(&at("new"), &at("MA"), &at("aside")).unwrap();
+        assert_eq!(edition(), "new");
+        assert!(!at("aside").exists() && !at("new").exists());
+    }
 
     /// A package is unpacked from its ENC_ROOT down, and nothing outside
     /// ENC_ROOT — or outside the folder — is written.

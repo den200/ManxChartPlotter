@@ -266,7 +266,9 @@ impl Module {
 
     /// The first row of a field, by label.
     pub fn row_map(&self, field: &Field, ucs2: bool) -> Result<HashMap<String, Value>> {
-        let defn = &self.defns[&field.tag];
+        let Some(defn) = self.defns.get(&field.tag) else {
+            return bad(format!("no description for field {}", field.tag));
+        };
         let rows = self.decode(field, ucs2)?;
         let row = rows.into_iter().next().unwrap_or_default();
         Ok(defn.labels.iter().cloned().zip(row).collect())
@@ -380,7 +382,9 @@ fn parse_one(f: &str) -> Result<Format> {
             .map(Some)
             .map_err(|_| Iso8211Error::Malformed(format!("format width {f:?}")))
     };
-    let (kind, rest) = f.split_at(1);
+    let Some((kind, rest)) = f.split_at_checked(1) else {
+        return bad(format!("format {f:?}"));
+    };
     Ok(match kind {
         "A" => Format::A(width(rest)?),
         "I" => Format::I(width(rest)?),
@@ -396,7 +400,7 @@ fn parse_one(f: &str) -> Result<Format> {
                 b'2' => true,
                 _ => return bad(format!("binary format {f:?}")),
             };
-            let width = (b[1] - b'0') as usize;
+            let width = b[1].wrapping_sub(b'0') as usize;
             if !matches!(width, 1 | 2 | 4) {
                 return bad(format!("binary width {f:?}"));
             }
@@ -527,6 +531,20 @@ mod tests {
         // Vector and feature records follow.
         assert!(m.records.iter().any(|r| r.field("VRID").is_some()));
         assert!(m.records.iter().any(|r| r.field("FRID").is_some()));
+    }
+
+    /// A field no directory entry describes, and formats that are empty, not
+    /// ASCII or cut short, are errors. They panicked, and as the chart folder
+    /// is remembered, so did every start after.
+    #[test]
+    fn undescribed_fields_and_nonsense_formats_are_errors() {
+        let bytes = include_bytes!("../../tests/fixtures/s57/US4MA1BD.000");
+        let m = Module::parse(bytes).unwrap();
+        let stray = Field { tag: "XXXX".into(), data: vec![0; 4] };
+        assert!(m.row_map(&stray, false).is_err());
+        for f in ["(2)", "é", "(3é)", "b1", "b1/", "b1\u{1}"] {
+            assert!(parse_formats(f).is_err(), "{f:?}");
+        }
     }
 
     /// Every length in an ISO 8211 file comes from the file. Cut short at

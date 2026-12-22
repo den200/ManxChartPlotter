@@ -291,6 +291,31 @@ fn ruin(row: &HashMap<String, Value>) -> i64 {
     int(row, "RUIN").max(1)
 }
 
+/// The update files beside a base cell (`.001`, `.002`, …), in order.
+///
+/// They need not start at 001: a base re-issued with updates 1 to 5 already
+/// in it is followed by `.006`.
+pub fn update_files(base: &std::path::Path) -> Vec<(u32, std::path::PathBuf)> {
+    let dir = match base.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_stem() == base.file_stem())
+        .filter_map(|p| {
+            let ext = p.extension()?.to_str()?;
+            let n = ext.bytes().all(|b| b.is_ascii_digit()).then(|| ext.parse().ok())??;
+            (ext.len() == 3 && n > 0).then_some((n, p))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
 impl Cell {
     /// Read a base cell (`.000`) and apply the update files beside it.
     pub fn open(path: &std::path::Path) -> Result<Self> {
@@ -301,13 +326,17 @@ impl Cell {
             })
         };
         let mut cell = Self::parse_base(&read(path)?)?;
-        for n in 1..=999u32 {
-            let upd = path.with_extension(format!("{n:03}"));
-            if !upd.exists() {
-                break;
+        for (n, upd) in update_files(path) {
+            if n > cell.dataset.update + 1 {
+                // OpenCPN carries on past a missing update too.
+                log::warn!(
+                    "S-57 {}: update(s) {:03} to {:03} are missing; the chart may not be complete",
+                    path.display(),
+                    cell.dataset.update + 1,
+                    n - 1
+                );
             }
-            let bytes = read(&upd)?;
-            cell.apply_update(&bytes)?;
+            cell.apply_update(&read(&upd)?)?;
         }
         Ok(cell)
     }

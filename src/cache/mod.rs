@@ -18,6 +18,7 @@ pub use cached_decryptor::CachedDecryptor;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What every cached file's name starts with: a converted free S-57 cell.
 pub const FREE_PREFIX: &str = "s57_";
@@ -97,11 +98,27 @@ impl SencCache {
         // Written aside and renamed into place: several cells are converted
         // in parallel, and a reader must never see half a file.
         let path = self.cache_path(chart_name);
-        let tmp = path.with_extension(format!("senc.tmp{}", std::process::id()));
+        // Two threads can be converting the same cell, so the name is unique.
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("senc.tmp{}-{serial}", std::process::id()));
         let mut file = fs::File::create(&tmp)?;
         file.write_all(data)?;
+        // On the disk before it gets its name: a boat's power goes without
+        // warning, and the name could otherwise outlive the contents.
+        file.sync_data()?;
         drop(file);
         fs::rename(&tmp, &path)
+    }
+
+    /// Delete the cached files whose name (without `.senc`) `stale` picks.
+    pub fn remove_where(&self, stale: impl Fn(&str) -> bool) {
+        for entry in fs::read_dir(&self.cache_dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.strip_suffix(".senc").is_some_and(&stale) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Clear all cached files
