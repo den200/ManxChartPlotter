@@ -18,6 +18,9 @@ use super::iso8211::{Field, Module, Value};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CellError {
+    /// S-57 Appendix B.1: an update with edition number 0 cancels its cell.
+    #[error("the chart has been withdrawn by its producer")]
+    Cancelled,
     #[error(transparent)]
     Iso(#[from] super::iso8211::Iso8211Error),
     #[error("S-57: {0}")]
@@ -361,6 +364,9 @@ impl Cell {
             if (edtn != 0 && edtn != self.dataset.edition) || updn <= self.dataset.update {
                 return Ok(());
             }
+            if edtn == 0 && row.contains_key("EDTN") {
+                return Err(CellError::Cancelled);
+            }
         }
         self.read_records(&m, true)?;
         self.updates_applied += 1;
@@ -608,6 +614,20 @@ mod tests {
                 assert!(cell.vectors.contains_key(&p.name), "dangling {:?} after updates", p.name);
             }
         }
+    }
+
+    /// S-57 Appendix B.1, "Dataset cancellation": an update whose EDTN is 0
+    /// withdraws the cell, which must not go on being shown as current.
+    #[test]
+    fn an_update_to_edition_zero_withdraws_the_cell() {
+        let mut update = fixture("001");
+        let name = b"US4MA1BD.001\x1f";
+        let at = update.windows(name.len()).position(|w| w == name).unwrap() + name.len();
+        for b in update[at..].iter_mut().take_while(|b| **b != 0x1f) {
+            *b = b'0';
+        }
+        let mut cell = Cell::parse_base(&fixture("000")).unwrap();
+        assert!(matches!(cell.apply_update(&update), Err(CellError::Cancelled)));
     }
 
     /// A cell cut short anywhere — a download that stopped, a card pulled
