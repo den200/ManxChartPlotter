@@ -56,6 +56,14 @@ impl CpaAlarm {
     }
 }
 
+impl CpaAlarm {
+    /// Outside the limits, but not by enough to clear an alarm already
+    /// raised: within a fifth of them.
+    pub fn held_by(&self, cpa: Option<(f32, f32)>) -> bool {
+        CpaAlarm { distance_m: self.distance_m * 1.2, seconds: self.seconds * 1.2 }.triggered_by(cpa)
+    }
+}
+
 /// Roughly how far the S-52 target symbol reaches from its pivot, in points.
 /// Used only to keep the overlay's text and rings clear of the glyph — the
 /// glyph's real geometry belongs to the presentation library.

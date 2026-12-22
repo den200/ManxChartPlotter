@@ -178,6 +178,18 @@ pub fn notice(ctx: &Context, safety: &mut SafetyView, actions: &mut Vec<UiAction
     }
 }
 
+/// The alarms the banner has room for, and how many it leaves out: a man
+/// overboard always, then what is ringing, then what was silenced.
+fn banner_rows(alarms: &[AlarmLine]) -> (Vec<&AlarmLine>, usize) {
+    const ROOM: usize = 4;
+    let mob = crate::nav::alarms::AlarmKey::ManOverboard.title();
+    let mut rows: Vec<_> = alarms.iter().collect();
+    rows.sort_by_key(|a| (a.title != mob, a.acknowledged));
+    let more = rows.len().saturating_sub(ROOM);
+    rows.truncate(ROOM);
+    (rows, more)
+}
+
 /// The alarm banner, top centre of the chart: everything raised, the
 /// ringing ones red, with the one button that silences them.
 pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) {
@@ -186,6 +198,7 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) 
     }
     let area = ctx.available_rect();
     let ringing = alarms.iter().any(|a| !a.acknowledged);
+    let (shown, more) = banner_rows(alarms);
     egui::Area::new(egui::Id::new("alarm-banner"))
         .fixed_pos(egui::pos2(area.center().x, area.top() + 8.0))
         .pivot(Align2::CENTER_TOP)
@@ -195,14 +208,9 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) 
             let fill = if ringing { theme.red } else { theme.amber };
             egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
                 ui.set_max_width(area.width().min(560.0) - 24.0);
-                for a in alarms {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(a.title).strong().color(theme.on_signal));
-                        ui.label(RichText::new(&a.message).color(theme.on_signal));
-                    });
-                }
+                // The button first, so that no number of alarms can push it
+                // off the bottom of the screen.
                 if ringing {
-                    ui.add_space(4.0);
                     if ui
                         .button(RichText::new("  Silence  ").strong())
                         .on_hover_text("Stop the sound. The alarm stays here until it clears.")
@@ -210,6 +218,16 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) 
                     {
                         actions.push(UiAction::AlarmsSilence);
                     }
+                    ui.add_space(4.0);
+                }
+                for a in shown {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(a.title).strong().color(theme.on_signal));
+                        ui.label(RichText::new(&a.message).color(theme.on_signal));
+                    });
+                }
+                if more > 0 {
+                    ui.label(RichText::new(format!("+{more} more")).color(theme.on_signal));
                 }
             });
         });
@@ -694,5 +712,23 @@ fn draw_diagram(ui: &mut egui::Ui, diagram: Diagram, size: Vec2) {
     painter.circle(at(person[0], person[1]), 5.0, mob_red(), Stroke::new(1.0_f32, crate::render::theme::current().on_signal));
     for (text, p) in labels {
         painter.text(at(p[0], p[1]), Align2::CENTER_CENTER, text, FontId::proportional(11.0), ink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crowded strait raises a dozen collision alarms. The man overboard
+    /// and the ships still ringing are the ones that must be on screen.
+    #[test]
+    fn a_crowded_banner_keeps_what_matters() {
+        let line = |title, acknowledged| AlarmLine { title, message: String::new(), acknowledged };
+        let mut alarms = vec![line("COLLISION RISK", true); 6];
+        alarms.push(line("MAN OVERBOARD", true));
+        alarms.push(line("SHALLOW", false));
+        let (rows, more) = banner_rows(&alarms);
+        assert_eq!((rows[0].title, rows[1].title), ("MAN OVERBOARD", "SHALLOW"));
+        assert_eq!((rows.len(), more), (4, 4));
     }
 }

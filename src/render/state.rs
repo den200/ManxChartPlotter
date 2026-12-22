@@ -3742,6 +3742,7 @@ impl RenderState {
                 }
                 crate::render::ui::UiAction::BoatUsePolar { index } => {
                     self.adopt_orc_polar(index);
+                    self.apply_display();
                     self.save_settings();
                 }
                 crate::render::ui::UiAction::RoutesFetchSignalK => {
@@ -5717,7 +5718,13 @@ impl RenderState {
     /// the fix is stale, nothing if there has never been one), ring, and
     /// keep the boat on screen.
     pub fn mark_mob(&mut self) {
-        let at = self.own_fix().map(|(at, _)| at);
+        let fix = self.own_fix();
+        let at = fix.map(|(at, _)| at);
+        // The mark is only as good as the fix, and the crew must know.
+        let old = match (fix, self.fleet.own.get("navigation.position")) {
+            (Some((_, false)), Some(r)) => crate::nav::alarms::old_fix(r.age()),
+            _ => String::new(),
+        };
         let now = Instant::now();
         self.mob = Some((at, now));
         let when = chrono::Local::now().format("%H:%M:%S");
@@ -5727,7 +5734,7 @@ impl RenderState {
         self.alarms.set(
             crate::nav::alarms::AlarmKey::ManOverboard,
             Some(match at {
-                Some(p) => format!("marked at {when}, {}", crate::geo::format_latlon(p.lat, p.lon)),
+                Some(p) => format!("marked at {when}, {}{old}", crate::geo::format_latlon(p.lat, p.lon)),
                 None => format!("marked at {when} — no position fix"),
             }),
             now,
@@ -5788,17 +5795,22 @@ impl RenderState {
 
         // Collision: every target the CPA rule calls dangerous, whether or
         // not AIS is drawn — hiding the targets must not hide the danger.
-        let dangerous = self
+        let (dangerous, others): (Vec<_>, Vec<_>) = self
             .ais_targets()
             .into_iter()
-            .filter(|t| !t.lost && cpa.triggered_by(t.cpa))
+            .filter(|t| !t.lost && cpa.held_by(t.cpa))
+            .partition(|t| cpa.triggered_by(t.cpa));
+        let say = |targets: Vec<crate::render::ui_ais::AisTarget>| {
+            targets
+                .into_iter()
             .map(|t| {
                 let (d, s) = t.cpa.unwrap_or_default();
                 let name = t.label.clone().unwrap_or_else(|| "unnamed vessel".into());
                 (t.id, format!("{name} — {:.2} NM in {:.0} min", d / 1852.0, s / 60.0))
             })
-            .collect();
-        self.alarms.set_collisions(dangerous, now);
+            .collect()
+        };
+        self.alarms.set_collisions(say(dangerous), say(others), now);
 
         if sound && self.alarms.due(now) {
             crate::sound::alarm();
@@ -5917,16 +5929,16 @@ impl RenderState {
             screen: [screen.x / ppp, screen.y / ppp],
             // The overlay draws from screen-up, which is not north once the
             // chart is turned.
-            heading: self.fleet.own.heading_true().map(|h| (h - turn) as f32),
+            heading: self.fleet.own.heading_live().map(|h| (h - turn) as f32),
             cog: self
                 .fleet
                 .own
-                .number("navigation.courseOverGroundTrue")
+                .live("navigation.courseOverGroundTrue")
                 .map(|c| (c - turn) as f32),
             sog: self
                 .fleet
                 .own
-                .number("navigation.speedOverGround")
+                .live("navigation.speedOverGround")
                 .map(|s| s as f32),
             // Metres *on the ground* per logical point, so the course vector
             // is a real distance whatever the latitude and pixel density.
@@ -5946,7 +5958,7 @@ impl RenderState {
         world: [f64; 2],
         tolerance_m: f64,
     ) -> Vec<crate::pick::PickedObject> {
-        use crate::geo::{cpa, to_nm, LatLon, Motion};
+        use crate::geo::{cpa, to_nm, LatLon};
 
         let (lat, lon) = crate::render::projection::Projection::to_wgs84(world[0], world[1]);
         let at = LatLon::new(lat, lon);
@@ -5995,19 +6007,19 @@ impl RenderState {
             }
             // Range and bearing *from us*, which is the first thing anyone
             // wants and the thing a chart cannot show.
-            if let Some(own) = own {
-                let (range, bearing) = crate::geo::range_bearing(own.at, there);
+            // From where she is by now, as the alarm reckons it: her report may
+            // be minutes old, and the symbol is where that put her.
+            if let (Some(own), Some(ship)) = (own, target.motion_now()) {
+                let (range, bearing) = crate::geo::range_bearing(own.at, ship.at);
                 push("Range", format!("{:.2} NM", to_nm(range)));
                 push("Bearing", crate::geo::format_bearing(bearing.to_degrees()));
 
-                if let (Some(course), Some(speed)) = (target.course(), target.speed()) {
-                    if let Some(c) = cpa(own, Motion { at: there, course, speed }) {
-                        if c.past {
-                            push("CPA", "opening — closest approach is behind us".into());
-                        } else {
-                            push("CPA", format!("{:.2} NM", to_nm(c.distance_m)));
-                            push("TCPA", format!("{:.0} min", c.seconds / 60.0));
-                        }
+                if let Some(c) = cpa(own, ship) {
+                    if c.past {
+                        push("CPA", "opening — closest approach is behind us".into());
+                    } else {
+                        push("CPA", format!("{:.2} NM", to_nm(c.distance_m)));
+                        push("TCPA", format!("{:.0} min", c.seconds / 60.0));
                     }
                 }
             }
@@ -6193,9 +6205,9 @@ impl RenderState {
         let course = self
             .fleet
             .own
-            .number("navigation.courseOverGroundTrue")
-            .or_else(|| self.fleet.own.heading_true());
-        let speed = self.fleet.own.number("navigation.speedOverGround").unwrap_or(0.0);
+            .live("navigation.courseOverGroundTrue")
+            .or_else(|| self.fleet.own.heading_live());
+        let speed = self.fleet.own.live("navigation.speedOverGround").unwrap_or(0.0);
         Some(crate::geo::Motion {
             at: crate::geo::LatLon::new(lat, lon),
             course: course.unwrap_or(0.0),
@@ -6247,6 +6259,9 @@ impl RenderState {
         for event in events {
             match event {
                 crate::signalk::service::Event::Status(s) => {
+                    if s.is_connected() {
+                        self.fleet.reconnected();
+                    }
                     if let Some(ref mut ui) = self.ui {
                         ui.instruments.connected = s.is_connected();
                         ui.instruments.active =
@@ -6362,8 +6377,7 @@ impl RenderState {
             ChartUp::Head => self
                 .fleet
                 .own
-                .heading_true()
-                .or_else(|| self.fleet.own.number("navigation.courseOverGroundTrue")),
+                .heading_live(),
             ChartUp::Free => None,
         };
         let now = Instant::now();
@@ -7887,12 +7901,12 @@ impl RenderState {
             let sog_kt = self
                 .fleet
                 .own
-                .number("navigation.speedOverGround")
+                .live("navigation.speedOverGround")
                 .map(|v| v * 3600.0 / 1852.0);
             let cog_deg = self
                 .fleet
                 .own
-                .number("navigation.courseOverGroundTrue")
+                .live("navigation.courseOverGroundTrue")
                 .map(f64::to_degrees);
             follow
                 .update(

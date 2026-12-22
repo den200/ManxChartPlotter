@@ -2458,7 +2458,9 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 match state.render() {
                     Ok(_) => {}
-                    Err(wgpu::SurfaceError::Lost) => state.resize(state.size),
+                    // Outdated is what a rotated or resized screen gives, and it
+                    // stays so until the surface is configured again.
+                    Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => state.resize(state.size),
                     Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
                     Err(e) => eprintln!("Render error: {:?}", e),
                 }

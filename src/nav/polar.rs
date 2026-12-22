@@ -72,16 +72,20 @@ impl Polar {
         let mut rows: Vec<(f64, Vec<(f64, f64)>)> = Vec::new(); // twa -> [(tws, stw)]
         let mut header: Option<Vec<f64>> = None;
 
-        for line in text.lines() {
-            let line = line.trim();
+        for raw in text.lines() {
+            let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
                 continue;
             }
-            let fields = split_fields(line);
+            let mut fields = split_fields(line);
             if fields.is_empty() {
                 continue;
             }
             if header.is_none() {
+                // An empty corner cell before a tab went with the trimming.
+                if raw.starts_with('\t') && fields[0].parse::<f64>().is_ok() {
+                    fields.insert(0, "");
+                }
                 // The first cell is a label ("TWA", "twa/tws", empty…); the
                 // rest must be numbers.
                 let tws: Vec<f64> = fields[1..]
@@ -306,6 +310,15 @@ fn split_fields(line: &str) -> Vec<&str> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Saved from a spreadsheet with the corner cell left empty: the first
+    /// wind speed is still a wind speed, not the label.
+    #[test]
+    fn an_empty_corner_cell_in_a_tabbed_file_keeps_the_columns() {
+        let p = Polar::parse("\t6\t10\n90\t4.0\t6.0\n120\t5.0\t7.0\n").unwrap();
+        assert_eq!(p.speed_kt(90.0, 6.0), Some(4.0));
+        assert_eq!(p.speed_kt(90.0, 10.0), Some(6.0));
+    }
 
     /// A header written strongest-first is unusual but legal, and used to
     /// return the boat speed for the wrong wind without a word: the lookup

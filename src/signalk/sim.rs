@@ -131,6 +131,7 @@ impl Simulator {
                     path: path.to_string(),
                     value,
                     sent: None,
+                    source: None,
                 })
                 .collect(),
         }
@@ -173,16 +174,19 @@ impl Traffic {
                         path: "navigation.position".into(),
                         value: Value::Position { lat, lon },
                         sent: None,
+                    source: None,
                     },
                     Update {
                         path: "navigation.speedOverGround".into(),
                         value: Value::Number(0.0),
                         sent: None,
+                    source: None,
                     },
                     Update {
                         path: "navigation.headingTrue".into(),
                         value: Value::Number(self.sim.heading()),
                         sent: None,
+                    source: None,
                     },
                 ],
             }
@@ -194,16 +198,19 @@ impl Traffic {
             path: "name".into(),
             value: Value::Text(self.name.to_string()),
             sent: None,
+                    source: None,
         });
         delta.updates.push(Update {
             path: "navigation.state".into(),
             value: Value::Text(self.state.to_string()),
             sent: None,
+                    source: None,
         });
         delta.updates.push(Update {
             path: "design.aisShipType".into(),
             value: Value::Number(self.ship_type as f64),
             sent: None,
+                    source: None,
         });
         delta.context = Some(self.context.clone());
         delta

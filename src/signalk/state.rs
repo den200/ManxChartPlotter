@@ -98,6 +98,23 @@ impl Vessel {
         self.readings.get(path).and_then(Reading::number)
     }
 
+    /// As [`number`](Self::number), but only while the reading is no older
+    /// than `limit`.
+    pub fn number_within(&self, path: &str, limit: Duration) -> Option<f64> {
+        self.readings.get(path).filter(|r| r.age() <= limit).and_then(Reading::number)
+    }
+
+    /// A number that is a measurement, not a memory: `None` once stale. What
+    /// anything that acts on our own boat's motion must ask for.
+    pub fn live(&self, path: &str) -> Option<f64> {
+        self.number_within(path, STALE_AFTER)
+    }
+
+    /// Our own heading while it is live — see [`live`](Self::live).
+    pub fn heading_live(&self) -> Option<f64> {
+        self.heading_within(STALE_AFTER)
+    }
+
     /// A reading that is a string — a vessel's name, a GNSS fix type, a
     /// navigational state.
     pub fn text(&self, path: &str) -> Option<&str> {
@@ -133,14 +150,29 @@ impl Vessel {
     /// course over ground — which is not the same thing but is better than an
     /// arrow that will not turn.
     pub fn heading_true(&self) -> Option<f64> {
-        if let Some(h) = self.number("navigation.headingTrue") {
+        self.heading_within(Duration::MAX)
+    }
+
+    /// As [`heading_true`](Self::heading_true), from readings no older than
+    /// `limit`: a compass that has died gives way to one that has not. The
+    /// variation may be any age — it changes over miles, not seconds.
+    pub fn heading_within(&self, limit: Duration) -> Option<f64> {
+        if let Some(h) = self.number_within("navigation.headingTrue", limit) {
             return Some(h);
         }
-        if let Some(m) = self.number("navigation.headingMagnetic") {
+        if let Some(m) = self.number_within("navigation.headingMagnetic", limit) {
             let variation = self.number("navigation.magneticVariation").unwrap_or(0.0);
             return Some(m + variation);
         }
-        self.number("navigation.courseOverGroundTrue")
+        self.number_within("navigation.courseOverGroundTrue", limit)
+    }
+
+    /// The server's clock is about to be judged afresh: what is held keeps
+    /// the age it has.
+    pub fn settle_ages(&mut self) {
+        for reading in self.readings.values_mut() {
+            reading.stamped = false;
+        }
     }
 
     pub fn clear(&mut self) {
@@ -201,6 +233,27 @@ mod tests {
         apply(&mut v, r#"{"updates":[{"values":[
             {"path":"navigation.position","value":{"latitude":55.68,"longitude":12.57}}]}]}"#);
         assert_eq!(v.position(), Some((55.68, 12.57)));
+    }
+
+    /// A true heading last heard a minute ago is not where she points now:
+    /// the magnetic compass that still reports is, and then the course.
+    #[test]
+    fn a_dead_compass_gives_way_to_a_live_reading() {
+        let mut v = Vessel::default();
+        let send = |v: &mut Vessel, path: &str, value: f64, late: u64| {
+            let d = delta::parse(&format!(r#"{{"updates":[{{"values":[{{"path":"{path}","value":{value}}}]}}]}}"#));
+            v.apply_aged(&d.unwrap(), Instant::now(), |_| Duration::from_secs(late));
+        };
+        send(&mut v, "navigation.headingTrue", 1.0, 60);
+        send(&mut v, "navigation.speedOverGround", 4.0, 60);
+        assert_eq!((v.heading_live(), v.live("navigation.speedOverGround")), (None, None));
+        send(&mut v, "navigation.courseOverGroundTrue", 2.0, 0);
+        assert_eq!(v.heading_live(), Some(2.0));
+        send(&mut v, "navigation.magneticVariation", 0.5, 60);
+        send(&mut v, "navigation.headingMagnetic", 2.5, 0);
+        assert_eq!(v.heading_live(), Some(3.0));
+        // Another ship's, told every few minutes, is still her last word.
+        assert_eq!(v.heading_true(), Some(1.0));
     }
 
     #[test]

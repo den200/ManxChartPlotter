@@ -44,7 +44,7 @@ known! {
     "environment.wind.angleTrueWater"   => "TWA",        RelativeAngle;
     "environment.wind.directionTrue"    => "TWD",        Angle;
     "navigation.speedThroughWater"      => "STW",        Speed;
-    "navigation.rateOfTurn"             => "ROT",        RelativeAngle;
+    "navigation.rateOfTurn"             => "ROT",        RateOfTurn;
     "steering.rudderAngle"              => "Rudder",     RelativeAngle;
     "navigation.attitude.roll"          => "Heel",       RelativeAngle;
     "navigation.attitude.pitch"         => "Pitch",      RelativeAngle;

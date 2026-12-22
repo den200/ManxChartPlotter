@@ -89,15 +89,28 @@ impl Alarms {
     }
 
     /// The collision alarms, all at once: every target in `dangerous` is
-    /// raised (id, message); every collision alarm not in it clears.
-    pub fn set_collisions(&mut self, dangerous: Vec<(String, String)>, now: Instant) {
-        let ids: std::collections::HashSet<&str> =
-            dangerous.iter().map(|(id, _)| id.as_str()).collect();
+    /// raised (id, message). A target in `held` is just outside the limits:
+    /// it raises nothing, but keeps an alarm already raised — as
+    /// [`set_held`](Self::set_held), a closest approach wandering about its
+    /// limit must not ring again at every pass. Every other collision alarm
+    /// clears.
+    pub fn set_collisions(
+        &mut self,
+        dangerous: Vec<(String, String)>,
+        held: Vec<(String, String)>,
+        now: Instant,
+    ) {
+        let kept: Vec<_> = held
+            .into_iter()
+            .filter(|(id, _)| self.active.contains_key(&AlarmKey::Collision(id.clone())))
+            .chain(dangerous)
+            .collect();
+        let ids: std::collections::HashSet<&str> = kept.iter().map(|(id, _)| id.as_str()).collect();
         self.active.retain(|k, _| match k {
             AlarmKey::Collision(id) => ids.contains(id.as_str()),
             _ => true,
         });
-        for (id, message) in dangerous {
+        for (id, message) in kept {
             self.set(AlarmKey::Collision(id), Some(message), now);
         }
     }
@@ -186,6 +199,13 @@ pub fn way_back(mark: Option<LatLon>, fix: Option<(LatLon, bool)>) -> Option<(f6
 /// note, the start of a passage plan, the way back to a man overboard.
 pub fn live(fix: Option<(LatLon, bool)>) -> Option<LatLon> {
     fix.filter(|(_, fresh)| *fresh).map(|(at, _)| at)
+}
+
+/// What to add to a man overboard mark made on a position `age` old.
+pub fn old_fix(age: Duration) -> String {
+    let s = age.as_secs();
+    let ago = if s < 120 { format!("{s} s") } else { format!("{} min", s / 60) };
+    format!(" — NO LIVE FIX: that is where the boat was {ago} before")
 }
 
 /// Depth under the boat below the limit. `None` depth (nothing heard, or
@@ -320,10 +340,10 @@ mod tests {
     fn a_second_ship_rings_after_the_first_was_silenced() {
         let now = t0();
         let mut a = Alarms::default();
-        a.set_collisions(vec![("ferry".into(), "0.1 nm in 4 min".into())], now);
+        a.set_collisions(vec![("ferry".into(), "0.1 nm in 4 min".into())], vec![], now);
         a.acknowledge();
         a.set_collisions(
-            vec![("ferry".into(), "0.1 nm in 3 min".into()), ("tanker".into(), "0.2 nm".into())],
+            vec![("ferry".into(), "0.1 nm in 3 min".into()), ("tanker".into(), "0.2 nm".into())], vec![],
             now,
         );
         assert!(a.ringing());
@@ -337,17 +357,35 @@ mod tests {
         assert_eq!(silenced(&a, "ferry"), Some(true));
         assert_eq!(silenced(&a, "tanker"), Some(false));
         // The ferry passes: its alarm clears, the tanker's stays.
-        a.set_collisions(vec![("tanker".into(), "0.2 nm".into())], now);
+        a.set_collisions(vec![("tanker".into(), "0.2 nm".into())], vec![], now);
         let keys: Vec<_> = a.iter().map(|(k, _)| k.clone()).collect();
         assert_eq!(keys, vec![AlarmKey::Collision("tanker".into())]);
         // A ferry that turns back towards us is a new danger, and rings.
         a.acknowledge();
         a.set_collisions(
-            vec![("tanker".into(), "0.2 nm".into()), ("ferry".into(), "0.1 nm".into())],
+            vec![("tanker".into(), "0.2 nm".into()), ("ferry".into(), "0.1 nm".into())], vec![],
             now,
         );
         assert_eq!(silenced(&a, "ferry"), Some(false));
         assert!(a.ringing());
+    }
+
+    /// A ship whose closest approach wanders about the limit rings once, not
+    /// at every pass; one that was never inside it does not ring at all.
+    #[test]
+    fn a_cpa_hovering_at_its_limit_does_not_ring_again() {
+        let now = t0();
+        let mut a = Alarms::default();
+        let ferry = || vec![("ferry".to_string(), "0.5 NM".to_string())];
+        a.set_collisions(vec![], ferry(), now);
+        assert!(a.is_empty());
+        a.set_collisions(ferry(), vec![], now);
+        a.acknowledge();
+        a.set_collisions(vec![], ferry(), now);
+        a.set_collisions(ferry(), vec![], now);
+        assert!(!a.is_empty() && !a.ringing());
+        a.set_collisions(vec![], vec![], now);
+        assert!(a.is_empty());
     }
 
     /// Clearing the collisions must leave the other watches alone.
@@ -356,8 +394,8 @@ mod tests {
         let now = t0();
         let mut a = Alarms::default();
         a.set(AlarmKey::Anchor, Some("dragging".into()), now);
-        a.set_collisions(vec![("x".into(), "m".into())], now);
-        a.set_collisions(Vec::new(), now);
+        a.set_collisions(vec![("x".into(), "m".into())], vec![], now);
+        a.set_collisions(Vec::new(), vec![], now);
         let keys: Vec<_> = a.iter().map(|(k, _)| k.clone()).collect();
         assert_eq!(keys, vec![AlarmKey::Anchor]);
     }

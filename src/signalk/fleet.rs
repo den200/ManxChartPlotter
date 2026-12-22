@@ -21,51 +21,96 @@ use super::state::Vessel;
 ///
 /// The server's clock and ours need not agree — a Raspberry Pi with no
 /// battery clock boots in the past — so a timestamp cannot simply be
-/// compared with the time here. What can be: the *smallest* gap ever seen
-/// between a timestamp and our clock is the two clocks' disagreement (plus
-/// the network's delay), and a value whose gap is larger than that by an
-/// hour is an hour old.
+/// compared with the time here. What can be: the *smallest* gap seen between
+/// a timestamp and our clock is the two clocks' disagreement (plus the
+/// network's delay), and a value whose gap is larger than that by an hour is
+/// an hour old.
+///
+/// That smallest gap is kept for each source that is shown to be live — its
+/// timestamps move on as time does — and renewed as it goes. One device with
+/// its clock an hour fast must not make every other one look an hour old,
+/// and nor must the server's clock being put back. A source not shown to be
+/// live, such as one the server only remembers, is measured against the
+/// smallest gap of all.
 ///
 /// When our own clock is set (NTP arriving after boot) every gap changes at
 /// once and the estimate starts again; the jump is seen by comparing the
 /// wall clock with the monotonic one.
 #[derive(Debug, Default)]
 pub struct ServerClock {
-    /// Smallest `ours − theirs` seen, milliseconds.
+    /// Smallest `ours − theirs` seen from anyone, milliseconds.
     least_gap_ms: Option<i64>,
+    sources: BTreeMap<String, SourceClock>,
     /// A moment on both of our clocks, to notice the wall clock being set.
     anchor: Option<(Instant, DateTime<Utc>)>,
 }
 
+/// One source's timestamps against our clock.
+#[derive(Debug)]
+struct SourceClock {
+    /// Its smallest gap, once it has been shown to be live.
+    gap_ms: Option<i64>,
+    /// The window being watched: when it began, the timestamp then, and the
+    /// smallest gap since.
+    since: Instant,
+    sent: DateTime<Utc>,
+    least_ms: i64,
+}
+
+/// How long a source is watched before deciding whether it is live.
+const WINDOW: Duration = Duration::from_secs(10);
+
 impl ServerClock {
-    /// The age on arrival of a value stamped `sent`, arriving at `now` —
-    /// which is `now_utc` on the wall clock. And, second, by how much
+    /// The age on arrival of a value stamped `sent` by `source`, arriving at
+    /// `now` — which is `now_utc` on the wall clock. And, second, by how much
     /// everything stamped earlier now proves older than it was taken for:
     /// the first values of a connection are the server's cache, and an
     /// hour-old one looks new until something live arrives to compare.
-    pub fn late(&mut self, sent: DateTime<Utc>, now_utc: DateTime<Utc>, now: Instant) -> (Duration, Duration) {
+    pub fn late(
+        &mut self,
+        source: &str,
+        sent: DateTime<Utc>,
+        now_utc: DateTime<Utc>,
+        now: Instant,
+    ) -> (Duration, Duration) {
         match self.anchor {
             Some((then, then_utc)) => {
                 let wall = (now_utc - then_utc).num_milliseconds();
                 let steady = now.duration_since(then).as_millis() as i64;
                 if (wall - steady).abs() > 2_000 {
                     self.least_gap_ms = None;
+                    self.sources.clear();
                     self.anchor = Some((now, now_utc));
                 }
             }
             None => self.anchor = Some((now, now_utc)),
         }
         let gap = (now_utc - sent).num_milliseconds();
-        let Some(least) = self.least_gap_ms else {
-            self.least_gap_ms = Some(gap);
-            return (Duration::ZERO, Duration::ZERO);
-        };
+
+        let fresh = SourceClock { gap_ms: None, since: now, sent, least_ms: gap };
+        let clock = self.sources.entry(source.to_string()).or_insert(fresh);
+        clock.least_ms = clock.least_ms.min(gap);
+        let watched = now.duration_since(clock.since);
+        if watched >= WINDOW {
+            let moved = (sent - clock.sent).num_milliseconds();
+            clock.gap_ms = (moved * 2 >= watched.as_millis() as i64).then_some(clock.least_ms);
+            (clock.since, clock.sent, clock.least_ms) = (now, sent, gap);
+        }
+        let own_gap = clock.gap_ms;
+
         // Under a second is the network's jitter, not news about the clock.
+        let least = *self.least_gap_ms.get_or_insert(gap);
+        let mut older = Duration::ZERO;
         if gap < least - 1_000 {
             self.least_gap_ms = Some(gap);
-            return (Duration::ZERO, Duration::from_millis((least - gap) as u64));
+            // Once something is known to be live the ages held are right,
+            // and a newcomer from the future says nothing about them.
+            if self.sources.values().all(|s| s.gap_ms.is_none()) {
+                older = Duration::from_millis((least - gap) as u64);
+            }
         }
-        (Duration::from_millis((gap - least).max(0) as u64), Duration::ZERO)
+        let late = (gap - own_gap.unwrap_or(least)).max(0) as u64;
+        (Duration::from_millis(late), older)
     }
 }
 
@@ -125,7 +170,7 @@ impl Target {
     pub fn course(&self) -> Option<f64> {
         self.vessel
             .number("navigation.courseOverGroundTrue")
-            .or_else(|| self.vessel.heading_true())
+            .or_else(|| self.vessel.heading_within(LOST_AFTER))
     }
 
     pub fn speed(&self) -> Option<f64> {
@@ -136,7 +181,7 @@ impl Target {
     /// leeway is not pointing where it is going, and when we know both the
     /// hull should show the former.
     pub fn heading(&self) -> Option<f64> {
-        self.vessel.heading_true().or_else(|| self.course())
+        self.vessel.heading_within(LOST_AFTER).or_else(|| self.course())
     }
 
     /// How long since the target last said where it is — or, for one that
@@ -240,7 +285,7 @@ impl Fleet {
             .iter()
             .map(|u| match u.sent {
                 Some(sent) => {
-                    let (late, by) = self.clock.late(sent, now_utc, now);
+                    let (late, by) = self.clock.late(u.source.as_deref().unwrap_or(""), sent, now_utc, now);
                     older += by;
                     late
                 }
@@ -291,6 +336,17 @@ impl Fleet {
 
     pub fn is_empty(&self) -> bool {
         self.targets.is_empty()
+    }
+
+    /// A new connection: perhaps another server, or the same one with its
+    /// clock put right. Its timestamps are judged from nothing, and what is
+    /// already held keeps the age it has.
+    pub fn reconnected(&mut self) {
+        self.clock = ServerClock::default();
+        self.own.settle_ages();
+        for target in self.targets.values_mut() {
+            target.vessel.settle_ages();
+        }
     }
 
     pub fn clear(&mut self) {
@@ -436,9 +492,10 @@ mod tests {
         let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
         let t0 = Instant::now();
         let sent = at("2026-07-27T11:00:00Z");
-        assert_eq!(clock.late(sent, at("2025-01-01T00:00:00Z"), t0).0, Duration::ZERO);
+        assert_eq!(clock.late("gps", sent, at("2025-01-01T00:00:00Z"), t0).0, Duration::ZERO);
         // A second later by the steady clock, the wall clock reads 2026.
         let (late, _) = clock.late(
+            "gps",
             at("2026-07-27T11:00:01Z"),
             at("2026-07-27T11:00:01Z"),
             t0 + Duration::from_secs(1),
@@ -446,11 +503,87 @@ mod tests {
         assert_eq!(late, Duration::ZERO);
         // And ages are counted from there on.
         let (late, _) = clock.late(
+            "gps",
             at("2026-07-27T10:59:31Z"),
             at("2026-07-27T11:00:02Z"),
             t0 + Duration::from_secs(2),
         );
         assert_eq!(late, Duration::from_secs(31));
+    }
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    /// Feeds `clock` one stamp a second from `source`, `ahead` seconds fast,
+    /// and gives back the last age.
+    fn run(clock: &mut ServerClock, source: &str, t0: Instant, seconds: std::ops::Range<u64>, ahead: i64) -> Duration {
+        let mut last = Duration::ZERO;
+        for s in seconds {
+            let here = utc("2026-07-27T11:00:00Z") + chrono::Duration::seconds(s as i64);
+            let sent = here + chrono::Duration::seconds(ahead);
+            last = clock.late(source, sent, here, t0 + Duration::from_secs(s)).0;
+        }
+        last
+    }
+
+    /// A depth sounder an hour fast is one wrong clock. The GPS beside it,
+    /// sending once a second, is not an hour old because of it.
+    #[test]
+    fn one_device_with_a_fast_clock_does_not_make_the_rest_stale() {
+        let (mut clock, t0) = (ServerClock::default(), Instant::now());
+        run(&mut clock, "gps", t0, 0..12, 0);
+        let here = utc("2026-07-27T11:00:12Z");
+        let at = t0 + Duration::from_secs(12);
+        let (late, older) = clock.late("sounder", here + chrono::Duration::hours(1), here, at);
+        assert_eq!((late, older), (Duration::ZERO, Duration::ZERO), "and what is held is no older");
+        assert_eq!(run(&mut clock, "gps", t0, 13..14, 0), Duration::ZERO);
+        // What the server only remembers is still old.
+        let (late, _) = clock.late("dead wind", here - chrono::Duration::hours(2), here, at);
+        assert!(late >= Duration::from_secs(7200), "{late:?}");
+        // Nor when the fast one was there first.
+        let mut clock = ServerClock::default();
+        run(&mut clock, "sounder", t0, 0..12, 3600);
+        assert_eq!(run(&mut clock, "gps", t0, 12..24, 0), Duration::ZERO);
+    }
+
+    /// The server's own clock put back an hour: live again within two
+    /// windows, not never.
+    #[test]
+    fn the_servers_clock_put_back_is_got_over() {
+        let (mut clock, t0) = (ServerClock::default(), Instant::now());
+        run(&mut clock, "gps", t0, 0..30, 0);
+        assert_eq!(run(&mut clock, "gps", t0, 30..52, -3600), Duration::ZERO);
+    }
+
+    /// A value sent again and again with the same timestamp is a source that
+    /// has stopped, however busily the server repeats it.
+    #[test]
+    fn a_repeated_old_value_goes_on_ageing() {
+        let (mut clock, t0) = (ServerClock::default(), Instant::now());
+        run(&mut clock, "gps", t0, 0..12, 0);
+        let mut late = Duration::ZERO;
+        for s in 0..60 {
+            let here = utc("2026-07-27T11:00:12Z") + chrono::Duration::seconds(s);
+            let at = t0 + Duration::from_secs(12 + s as u64);
+            late = clock.late("sounder", utc("2026-07-27T11:00:12Z"), here, at).0;
+        }
+        assert_eq!(late, Duration::from_secs(59));
+    }
+
+    /// Reconnected to a server whose clock is an hour behind: its values are
+    /// live, and those already held have not aged by an hour.
+    #[test]
+    fn a_new_connection_judges_the_clock_afresh() {
+        let mut fleet = Fleet::default();
+        let now = Instant::now();
+        fleet.apply_at(&stamped(None, "2026-07-27T11:00:00Z", POSITION), now, here());
+        fleet.reconnected();
+        let heading = r#"{"path":"navigation.headingTrue","value":1.0}"#;
+        fleet.apply_at(&stamped(None, "2026-07-27T10:00:00Z", heading), now, here());
+        assert!(!fleet.own.get("navigation.headingTrue").unwrap().is_stale());
+        fleet.apply_at(&stamped(None, "2026-07-27T10:00:30Z", heading), now, here());
+        assert!(!fleet.own.get("navigation.position").unwrap().is_stale());
     }
 
     fn delta_for(context: Option<&str>, body: &str) -> Delta {

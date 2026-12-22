@@ -119,8 +119,7 @@ pub fn instances(
         if let Some((lat, lon)) = fleet.own.position() {
             let heading = fleet
                 .own
-                .heading_true()
-                .or_else(|| fleet.own.number("navigation.courseOverGroundTrue"))
+                .heading_live()
                 .unwrap_or(0.0);
             out.push(SymbolInstance {
                 position: world(lat, lon, origin),
