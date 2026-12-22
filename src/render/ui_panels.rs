@@ -1165,6 +1165,9 @@ fn goto_window(
                 sail,
             };
             ui.add_space(4.0);
+            if ui.checkbox(&mut weather.use_canals, "Use canals and locks").changed() {
+                actions.push(UiAction::SettingsChanged);
+            }
             ui.horizontal(|ui| {
                 // Greyed while a plan runs rather than looking ready and
                 // ignoring the tap.

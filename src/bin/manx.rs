@@ -159,7 +159,7 @@ fn main() {
     }
 
     // M3 auto-routing: a safe route between two points, from the charts.
-    // manx --auto-route <chart_dir> lat1,lon1 lat2,lon2 [draft_m]
+    // manx --auto-route <chart_dir> lat1,lon1 lat2,lon2 [draft_m] [nocanals]
     // `--noaa-install <chart folder> <STATE>`: what the Free charts tab's
     // Download button does, from the command line.
     if args.len() >= 4 && args[1] == "--noaa-install" {
@@ -200,7 +200,8 @@ fn main() {
             return;
         };
         let draft = args.get(5).and_then(|v| v.parse::<f64>().ok());
-        auto_route_mode(&args[2], a, b, draft);
+        let canals = args.get(6).is_none_or(|v| v != "nocanals");
+        auto_route_mode(&args[2], a, b, draft, canals);
         return;
     }
 
@@ -1441,11 +1442,11 @@ fn weather_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), hours: u32) 
     save_cli_route(&planned.route, &planned.waypoints);
 }
 
-fn auto_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), draft: Option<f64>) {
+fn auto_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), draft: Option<f64>, canals: bool) {
     use manx::geo::LatLon;
     use manx::nav::autoroute::SafetyConfig;
 
-    let mut safety = SafetyConfig::default();
+    let mut safety = SafetyConfig { use_canals: canals, ..SafetyConfig::default() };
     if let Some(d) = draft {
         safety.draft_m = d;
     }

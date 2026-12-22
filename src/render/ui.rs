@@ -391,6 +391,8 @@ pub struct WeatherView {
     /// Fetch surface currents (Open-Meteo/SMOC) and let the water carry the
     /// boat.
     pub use_currents: bool,
+    /// Let routes, sailed or motored, go through canals and locks.
+    pub use_canals: bool,
     // Live state below.
     #[serde(skip)]
     pub busy: bool,
@@ -445,6 +447,7 @@ impl Default for WeatherView {
             polar_path: String::new(),
             use_waves: true,
             use_currents: true,
+            use_canals: true,
             busy: false,
             status: String::new(),
             planned: None,

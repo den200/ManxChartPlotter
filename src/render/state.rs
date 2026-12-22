@@ -7439,7 +7439,9 @@ impl RenderState {
             .ui
             .as_ref()
             .map_or((0.0, 0.0, 0.0), |u| (u.boat.loa_m, u.boat.draft_m, u.boat.air_draft_m));
-        crate::nav::autoroute::SafetyConfig::for_boat(loa, draft, air)
+        let (mut safety, assumed) = crate::nav::autoroute::SafetyConfig::for_boat(loa, draft, air);
+        safety.use_canals = self.ui.as_ref().is_none_or(|u| u.weather.use_canals);
+        (safety, assumed)
     }
 
     /// The menu bar's two fields, resolved and dispatched: an empty start

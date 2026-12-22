@@ -84,6 +84,9 @@ pub struct Grid {
     /// [`Grid::open_gate`], Mercator. A search fades its offing near them,
     /// as near its ends: a 30 m opening has no room for one.
     pub gates: Vec<[f64; 2]>,
+    /// The gates of the locks opened by `locks::open_locks`, each a line
+    /// across its chamber, Mercator.
+    pub locks: Vec<[[f64; 2]; 2]>,
 }
 
 /// Cap on held cells: past this the grid coarsens itself rather than eating
@@ -180,7 +183,7 @@ impl Grid {
                     );
                 }
                 let tiles = wanted.into_iter().map(|k| k.then(Tile::new)).collect();
-                return Self { origin: min, res, w, h, tw, th, tiles, gates: Vec::new() };
+                return Self { origin: min, res, w, h, tw, th, tiles, gates: Vec::new(), locks: Vec::new() };
             }
             res *= 1.5;
         }
@@ -337,6 +340,11 @@ impl Grid {
             self.walk_segment(quad[i], quad[(i + 1) % 4], open);
         }
         Some(c)
+    }
+
+    /// Open every cell a lane touches.
+    pub fn open_lane(&mut self, a: [f64; 2], b: [f64; 2]) {
+        self.walk_segment(a, b, |g, x, y| g.clear_cell(x, y));
     }
 
     /// Clear a cell back to open water — the quilting eraser a finer chart

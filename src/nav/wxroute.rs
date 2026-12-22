@@ -186,11 +186,18 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
             }
         }
         if !sailed {
-            let timed = time_polyline(&base, &stretch.pts, t, !stretch.open, &mut warnings)?;
-            if let Some(last) = timed.last() {
-                t = last.time_ms;
+            for (pts, canal) in canal_runs(c, &stretch.pts) {
+                let water = match (canal, stretch.open) {
+                    (true, _) => Water::Canal,
+                    (false, true) => Water::Open,
+                    (false, false) => Water::Narrow,
+                };
+                let timed = time_polyline(&base, &pts, t, water, &mut warnings)?;
+                if let Some(last) = timed.last() {
+                    t = last.time_ms;
+                }
+                points.extend(timed);
             }
-            points.extend(timed);
             stretch_count.1 += 1;
         }
     }
@@ -216,7 +223,9 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
             .gates
             .iter()
             .any(|g| (b[0] - g[0]).hypot(b[1] - g[1]) < c.params.gate_taper_m);
-        if !at_gate && (b[0] - a[0]).hypot(b[1] - a[1]) < cable && c.grid.segment_clear_by(a, n, &c.params) {
+        // Nor where the engine starts or stops.
+        let engine = points[i].motoring != points[i + 1].motoring;
+        if !at_gate && !engine && (b[0] - a[0]).hypot(b[1] - a[1]) < cable && c.grid.segment_clear_by(a, n, &c.params) {
             points.remove(i);
         } else {
             i += 1;
@@ -232,9 +241,7 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
         warnings.push(autoroute::CAUTION_AREA_NOTE.into());
     }
     let sailed: Vec<[f64; 2]> = points.iter().map(|p| merc(p.pos)).collect();
-    if let Some(w) = autoroute::cable_warning(&c.cables, &sailed) {
-        warnings.insert(0, w);
-    }
+    warnings.splice(0..0, c.notes_on_the_way(&sailed));
     if let Ok(out) = std::env::var("MANX_ROUTE_DEBUG") {
         c.grid
             .debug_png(&sailed, std::path::Path::new(&format!("{out}.sailed.png")), 1600);
@@ -365,7 +372,8 @@ fn stretches(c: &autoroute::Corridor, open_m: f64, min_open_m: f64) -> Vec<Stret
             let open = c
                 .grid
                 .cell_of(p)
-                .is_some_and(|(x, y)| c.grid.hazard_distance(x, y) >= open_m);
+                .is_some_and(|(x, y)| c.grid.hazard_distance(x, y) >= open_m)
+                && !c.in_canal(p);
             samples.push((p, vi, open, arc + len * f));
         }
         arc += len;
@@ -437,7 +445,7 @@ fn time_polyline(
     base: &IsochroneInput<'_>,
     pts: &[[f64; 2]],
     depart_ms: i64,
-    narrow: bool,
+    water: Water,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<isochrone::PlannedPoint>, WxError> {
     use super::model::TackState;
@@ -536,7 +544,7 @@ fn time_polyline(
                 )
                 .is_some_and(|l| l.len() > 1)
             };
-            if narrow && must_tack() {
+            if water == Water::Canal || (water == Water::Narrow && must_tack()) {
                 let end = in_stream(engine_ms);
                 if !foul.replace(false) {
                     t += end;
@@ -548,8 +556,9 @@ fn time_polyline(
                     if !warned_narrow {
                         warned_narrow = true;
                         let at = to_latlon(p);
+                        let why = if water == Water::Canal { CANAL_NOTE } else { NARROW_NOTE };
                         warnings.push(format!(
-                            "{NARROW_NOTE} {} — planned under engine at {engine_kt:.0} kn",
+                            "{why} {} — planned under engine at {engine_kt:.0} kn",
                             crate::nav::pointfx::place_label(at.lat, at.lon)
                         ));
                     }
@@ -608,6 +617,42 @@ fn time_polyline(
 
 /// Begins the note about narrow water the boat would have to tack through.
 const NARROW_NOTE: &str = "no room to tack in the narrow water near";
+/// Begins the note about a canal or a lock, where sailing is rarely allowed.
+const CANAL_NOTE: &str = "through the canal or lock near";
+
+/// The water a stretch runs through, as it bears on sail or engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Water {
+    Open,
+    /// Sailed, but no tacking: the engine takes over where she would have to.
+    Narrow,
+    /// A canal or a lock: under engine all the way.
+    Canal,
+}
+
+/// Cut a way where it enters and leaves canals: each piece, and whether it
+/// is one. Looked at every 50 m.
+fn canal_runs(c: &autoroute::Corridor, pts: &[[f64; 2]]) -> Vec<(Vec<[f64; 2]>, bool)> {
+    let mut runs: Vec<(Vec<[f64; 2]>, bool)> = Vec::new();
+    for w in pts.windows(2) {
+        let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        let n = if c.canals.is_empty() { 1 } else { ((len / (50.0 * c.k)).ceil() as usize).max(1) };
+        for i in 0..n {
+            let canal = c.in_canal(lerp(w[0], w[1], (i as f64 + 0.5) / n as f64));
+            if runs.last().is_none_or(|r| r.1 != canal) {
+                let from = lerp(w[0], w[1], i as f64 / n as f64);
+                if let Some(r) = runs.last_mut().filter(|r| r.0.last() != Some(&from)) {
+                    r.0.push(from);
+                }
+                runs.push((vec![from], canal));
+            }
+        }
+        if let Some(r) = runs.last_mut() {
+            r.0.push(w[1]);
+        }
+    }
+    runs
+}
 
 fn lerp(a: [f64; 2], b: [f64; 2], f: f64) -> [f64; 2] {
     [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
@@ -686,12 +731,14 @@ pub fn find_corridor(
             Err(e) => return Err(e.to_string()),
         }
     }
+    let canals = if safety.use_canals { "" } else { ". Canals and locks are switched off under Go to" };
     if disconnected {
-        return Err(autoroute::PlanError::Disconnected.to_string());
+        return Err(format!("{}{canals}", autoroute::PlanError::Disconnected));
     }
     Err(format!(
         "no safe water connects the two points at {:.1} m draft, searching {searched_nm:.0} NM \
-         around them — check the draft in the Boat window, and that both points are in charted water",
+         around them — check the draft in the Boat window, and that both points are in charted \
+         water{canals}",
         safety.draft_m
     ))
 }
@@ -989,6 +1036,7 @@ mod tests {
             points: pts,
             warnings: Vec::new(),
             cables: Vec::new(),
+            canals: Vec::new(),
         }
     }
 
@@ -1043,18 +1091,18 @@ mod tests {
         let mut notes = Vec::new();
         let ground_nm = crate::geo::distance_m(c.start, c.finish) / crate::geo::METRES_PER_NM;
 
-        let reach = time_polyline(&input(&BEAM), &c.points, 0, false, &mut notes).unwrap();
+        let reach = time_polyline(&input(&BEAM), &c.points, 0, Water::Open, &mut notes).unwrap();
         let hours = reach.last().unwrap().time_ms as f64 / 3.6e6;
         let speed = polar.speed_kt(90.0, 12.0).unwrap();
         assert!((hours - ground_nm / speed).abs() < 0.05 * hours, "{hours} h");
 
         let vmg = polar.vmg_at(12.0);
-        let beat = time_polyline(&input(&HEAD), &c.points, 0, false, &mut notes).unwrap();
+        let beat = time_polyline(&input(&HEAD), &c.points, 0, Water::Open, &mut notes).unwrap();
         let beat_h = beat.last().unwrap().time_ms as f64 / 3.6e6;
         let expected = ground_nm / vmg.beat_vmg_kt as f64;
         assert!((beat_h - expected).abs() < 0.03 * expected, "beat {beat_h} h, expected {expected} h");
 
-        let run = time_polyline(&input(&ASTERN), &c.points, 0, false, &mut notes).unwrap();
+        let run = time_polyline(&input(&ASTERN), &c.points, 0, Water::Open, &mut notes).unwrap();
         let run_h = run.last().unwrap().time_ms as f64 / 3.6e6;
         let expected = ground_nm / vmg.run_vmg_kt as f64;
         assert!((run_h - expected).abs() < 0.03 * expected, "run {run_h} h, expected {expected} h");
@@ -1169,6 +1217,7 @@ mod tests {
             points: pts,
             warnings: Vec::new(),
             cables: Vec::new(),
+            canals: Vec::new(),
         }
     }
 
@@ -1555,6 +1604,44 @@ mod tests {
         }
     }
 
+    /// Twenty miles east on a beam reach, with a canal from mile 8 to mile
+    /// 14: six miles at 5 kn, so 1 h 12 min, under engine; sails before it
+    /// and after it.
+    #[test]
+    fn a_canal_is_motored_and_the_water_either_side_sailed() {
+        let nm = 1852.0 / 56f64.to_radians().cos();
+        let mut c = open_corridor(56.0, 11.0, [20.0 * nm, 0.0], 200.0);
+        let config = RoutingConfig { motor_speed_kt: Some(5.0), ..Default::default() };
+        let safety = SafetyConfig::default();
+        let wind = steady_forecast(0.0, 12.0, 48 * H);
+        let motored = |p: &WxPlanned| {
+            let mut t = p.route.legs[0].plan.as_ref().unwrap().eta;
+            let mut runs: Vec<(bool, f64)> = Vec::new();
+            for (i, l) in p.route.legs.iter().enumerate() {
+                let plan = l.plan.as_ref().unwrap();
+                let on = plan.point_of_sail == PointOfSail::Motor;
+                let h = if i == 0 { 0.0 } else { (plan.eta - t).num_seconds() as f64 / 3600.0 };
+                t = plan.eta;
+                match runs.last_mut() {
+                    Some(r) if r.0 == on => r.1 += h,
+                    _ => runs.push((on, h)),
+                }
+            }
+            runs
+        };
+        let open = plan_with(&c, &config, &safety, &wind);
+        assert!(motored(&open).iter().all(|r| !r.0));
+
+        let [x, y] = c.points[0];
+        let q = [[8.0, -1.0], [14.0, -1.0], [14.0, 1.0], [8.0, 1.0]].map(|p: [f64; 2]| [x + p[0] * nm, y + p[1] * nm]);
+        c.canals = vec![[q[0], q[1], q[2]], [q[0], q[2], q[3]]];
+        let through = plan_with(&c, &config, &safety, &wind);
+        let runs = motored(&through);
+        assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), [false, true, false], "{runs:?}");
+        assert!((runs[1].1 - 1.2).abs() < 0.03, "{runs:?}");
+        assert_eq!(count(&through.warnings, CANAL_NOTE), 1, "{:?}", through.warnings);
+    }
+
     /// The forecast warning is for a passage that sails past the last
     /// field. Arriving at the moment of the last field sails nothing on a
     /// frozen forecast; arriving after it does.
@@ -1781,14 +1868,14 @@ mod tests {
     /// Hours to sail `pts` from time 0, and what the timing said.
     fn hours_and_notes(input: &IsochroneInput<'_>, pts: &[[f64; 2]]) -> (f64, Vec<String>, Vec<isochrone::PlannedPoint>) {
         let mut notes = Vec::new();
-        let out = time_polyline(input, pts, 0, false, &mut notes).unwrap();
+        let out = time_polyline(input, pts, 0, Water::Open, &mut notes).unwrap();
         assert_eq!(out.len(), pts.len() - 1, "one point per vertex after the first");
         (out.last().unwrap().time_ms as f64 / 3.6e6, notes, out)
     }
 
     /// What breaks a limit on the way along `pts`, if anything does.
     fn broken_on(input: &IsochroneInput<'_>, pts: &[[f64; 2]], narrow: bool) -> Option<isochrone::LimitBroken> {
-        match time_polyline(input, pts, 0, narrow, &mut Vec::new()) {
+        match time_polyline(input, pts, 0, if narrow { Water::Narrow } else { Water::Open }, &mut Vec::new()) {
             Ok(_) => None,
             Err(WxError::OverLimit { broken, .. }) => Some(broken),
             Err(e) => panic!("{e}"),
@@ -1910,7 +1997,7 @@ mod tests {
             let mid = sail_from(a, bearing, 3.0);
             let pts = [a, mid, sail_from(mid, bearing, 3.0)];
             let mut notes = Vec::new();
-            let out = time_polyline(&timing_input(&polar, &wind, None, &config), &pts, 0, narrow, &mut notes).unwrap();
+            let out = time_polyline(&timing_input(&polar, &wind, None, &config), &pts, 0, if narrow { Water::Narrow } else { Water::Open }, &mut notes).unwrap();
             let all = out.iter().all(|p| p.motoring);
             (out[1].time_ms as f64 / 3.6e6, all, count(&notes, NARROW_NOTE))
         };
@@ -2022,7 +2109,7 @@ mod tests {
         let gybe = RoutingConfig { gybe_penalty_day_s: 300, ..free.clone() };
         let end = |config: &RoutingConfig| {
             let mut notes = Vec::new();
-            time_polyline(&timing_input(&polar, &wind, None, config), &pts, 0, false, &mut notes).unwrap()
+            time_polyline(&timing_input(&polar, &wind, None, config), &pts, 0, Water::Open, &mut notes).unwrap()
                 .last()
                 .unwrap()
                 .time_ms
@@ -2045,7 +2132,7 @@ mod tests {
         let tack = RoutingConfig { tack_penalty_day_s: 200, ..free.clone() };
         let end = |config: &RoutingConfig| {
             let mut notes = Vec::new();
-            time_polyline(&timing_input(&polar, &wind, None, config), &pts, 0, false, &mut notes).unwrap()
+            time_polyline(&timing_input(&polar, &wind, None, config), &pts, 0, Water::Open, &mut notes).unwrap()
                 .last()
                 .unwrap()
                 .time_ms
@@ -2144,7 +2231,7 @@ mod tests {
             let a = here();
             let b = [a[0] + dx, a[1] + dy];
             let mut notes = Vec::new();
-            let out = time_polyline(&timing_input(&polar, &calm, None, &config), &[a, b], depart_ms, false, &mut notes).unwrap();
+            let out = time_polyline(&timing_input(&polar, &calm, None, &config), &[a, b], depart_ms, Water::Open, &mut notes).unwrap();
             let s = (out[0].time_ms - depart_ms) as f64 / 1000.0;
             let ground = crate::geo::distance_m(to_latlon(a), to_latlon(b));
             let expected = ground / (4.0 * crate::geo::METRES_PER_NM / 3600.0);

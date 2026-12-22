@@ -59,6 +59,8 @@ pub struct SafetyConfig {
     /// chart does not give. Never on its own: only for the one plan where
     /// the skipper asked to see that way.
     pub allow_unknown_overhead: bool,
+    /// Go through canals and locks. Off, both are walls.
+    pub use_canals: bool,
 }
 
 impl Default for SafetyConfig {
@@ -76,6 +78,7 @@ impl Default for SafetyConfig {
             unsare_navigable: false,
             tide_height_min_m: 0.0,
             allow_unknown_overhead: false,
+            use_canals: true,
         }
     }
 }
@@ -193,6 +196,22 @@ pub fn is_unknown_overhead(feature: &Feature) -> bool {
         && overhead_clearance(feature).is_none()
 }
 
+/// A lock gate (CATGAT 4), or the caisson that shuts a lock or dock (3).
+pub fn is_lock_gate(feature: &Feature) -> bool {
+    s57_code_to_acronym(feature.type_code) == "GATCON"
+        && codes(feature, "CATGAT").iter().any(|c| matches!(c, 3 | 4))
+}
+
+/// A canal boats use: CANALS, unless it is for drainage or irrigation
+/// (CATCAN 2, 3), or a sea area named as one (SEAARE, CATSEA 51).
+pub fn is_canal(feature: &Feature) -> bool {
+    match s57_code_to_acronym(feature.type_code) {
+        "CANALS" => !codes(feature, "CATCAN").iter().any(|c| matches!(c, 2 | 3)),
+        "SEAARE" => codes(feature, "CATSEA").contains(&51),
+        _ => false,
+    }
+}
+
 /// Classify one feature against the boat. `None` means the router does not
 /// care about it at all.
 ///
@@ -247,6 +266,7 @@ pub fn classify(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
             .then_some(Severity::Hard),
         "UNSARE" => (!safety.unsare_navigable).then_some(Severity::Hard),
         "MARCUL" => Some(Severity::Hard),
+        "CANALS" | "SEAARE" => (!safety.use_canals && is_canal(feature)).then_some(Severity::Hard),
         "RESARE" => {
             if entry_prohibited(feature) {
                 Some(Severity::Hard)
@@ -464,6 +484,31 @@ mod tests {
     #[test]
     fn a_gate_is_a_hard_structure() {
         assert_eq!(classify(&feature("GATCON", &[]), &cfg()), Some(Severity::Hard));
+    }
+
+    /// S-57 attribute codes: CATGAT 3 caisson, 4 lock gate; CATCAN 2
+    /// drainage, 3 irrigation; CATSEA 51 canal, 53 river.
+    #[test]
+    fn canals_are_walls_only_when_the_skipper_turns_them_off() {
+        let off = SafetyConfig { use_canals: false, ..cfg() };
+        let int = |a: &'static str, v| [(a, AttributeValue::Integer(v))];
+        for (f, canal) in [
+            (feature("CANALS", &[]), true),
+            (feature("CANALS", &int("CATCAN", 1)), true),
+            (feature("CANALS", &int("CATCAN", 2)), false),
+            (feature("CANALS", &int("CATCAN", 3)), false),
+            (feature("SEAARE", &int("CATSEA", 51)), true),
+            (feature("SEAARE", &int("CATSEA", 53)), false),
+            (feature("SEAARE", &[]), false),
+        ] {
+            assert_eq!(is_canal(&f), canal, "{:?}", f.attributes);
+            assert_eq!(classify(&f, &cfg()), None);
+            assert_eq!(classify(&f, &off), canal.then_some(Severity::Hard));
+        }
+        for (cat, lock) in [(1, false), (2, false), (3, true), (4, true), (5, false), (6, false)] {
+            assert_eq!(is_lock_gate(&feature("GATCON", &int("CATGAT", cat))), lock, "CATGAT {cat}");
+        }
+        assert!(!is_lock_gate(&feature("GATCON", &[])));
     }
 
     /// Spec §6.4's air-draft rule, for what else hangs over the water. A
