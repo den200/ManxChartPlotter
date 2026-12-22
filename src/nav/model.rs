@@ -161,6 +161,14 @@ pub struct RoutingConfig {
     pub max_tws_kt: f64,
     pub max_gust_kt: f64,
     pub max_wave_m: f64,
+    /// Wind against current, which heaps up a short, breaking sea: the wind
+    /// speed times the part of the current that runs against it, both in
+    /// knots (§7.5, as OpenCPN has it). 40 is 20 kn of wind over 2 kn.
+    pub max_opposed: f64,
+    /// How much of the polar's speed the crew gets out of the boat, by day
+    /// and by night. The engine is not slowed by it.
+    pub polar_day: f64,
+    pub polar_night: f64,
     /// Waves slow a boat; the polar does not know it. The heuristic —
     /// stw × 1/(1 + c·Hs²) — is the standard quadratic drag guess, not
     /// physics: at the default c = 0.03 a 2 m sea costs ~11 % of boat speed
@@ -195,7 +203,15 @@ pub struct WeatherLimits {
     pub wind_kt: f64,
     pub gust_kt: f64,
     pub wave_m: f64,
+    /// See [`RoutingConfig::max_opposed`].
+    pub opposed: f64,
 }
+
+/// The share of the polar a cruising crew is taken to sail, by day and by
+/// night, until the owner says otherwise. Polars are worked out for a racing
+/// crew, a clean bottom and full attention; no authority publishes a figure
+/// for the rest of us, so these are Manx's own.
+pub const CREW_POLAR: (f64, f64) = (0.9, 0.8);
 
 impl Comfort {
     pub const ALL: [Comfort; 3] = [Comfort::Cautious, Comfort::Normal, Comfort::Tough];
@@ -213,15 +229,16 @@ impl Comfort {
     /// to a ceiling that no length raises.
     pub fn limits(self, loa_m: f64) -> WeatherLimits {
         let loa = if loa_m > 0.0 { loa_m } else { 10.0 };
-        let (wind_kt, per_metre, ceiling) = match self {
-            Comfort::Cautious => (20.0, 0.20, 2.5),
-            Comfort::Normal => (25.0, 0.25, 3.0),
-            Comfort::Tough => (30.0, 0.35, 4.0),
+        let (wind_kt, per_metre, ceiling, opposed) = match self {
+            Comfort::Cautious => (20.0, 0.20, 2.5, 30.0),
+            Comfort::Normal => (25.0, 0.25, 3.0, 40.0),
+            Comfort::Tough => (30.0, 0.35, 4.0, 60.0),
         };
         WeatherLimits {
             wind_kt,
             gust_kt: wind_kt + 10.0,
             wave_m: (loa * per_metre).min(ceiling),
+            opposed,
         }
     }
 }
@@ -244,6 +261,9 @@ impl Default for RoutingConfig {
             max_tws_kt: limits.wind_kt,
             max_gust_kt: limits.gust_kt,
             max_wave_m: limits.wave_m,
+            max_opposed: limits.opposed,
+            polar_day: 1.0,
+            polar_night: 1.0,
             wave_penalty_coef: 0.03,
             offing_min_nm: 0.2,
             simplify_tolerance_nm: 0.1,
@@ -391,7 +411,7 @@ mod tests {
         for loa in [0.0, 6.0, 10.0, 15.0, 30.0] {
             for w in Comfort::ALL.windows(2) {
                 let (a, b) = (w[0].limits(loa), w[1].limits(loa));
-                assert!(a.wind_kt < b.wind_kt && a.gust_kt < b.gust_kt && a.wave_m < b.wave_m);
+                assert!(a.wind_kt < b.wind_kt && a.gust_kt < b.gust_kt && a.wave_m < b.wave_m && a.opposed < b.opposed);
             }
         }
         let normal = |loa| Comfort::Normal.limits(loa).wave_m;

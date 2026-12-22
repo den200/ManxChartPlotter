@@ -32,11 +32,12 @@ pub mod logbook;
 pub mod orc;
 pub mod pointfx;
 pub mod polar;
+pub mod sun;
 pub mod water;
 pub mod wxroute;
 pub mod model;
 pub mod store;
 
-pub use model::{Comfort, Leg, LegKind, LegPlan, Route, RouteProvenance, RoutingConfig, Waypoint, WaypointSet};
+pub use model::{Comfort, Leg, LegKind, LegPlan, Route, RouteProvenance, RoutingConfig, Waypoint, WaypointSet, CREW_POLAR};
 pub use follow::{FollowConfig, Following, Guidance};
 pub use store::RouteStore;

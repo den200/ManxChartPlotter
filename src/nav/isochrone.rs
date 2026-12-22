@@ -71,6 +71,8 @@ pub enum LimitBroken {
     Wind { kt: f64, max: f64 },
     Gust { kt: f64, max: f64 },
     Waves { m: f64, max: f64 },
+    /// `max_kt` is the wind that would still do over that current.
+    Opposed { kt: f64, current_kt: f64, max_kt: f64 },
 }
 
 impl std::fmt::Display for LimitBroken {
@@ -82,12 +84,19 @@ impl std::fmt::Display for LimitBroken {
             LimitBroken::Waves { m, max } => {
                 write!(f, "waves {:.1} m, your limit is {max:.1}", (m * 10.0).ceil() / 10.0)
             }
+            LimitBroken::Opposed { kt, current_kt, max_kt } => write!(
+                f,
+                "wind {:.0} kn against {current_kt:.1} kn of current, your limit there is {:.0}",
+                kt.ceil(),
+                max_kt.floor()
+            ),
         }
     }
 }
 
 /// §7.5's hard limits at one place and time: wind over `max_tws_kt`, gusts
-/// over `max_gust_kt` or a sea over `max_wave_m` is a wall, not a cost.
+/// over `max_gust_kt`, a sea over `max_wave_m` or wind against current over
+/// `max_opposed` is a wall, not a cost.
 /// Absent wave data means no wall — the global models cannot see sheltered
 /// water, and inventing a sea there would forbid exactly the passages that
 /// have none.
@@ -97,18 +106,41 @@ pub(crate) fn limit_broken(
     time_ms: i64,
 ) -> Option<LimitBroken> {
     let c = input.config;
-    let (_, kt) = input.wind.wind(pos, time_ms);
+    let (from, kt) = input.wind.wind(pos, time_ms);
     if kt > c.max_tws_kt {
         return Some(LimitBroken::Wind { kt, max: c.max_tws_kt });
     }
     if let Some(kt) = input.wind.gust(pos, time_ms).filter(|g| *g > c.max_gust_kt) {
         return Some(LimitBroken::Gust { kt, max: c.max_gust_kt });
     }
+    if let Some(current) = input.current {
+        let (east, north) = current.current(pos, time_ms);
+        let from = bam_to_rad(from);
+        // Water running to where the wind comes from is against it.
+        let against_kt = (east * from.sin() + north * from.cos()) * MS_TO_KNOTS_INV;
+        if kt * against_kt > c.max_opposed {
+            return Some(LimitBroken::Opposed {
+                kt,
+                current_kt: east.hypot(north) * MS_TO_KNOTS_INV,
+                max_kt: c.max_opposed / against_kt,
+            });
+        }
+    }
     input
         .waves
         .and_then(|w| w.wave_height_m(pos, time_ms))
         .filter(|m| *m > c.max_wave_m)
         .map(|m| LimitBroken::Waves { m, max: c.max_wave_m })
+}
+
+/// The share of the polar the crew sails there and then.
+fn crew_factor(input: &IsochroneInput<'_>, pos: [f64; 2], time_ms: i64) -> f64 {
+    let c = input.config;
+    if c.polar_day == c.polar_night {
+        return c.polar_day;
+    }
+    let (lat, lon) = Projection::to_wgs84(pos[0], pos[1]);
+    if super::sun::is_up(LatLon::new(lat, lon), time_ms) { c.polar_day } else { c.polar_night }
 }
 
 fn conditions_ok(input: &IsochroneInput<'_>, pos: [f64; 2], time_ms: i64) -> bool {
@@ -408,7 +440,8 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
         .map(|tws| input.polar.vmg_at(tws as f64).beat_stw_kt.max(
             input.polar.speed_kt(90.0, tws as f64).unwrap_or(0.0) as f32,
         ))
-        .fold(0.0f32, f32::max) as f64;
+        .fold(0.0f32, f32::max) as f64
+        * cfg.polar_day.min(cfg.polar_night);
     let c_max_kt = input
         .current
         .map(|c| c.max_speed_ms() * MS_TO_KNOTS_INV)
@@ -482,6 +515,7 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
                 .waves
                 .and_then(|w| w.wave_height_m(parent.pos, parent.time_ms));
             let wave_f = wave_speed_factor(hs, cfg.wave_penalty_coef);
+            let sail_f = wave_f * crew_factor(input, parent.pos, parent.time_ms);
             let current_ms = input
                 .current
                 .map(|c| c.current(parent.pos, parent.time_ms))
@@ -550,7 +584,7 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
                     .polar
                     .speed_kt(signed_diff_deg(bearing_fin, wind_from).abs(), tws)
                     .unwrap_or(0.0)
-                    * wave_f;
+                    * sail_f;
                 if sail_toward < cfg.motor_threshold_kt {
                     // The whole fan under engine: in a cross-stream the
                     // compensated heading beats aiming at the mark, and only
@@ -569,7 +603,7 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
                 let (stw, motoring) = match motor {
                     Some(m) => (m * wave_f, true),
                     None => match input.polar.speed_kt(twa_signed.abs(), tws) {
-                        Some(s) if s > 0.05 => (s * wave_f, false),
+                        Some(s) if s > 0.05 => (s * sail_f, false),
                         _ => continue, // no-go or becalmed on this heading
                     },
                 };
@@ -869,6 +903,8 @@ pub(crate) fn closing_legs(
     if d_plane < 1.0 {
         return Some(Vec::new());
     }
+    // The sea slows sail and engine alike; the crew only the sails.
+    let sail_f = wave_f * crew_factor(input, pos, time_ms);
     // Everything in plane metres and seconds; k converts ground speeds in.
     let c_pl = [current_ms.0 * k, current_ms.1 * k];
     let kt_to_pl = |kt: f64| kt / (3600.0 / METRES_PER_NM) * k; // kt → plane m/s
@@ -945,7 +981,7 @@ pub(crate) fn closing_legs(
         let mut stw = 0.0;
         for _ in 0..6 {
             let twa = signed_diff_deg(heading, wind_from);
-            let Some(v) = input.polar.speed_kt(twa.abs(), tws).map(|v| v * wave_f) else {
+            let Some(v) = input.polar.speed_kt(twa.abs(), tws).map(|v| v * sail_f) else {
                 t_s = None;
                 break;
             };
@@ -967,7 +1003,7 @@ pub(crate) fn closing_legs(
         // not a leg.
         let t_s = t_s.and_then(|t| {
             let twa = signed_diff_deg(heading, wind_from);
-            let v = input.polar.speed_kt(twa.abs(), tws)? * wave_f;
+            let v = input.polar.speed_kt(twa.abs(), tws)? * sail_f;
             let t2 = fixed_speed_time(through_penalty(twa), kt_to_pl(v))?;
             stw = v;
             ((t2 - t).abs() <= 0.02 * t.max(1.0)).then_some(t2)
@@ -1015,8 +1051,8 @@ pub(crate) fn closing_legs(
     let vmg = input.polar.vmg_at(tws);
     let twa_direct = signed_diff_deg(bearing, wind_from);
     for (cone_twa, stw) in [
-        (vmg.beat_twa_deg as f64, vmg.beat_stw_kt as f64 * wave_f),
-        (vmg.run_twa_deg as f64, vmg.run_stw_kt as f64 * wave_f),
+        (vmg.beat_twa_deg as f64, vmg.beat_stw_kt as f64 * sail_f),
+        (vmg.run_twa_deg as f64, vmg.run_stw_kt as f64 * sail_f),
     ] {
         if stw <= 0.05 {
             continue;
@@ -2856,6 +2892,72 @@ twa/tws\t6\t20
         let r = solve(&IsochroneInput { waves: Some(&sea), ..open_water(&p, &calm, &cfg, mark(START, 90.0, 10.0), 600) })
             .expect("motoring");
         assert!((hours(&r) - 4.0).abs() / 4.0 < 0.01, "{} h, expected 4 h", hours(&r));
+    }
+
+    /// 20 NM on the beam at 6 kn is 3 h 20; at 80 % of the polar it is a
+    /// quarter longer, stepped to the mark and closed on it alike. A beat is
+    /// stretched the same, and the engine is not.
+    #[test]
+    fn the_crew_sails_its_share_of_the_polar_and_the_engine_all_of_its_own() {
+        let cfg = |share| RoutingConfig { polar_day: share, polar_night: share, ..config() };
+        let wind = || ConstantWind { from_deg: 0.0, tws_kt: 10.0 };
+        for (bearing, nm) in [(90.0, 20.0), (90.0, 4.0)] {
+            let r = run(wind(), START, mark(START, bearing, nm), &cfg(0.8), 600).unwrap();
+            let expected = nm / (0.8 * 6.0);
+            assert!((hours(&r) - expected).abs() / expected < 0.01, "{} h, expected {expected}", hours(&r));
+            assert!((r.points.last().unwrap().stw_kt - 4.8).abs() < 0.05);
+        }
+        let free = |share| RoutingConfig { tack_penalty_day_s: 0, ..cfg(share) };
+        let beat = |share| hours(&run(wind(), START, mark(START, 0.0, 12.0), &free(share), 600).unwrap());
+        assert!((beat(0.8) / beat(1.0) - 1.25).abs() < 0.02, "{} {}", beat(0.8), beat(1.0));
+        let engine = RoutingConfig { motor_speed_kt: Some(5.0), ..cfg(0.8) };
+        let calm = ConstantWind { from_deg: 0.0, tws_kt: 0.0 };
+        let r = run(calm, START, mark(START, 90.0, 10.0), &engine, 600).unwrap();
+        assert!((hours(&r) - 2.0).abs() < 0.02, "{} h", hours(&r));
+    }
+
+    /// The same short reach at noon and at midnight on a March equinox.
+    #[test]
+    fn she_is_sailed_slower_in_the_dark() {
+        let p = polar();
+        let cfg = RoutingConfig { polar_day: 1.0, polar_night: 0.5, ..config() };
+        let wind = ConstantWind { from_deg: 0.0, tws_kt: 10.0 };
+        let equinox = 1_710_892_800_000; // 20 March 2024, 00:00 UTC
+        let takes = |h: i64| {
+            let depart_ms = equinox + h * 3_600_000;
+            let input = IsochroneInput { depart_ms, ..open_water(&p, &wind, &cfg, mark(START, 90.0, 6.0), 600) };
+            (solve(&input).unwrap().arrival_ms - depart_ms) as f64 / 3.6e6
+        };
+        assert!((takes(12) - 1.0).abs() < 0.01, "{}", takes(12));
+        assert!((takes(0) - 2.0).abs() < 0.02, "{}", takes(0));
+    }
+
+    /// §7.5's own figures: a limit of 60 stops 30 kn against 2, and 20
+    /// against 3. A current across the wind or with it is no matter.
+    #[test]
+    fn wind_against_current_over_the_limit_is_a_wall() {
+        let p = polar();
+        let cfg = RoutingConfig { max_opposed: 60.0, max_tws_kt: 40.0, ..config() };
+        let broken = |tws_kt: f64, set_deg: f64, drift_kt: f64| {
+            let wind = ConstantWind { from_deg: 0.0, tws_kt };
+            let current = ConstantCurrent { set_deg, drift_kt };
+            let input = open_water(&p, &wind, &cfg, mark(START, 90.0, 6.0), 600);
+            let input = IsochroneInput { current: Some(&current), ..input };
+            // Named at the place, and no way through it.
+            let broken = limit_broken(&input, merc(START), 0);
+            assert_eq!(broken.is_some(), solve(&input).is_err(), "{tws_kt} {set_deg} {drift_kt}");
+            broken
+        };
+        assert!(broken(29.5, 0.0, 2.0).is_none());
+        assert!(broken(30.5, 0.0, 2.0).is_some());
+        assert!(broken(19.5, 0.0, 3.0).is_none());
+        let said = broken(20.5, 0.0, 3.0).expect("over the limit").to_string();
+        assert_eq!(said, "wind 21 kn against 3.0 kn of current, your limit there is 20");
+        for with_or_across in [90.0, 180.0, 270.0] {
+            assert!(broken(30.5, with_or_across, 2.0).is_none());
+        }
+        // Sixty degrees off dead against it is half of it.
+        assert!(broken(30.5, 60.0, 2.0).is_none());
     }
 
     /// The start has no tack, so leaving it on port is no manoeuvre — but a

@@ -1393,7 +1393,11 @@ fn weather_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), hours: u32) 
             cache_dir: &cache,
             polar_text: wxroute::DEFAULT_POLAR,
             polar_name: "built-in cruiser",
-            config: &manx::nav::RoutingConfig::default(),
+            config: &manx::nav::RoutingConfig {
+                polar_day: manx::nav::CREW_POLAR.0,
+                polar_night: manx::nav::CREW_POLAR.1,
+                ..Default::default()
+            },
             safety: &SafetyConfig::default(),
             use_waves: true,
             use_currents: true,

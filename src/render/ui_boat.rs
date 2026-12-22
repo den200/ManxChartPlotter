@@ -71,6 +71,16 @@ pub fn window(
                 );
             });
             ui.horizontal(|ui| {
+                ui.label(RichText::new("polar").weak());
+                let mut share = |ui: &mut egui::Ui, v: &mut f64, when: &str| {
+                    edited |= crate::render::ui::stepper(ui, v, 5.0, 50.0..=100.0, 0, "%");
+                    ui.label(RichText::new(when).weak());
+                };
+                share(ui, &mut boat.polar_day_pct, "by day");
+                share(ui, &mut boat.polar_night_pct, "by night");
+                ui.label(RichText::new("Polars are for a racing crew: 100% is as good as it gets.").weak());
+            });
+            ui.horizontal(|ui| {
                 ui.label(RichText::new("weather").weak());
                 for c in crate::nav::Comfort::ALL {
                     edited |= ui.selectable_value(&mut boat.comfort, c, c.label()).changed();
@@ -78,8 +88,8 @@ pub fn window(
                 let l = boat.comfort.limits(boat.loa_m);
                 ui.label(
                     RichText::new(format!(
-                        "Up to {:.0} kn, gusts {:.0} kn, waves {:.1} m",
-                        l.wind_kt, l.gust_kt, l.wave_m
+                        "Up to {:.0} kn, gusts {:.0} kn, waves {:.1} m, {:.0} kn against a 2 kn current",
+                        l.wind_kt, l.gust_kt, l.wave_m, l.opposed / 2.0
                     ))
                     .weak(),
                 );

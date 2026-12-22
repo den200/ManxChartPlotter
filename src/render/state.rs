@@ -7629,10 +7629,9 @@ impl RenderState {
     }
 
     fn wx_settings(&self) -> WxSettings {
-        let (weather, motor_kt, limits) = self.ui.as_ref().map_or_else(
-            || (Default::default(), 0.0, crate::nav::Comfort::default().limits(0.0)),
-            |u| (u.weather.clone(), u.boat.motor_kt, u.boat.comfort.limits(u.boat.loa_m)),
-        );
+        let (weather, boat) =
+            self.ui.as_ref().map(|u| (u.weather.clone(), u.boat.clone())).unwrap_or_default();
+        let limits = boat.comfort.limits(boat.loa_m);
         WxSettings {
             hours: weather.hours,
             polar_path: weather.polar_path,
@@ -7641,10 +7640,13 @@ impl RenderState {
             // The engine joins the plan where sailing crawls — only if the
             // boat has one worth using.
             config: crate::nav::RoutingConfig {
-                motor_speed_kt: (motor_kt > 0.0).then_some(motor_kt),
+                motor_speed_kt: (boat.motor_kt > 0.0).then_some(boat.motor_kt),
                 max_tws_kt: limits.wind_kt,
                 max_gust_kt: limits.gust_kt,
                 max_wave_m: limits.wave_m,
+                max_opposed: limits.opposed,
+                polar_day: boat.polar_day_pct / 100.0,
+                polar_night: boat.polar_night_pct / 100.0,
                 ..Default::default()
             },
         }

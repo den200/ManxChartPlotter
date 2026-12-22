@@ -574,6 +574,7 @@ fn time_polyline(
     relaxed.max_tws_kt = f64::INFINITY;
     relaxed.max_gust_kt = f64::INFINITY;
     relaxed.max_wave_m = f64::INFINITY;
+    relaxed.max_opposed = f64::INFINITY;
     let input = IsochroneInput {
         grid: None,
         config: &relaxed,
@@ -1107,7 +1108,7 @@ fn prepare(
         match super::currents::CurrentForecast::fetch(area, ask.hours) {
             Ok(c) => Some(c),
             Err(e) => {
-                current_warning = Some(format!("currents unavailable, routing without: {e}"));
+                current_warning = Some(format!("currents unavailable: neither they nor wind against current are allowed for ({e})"));
                 None
             }
         }
@@ -2525,6 +2526,26 @@ mod tests {
             assert_eq!(go(26.0, 26.0, 1.0), Some(Wind { kt: 26.0, max: 25.0 }));
             assert_eq!(go(20.0, 36.0, 1.0), Some(Gust { kt: 36.0, max: 35.0 }));
             assert_eq!(go(12.0, 15.0, 2.6), Some(Waves { m: 2.6, max: 2.5 }));
+        }
+    }
+
+    /// 25 kn of wind over 2 kn of current running up into it is 50, and the
+    /// normal limit 40: refused under engine and under sail alike, with the
+    /// current named. The same wind with the current is sailed.
+    #[test]
+    fn wind_against_current_is_refused_in_every_water() {
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let config = RoutingConfig::default();
+        let wind = ConstantWind { from_deg: 0.0, tws_kt: 25.0 };
+        let pts = [here(), sail_from(here(), 90.0, 3.0)];
+        for narrow in [true, false] {
+            let go = |set_deg| {
+                let current = isochrone::ConstantCurrent { set_deg, drift_kt: 2.0 };
+                let input = IsochroneInput { current: Some(&current), ..timing_input(&polar, &wind, None, &config) };
+                broken_on(&input, &pts, narrow)
+            };
+            assert!(matches!(go(0.0), Some(isochrone::LimitBroken::Opposed { .. })), "{:?}", go(0.0));
+            assert_eq!(go(180.0), None);
         }
     }
 

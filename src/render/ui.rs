@@ -514,6 +514,10 @@ pub struct BoatView {
     pub motor_kt: f64,
     /// The weather she is taken out in: the sail planner's limits.
     pub comfort: crate::nav::Comfort,
+    /// How much of the polar's speed the crew sails, percent, by day and by
+    /// night.
+    pub polar_day_pct: f64,
+    pub polar_night_pct: f64,
     // Live state below.
     #[serde(skip)]
     pub open: bool,
@@ -540,6 +544,8 @@ impl Default for BoatView {
             air_draft_m: 0.0,
             motor_kt: 0.0,
             comfort: Default::default(),
+            polar_day_pct: crate::nav::CREW_POLAR.0 * 100.0,
+            polar_night_pct: crate::nav::CREW_POLAR.1 * 100.0,
             open: false,
             search: String::new(),
             country: "DEN".into(),
