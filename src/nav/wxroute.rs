@@ -643,6 +643,10 @@ pub fn find_corridor(
     safety: &SafetyConfig,
     progress: &mut impl FnMut(String),
 ) -> Result<autoroute::Corridor, String> {
+    // Before any chart is read: the box between the ends would be the world.
+    if autoroute::crosses_date_line(start, finish) {
+        return Err(autoroute::PlanError::DateLine.to_string());
+    }
     let mut searched_nm = 0.0;
     let mut disconnected = false;
     for (attempt, &factor) in autoroute::MARGIN_FACTORS.iter().enumerate() {
@@ -1809,6 +1813,32 @@ mod tests {
         let b = sail_from(here(), 90.0, 3.0);
         let wind = East(b[0] - 10.0);
         assert!(broken_on(&timing_input(&polar, &wind, None, &config), &[here(), b], true).is_some());
+    }
+
+    /// South of the line and west of Greenwich is the same sea: a passage
+    /// mirrored in the equator, with the wind mirrored too, takes as long.
+    #[test]
+    fn a_passage_is_the_same_length_in_either_hemisphere() {
+        let hours = |lat: f64, lon: f64, north: f64, wind_from: f64| {
+            let c = open_corridor(lat, lon, [40_000.0, north], 100.0);
+            let ms = 12.0 * 1852.0 / 3600.0;
+            let to = (wind_from + 180.0).to_radians();
+            let (u, v) = ((ms * to.sin()) as f32, (ms * to.cos()) as f32);
+            let forecast = GribForecast::synthetic(
+                vec![0, 48 * H],
+                vec![lat + 5.0, lat - 5.0],
+                vec![lon - 5.0, lon + 5.0],
+                vec![vec![u; 4], vec![u; 4]],
+                vec![vec![v; 4], vec![v; 4]],
+            );
+            let p = plan_with(&c, &RoutingConfig::default(), &SafetyConfig::default(), &forecast);
+            *etas_ms(&p).last().unwrap() as f64 / H as f64
+        };
+        for from in [60.0, 150.0] {
+            let north = hours(33.0, 11.0, 30_000.0, from);
+            let south = hours(-33.0, -71.0, -30_000.0, 180.0 - from);
+            assert!((north - south).abs() < 0.02 * north, "{north} h north, {south} h south");
+        }
     }
 
     /// The bug this guards against: open water closed to the isochrones by a

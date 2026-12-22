@@ -198,7 +198,7 @@ S-57 objects: `TSSLPT` (traffic separation lane part, orientation attribute `ORI
 Encode **Rule 10** as routing cost/constraints:
 - Inside a `TSSLPT`, prefer headings aligned with `ORIENT`; heavily penalize traveling against the lane — a vessel *"shall proceed in the appropriate traffic lane in the general direction of traffic flow for that lane."*
 - If the route must **cross** lanes, force the crossing heading **as nearly as practicable to 90° to `ORIENT`** (Rule 10(c): *"cross on a heading as nearly as practicable at right angles to the general direction of traffic flow"*): add cost ∝ |cross_angle − 90°|, or hard-require |90° − angle| < tolerance.
-- Do **not** route into a `TSEZNE`/across a separation line except in emergency (hard-reject).
+- A `TSEZNE` may be **crossed** but not sailed along (Rule 10(e): the prohibition is for *"a vessel other than a crossing vessel"*): a cost, not a wall.
 - Sailing vessels **may** use `ISTZNE` (Rule 10(j): *"vessels of less than 20 m in length, sailing vessels... may use the inshore traffic zones"*) — allow, unlike big ships. Also Rule 10(j): a sailing vessel *"shall not impede the safe passage of a power-driven vessel following a traffic lane."*
 - **Design nuance to flag:** the Rule 10 crossing angle is a *heading through the water* (aspect), and mariners are told **not** to allow for tide when crossing. An over-ground router models this only approximately.
 

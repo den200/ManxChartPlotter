@@ -241,9 +241,11 @@ pub fn classify(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
         // A caution area is a note on the chart ("mandatory reporting",
         // "see the Coast Pilot"), shown to the skipper, not a cost.
         "CTNARE" => None,
-        // Separation zones are for staying out of; the lanes themselves are
-        // M4 cost territory, not obstacles.
-        "TSEZNE" => Some(Severity::Hard),
+        // A separation zone may be crossed, though not sailed along (COLREG
+        // rule 10(e): "a vessel other than a crossing vessel … shall not
+        // normally enter a separation zone"). A wall here shut the Channel:
+        // the Dover Strait's zone runs from end to end of the scheme.
+        "TSEZNE" => Some(Severity::Soft),
         "BRIDGE" => {
             // Fixed clearance, or the clearance of an opening bridge when
             // closed — either lets the mast under without anyone's help.
@@ -541,6 +543,12 @@ mod tests {
         assert_eq!(of("LNDMRK", &[("CATLMK", int(19))]), Some(Severity::Hard));
         assert_eq!(of("LNDMRK", &[("CATLMK", AttributeValue::String("17,19".into()))]), Some(Severity::Hard));
         assert_eq!(of("LNDMRK", &[("CATLMK", int(17))]), None);
+    }
+
+    /// COLREG rule 10(e) lets a crossing vessel through a separation zone.
+    #[test]
+    fn a_separation_zone_can_be_crossed() {
+        assert_eq!(classify(&feature("TSEZNE", &[]), &cfg()), Some(Severity::Soft));
     }
 
     #[test]

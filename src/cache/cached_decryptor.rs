@@ -188,11 +188,14 @@ impl CachedDecryptor {
 }
 
 /// Whether a cached SENC is all there: records, each with its length, that
-/// end exactly where the file does.
+/// end exactly where the file does, the last being the empty end record.
 fn is_whole(senc: &[u8]) -> bool {
     let mut rest = senc;
     while let Some(len) = rest.get(2..6) {
         let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        if rest == [0; 6] && rest.len() < senc.len() {
+            return true;
+        }
         if len < 6 || len > rest.len() {
             return false;
         }
@@ -254,6 +257,9 @@ mod tests {
         const FROM_THE_CACHE: [u8; 8] = [1, 0, 8, 0, 0, 0, 7, 7];
         std::fs::write(only_cached(), FROM_THE_CACHE).unwrap();
         assert_eq!(d.s57_senc(&cell).unwrap(), FROM_THE_CACHE);
+
+        // A real conversion passes for whole.
+        assert!(is_whole(&base) && is_whole(&updated));
 
         // Unless a power cut left it empty, zeroed or short.
         for damaged in [&b""[..], &[0; 4096], &updated[..updated.len() - 3]] {

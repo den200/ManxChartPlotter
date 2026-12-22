@@ -46,6 +46,9 @@ pub enum PlanError {
     Disconnected,
     /// The sea between the endpoints is closed at this draft and offing.
     Unreachable,
+    /// The short way between the ends crosses the 180° meridian, which the
+    /// plane the router works in is cut along.
+    DateLine,
     /// The user cancelled the plan.
     Cancelled,
 }
@@ -68,6 +71,11 @@ impl std::fmt::Display for PlanError {
             PlanError::Uncharted { which } => write!(
                 f,
                 "the {which} lies outside your charts — install the chart set that covers it"
+            ),
+            PlanError::DateLine => write!(
+                f,
+                "the passage crosses the 180° meridian — plan it in two parts, one to \
+                 each side of it"
             ),
             PlanError::Cancelled => write!(f, "cancelled"),
             PlanError::Unreachable => {
@@ -110,7 +118,7 @@ pub struct Corridor {
 
 /// Said when a route crosses an area the chart asks care in.
 pub const CAUTION_AREA_NOTE: &str =
-    "the route crosses a caution, restricted or exercise area — check the chart for what applies there";
+    "the route crosses a caution, restricted, exercise or traffic separation area — check the chart for what applies there";
 
 /// How far an endpoint may be moved off the hard, and how far from each end
 /// the offing fades in. A mile: the length of a harbour and its approach.
@@ -142,6 +150,9 @@ pub fn corridor(
 ) -> Result<Corridor, PlanError> {
     if sources.is_empty() {
         return Err(PlanError::NoCharts);
+    }
+    if crosses_date_line(start, finish) {
+        return Err(PlanError::DateLine);
     }
     let a = merc(start);
     let b = merc(finish);
@@ -284,6 +295,11 @@ pub fn corridor(
         }
     }
     Err(PlanError::Unreachable)
+}
+
+/// Is the short way from `a` to `b` across the 180° meridian?
+pub fn crosses_date_line(a: LatLon, b: LatLon) -> bool {
+    (a.lon - b.lon).abs() > 180.0
 }
 
 /// Does any fine cell inside coarse cell `(x, y)` hold water the strict
@@ -1041,6 +1057,7 @@ mod tests {
             PlanError::Uncharted { which: "finish" },
             PlanError::Disconnected,
             PlanError::Unreachable,
+            PlanError::DateLine,
             PlanError::Cancelled,
         ];
         let texts: Vec<String> = all.iter().map(|e| e.to_string()).collect();
@@ -1051,6 +1068,15 @@ mod tests {
         assert!(texts[3].contains("finish"), "{}", texts[3]);
         let distinct: BTreeSet<&String> = texts.iter().collect();
         assert_eq!(distinct.len(), texts.len(), "each failure reads differently");
+    }
+
+    /// Fiji lies on both sides of 180°: Taveuni to Suva is a hundred miles,
+    /// not once round the world.
+    #[test]
+    fn a_passage_over_the_date_line_is_refused_by_name() {
+        let (east, west) = (LatLon::new(-16.8, -179.9), LatLon::new(-18.1, 178.4));
+        assert!(crosses_date_line(east, west) && crosses_date_line(west, east));
+        assert!(!crosses_date_line(LatLon::new(50.9, 1.4), LatLon::new(50.9, -1.4)), "Greenwich");
     }
 
     /// The box is the passage's bounding box grown on every side by
