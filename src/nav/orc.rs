@@ -120,14 +120,24 @@ fn fetch_country(agent: &ureq::Agent, country: &str, cache_dir: &Path) -> Result
         .map_err(|e| e.to_string())?;
     // The server prepends a UTF-8 BOM; serde_json refuses it.
     let text = text.trim_start_matches('\u{feff}').to_string();
-    if !text.contains("\"rms\"") {
-        return Err("unexpected answer (not an RMS list)".into());
-    }
+    is_rms_list(&text)?;
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, &text).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
     Ok(text)
+}
+
+/// Is this a country's certificates? In late 2026 ORC closed the open
+/// endpoint: it now forwards to a web page, and the data to those with a key.
+fn is_rms_list(text: &str) -> Result<(), String> {
+    if text.contains("\"rms\"") {
+        Ok(())
+    } else if text.trim_start().starts_with('<') {
+        Err("it no longer answers without an access key. Enter your boat's numbers by hand".into())
+    } else {
+        Err("unexpected answer (not an RMS list)".into())
+    }
 }
 
 fn parse_and_filter(text: &str, needle: &str) -> Vec<OrcHit> {
@@ -276,6 +286,16 @@ pub fn slug(class: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What data.orc.org has answered since it closed, as received.
+    #[test]
+    fn a_closed_service_says_what_to_do_instead() {
+        let page = "<head><title>Document Moved</title></head>\n<body><h1>Object Moved</h1></body>";
+        assert!(is_rms_list(page).unwrap_err().contains("by hand"));
+        assert!(is_rms_list("{\"rms\":[]}").is_ok());
+        assert!(is_rms_list("{}").is_err());
+    }
+
 
     /// A real (trimmed) Danish certificate: a Shogun 50.
     const FIXTURE: &str = include_str!("../../tests/fixtures/orc-shogun50.json");

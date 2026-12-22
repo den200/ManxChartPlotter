@@ -54,9 +54,17 @@ ORACLE=tools/s57oracle/build/s57oracle
 [ -x "$ORACLE" ] || tools/s57oracle/build.sh >/dev/null
 cells=0
 bad_cells=0
+withdrawn=0
 while IFS= read -r cell; do
     cells=$((cells + 1))
     name="$(basename "$cell" .000)"
+    # A cell its producer has withdrawn (an update with edition 0) is refused
+    # by Manx, as S-57 asks; OpenCPN's reader skips that update and reads on.
+    if [[ "$(target/release/manx --s57-dump "$cell" 2>&1 >/dev/null)" == *"withdrawn by its producer"* ]]; then
+        echo "  $name: withdrawn by its producer, not shown"
+        withdrawn=$((withdrawn + 1))
+        continue
+    fi
     "$ORACLE" "$cell" > "$OUT/$name.oracle" 2>/dev/null \
         && target/release/manx --s57-dump "$cell" > "$OUT/$name.manx" 2>/dev/null \
         || { echo "  $name: a reader failed"; bad_cells=$((bad_cells + 1)); continue; }
@@ -72,7 +80,7 @@ elif [ "$bad_cells" -gt 0 ]; then
     echo "FAIL: $bad_cells of $cells cells differ from OpenCPN"
     status=1
 else
-    echo "PASS: $cells cells read exactly as OpenCPN reads them"
+    echo "PASS: $((cells - withdrawn)) cells read exactly as OpenCPN reads them, $withdrawn withdrawn"
 fi
 
 echo
