@@ -1416,6 +1416,9 @@ fn weather_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), hours: u32) 
     for w in &planned.warnings {
         println!("  note: {w}");
     }
+    if let Some(a) = &planned.agreement {
+        println!("  {a}");
+    }
     println!(
         "\nArrival {} ({:.1} h under way)",
         planned.arrival.format("%Y-%m-%d %H:%M UTC"),

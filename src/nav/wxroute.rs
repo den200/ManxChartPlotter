@@ -49,16 +49,20 @@ impl std::fmt::Display for WxError {
                 "No route within your limits if you leave now: {broken}, near {} on {}. \
                  Leave later, or change the limits under Boat.",
                 crate::nav::pointfx::place_label(at.lat, at.lon),
-                Utc.timestamp_millis_opt(*time_ms)
-                    .single()
-                    .map(|t| t.with_timezone(&chrono::Local).format("%a %d %b %H:%M").to_string())
-                    .unwrap_or_default()
+                local_time(*time_ms)
             ),
         }
     }
 }
 
 impl std::error::Error for WxError {}
+
+fn local_time(ms: i64) -> String {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .map(|t| t.with_timezone(&chrono::Local).format("%a %d %b %H:%M").to_string())
+        .unwrap_or_default()
+}
 
 pub struct WxJob<'a> {
     /// The safe corridor, found first: it decides where the boat may go,
@@ -83,6 +87,8 @@ pub struct WxPlanned {
     pub waypoints: Vec<Waypoint>,
     pub arrival: DateTime<Utc>,
     pub warnings: Vec<String>,
+    /// How well the weather models agree on it, where they do.
+    pub agreement: Option<String>,
 }
 
 /// Open water, for the weather router: at least this far from anything the
@@ -301,7 +307,7 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
     route.generated = Some(RouteProvenance {
         generated_at: Utc::now(),
         grib_source: Some({
-            let mut s = job.forecast.source.label().to_string();
+            let mut s = job.forecast.label.clone();
             if job.waves.is_some() {
                 s.push_str(" + waves");
             }
@@ -310,7 +316,7 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
             }
             s
         }),
-        grib_run: Some(job.forecast.run),
+        grib_run: job.forecast.run,
         polar: job.polar_name.to_string(),
         engine_params: job.config.clone(),
     });
@@ -323,7 +329,99 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
             .single()
             .unwrap_or(job.depart),
         warnings,
+        agreement: None,
     })
+}
+
+/// Sail the finished route again on each weather model by itself. The plan
+/// is made on the median of them, which no model promises: this says how far
+/// apart they are, and which of them expect more than the crew's limits.
+fn check_against_models(
+    job: &WxJob<'_>,
+    planned: &mut WxPlanned,
+    members: &[(&'static str, GribForecast)],
+) {
+    let c = job.corridor;
+    let pts: Vec<[f64; 2]> = planned.waypoints.iter().map(|w| merc(w.position)).collect();
+    let water: Vec<Water> = pts
+        .windows(2)
+        .zip(&planned.route.legs)
+        .map(|(w, leg)| {
+            let motored = leg.plan.as_ref().is_some_and(|p| p.point_of_sail == PointOfSail::Motor);
+            match (c.in_canal(lerp(w[0], w[1], 0.5)), motored) {
+                (true, _) => Water::Canal,
+                (false, true) => Water::Narrow,
+                (false, false) => Water::Open,
+            }
+        })
+        .collect();
+    let mut arrivals: Vec<(i64, &str)> = Vec::new();
+    let mut over: Vec<String> = Vec::new();
+    for (name, wind) in members {
+        // One that ends before the passage does has no say in when it ends.
+        if wind.valid_span().is_none_or(|(_, last)| last < planned.arrival.timestamp_millis()) {
+            continue;
+        }
+        let base = IsochroneInput {
+            polar: job.polar,
+            wind,
+            grid: None,
+            start: c.start,
+            finish: c.finish,
+            depart_ms: job.depart.timestamp_millis(),
+            config: job.config,
+            dt_s: job.config.dt_coastal_s,
+            offing_min_m: 0.0,
+            current: job.currents.map(|c| c as &dyn isochrone::CurrentField),
+            // The sea is the same for all of them, and was looked at already.
+            waves: None,
+            gates: &[],
+        };
+        let mut t = Some(base.depart_ms);
+        let mut i = 0;
+        while let (Some(now), true) = (t, i < water.len()) {
+            let n = water[i..].iter().take_while(|w| **w == water[i]).count();
+            match time_polyline(&base, &pts[i..=i + n], now, water[i], &mut Vec::new()) {
+                Ok(done) => t = done.last().map(|p| p.time_ms),
+                Err(WxError::OverLimit { broken, at, time_ms }) => {
+                    let place = crate::nav::pointfx::place_label(at.lat, at.lon);
+                    over.push(format!("{name}: {broken}, near {place} on {}", local_time(time_ms)));
+                    t = None;
+                }
+                Err(_) => t = None,
+            }
+            i += n;
+        }
+        arrivals.extend(t.map(|t| (t, *name)));
+    }
+    let asked = arrivals.len() + over.len();
+    if asked < 2 {
+        return;
+    }
+    if !over.is_empty() {
+        planned.warnings.insert(
+            0,
+            format!("{} OF {asked} WEATHER MODELS GO OVER YOUR LIMITS — {}", over.len(), over.join("; ")),
+        );
+    }
+    let (Some(first), Some(last)) = (arrivals.iter().min(), arrivals.iter().max()) else { return };
+    let apart = last.0 - first.0;
+    let passage = (planned.arrival - job.depart).num_milliseconds();
+    if apart > (passage * 15 / 100).max(3_600_000) {
+        planned.warnings.push(format!(
+            "the weather models disagree: arrival between {} ({}) and {} ({})",
+            local_time(first.0),
+            first.1,
+            local_time(last.0),
+            last.1
+        ));
+    } else if over.is_empty() {
+        planned.agreement = Some(format!(
+            "{} weather models agree within {} min",
+            arrivals.len(),
+            (apart as f64 / 60_000.0).ceil().max(1.0)
+        ));
+    }
 }
 
 /// The assembled plan: [`isochrone::PlannedPoint`]s start to finish.
@@ -793,15 +891,28 @@ pub fn plan_from_chart_dir(
     let corridor_ll: Vec<LatLon> = corridor.points.iter().map(|p| to_latlon(*p)).collect();
     let area = super::grib::GeoBox::around(&corridor_ll, 0.75);
 
-    progress(format!("fetching {}", super::grib::GribSource::NoaaGfs025.label()));
-    let forecast = GribForecast::fetch(
-        super::grib::GribSource::NoaaGfs025,
-        area,
-        hours,
-        grib_cache,
-        &mut progress,
-    )
-    .map_err(|e| e.to_string())?;
+    // Every model that covers the passage; NOAA's own files, one model but
+    // from another service, when they cannot be had.
+    progress("fetching the wind from all weather models".into());
+    let near = super::grib::GeoBox::around(&corridor_ll, 0.3);
+    let mut wind_warning = None;
+    let (forecast, members) = match super::ensemble::Ensemble::fetch(near, hours, grib_cache) {
+        Ok(e) => (e.median, e.members),
+        Err(why) => {
+            log::warn!("wxroute: no ensemble: {why}");
+            progress(format!("fetching {}", super::grib::GribSource::NoaaGfs025.label()));
+            let one = GribForecast::fetch(
+                super::grib::GribSource::NoaaGfs025,
+                area,
+                hours,
+                grib_cache,
+                &mut progress,
+            )
+            .map_err(|e| e.to_string())?;
+            wind_warning = Some(format!("planned on one weather model only (GFS): the others could not be had ({why})"));
+            (one, Vec::new())
+        }
+    };
 
     // Waves are a refinement, so their failure is a warning, not an error:
     // the wave file for a run sometimes lags the atmosphere by an hour.
@@ -843,21 +954,20 @@ pub fn plan_from_chart_dir(
         "routing {:.0} NM",
         polyline_len(&corridor.points) / (crate::geo::METRES_PER_NM * corridor.k)
     ));
-    let mut planned = plan(
-        &WxJob {
-            corridor: &corridor,
-            depart: Utc::now(),
-            polar: &polar,
-            polar_name,
-            forecast: &forecast,
-            waves: waves.as_ref(),
-            currents: currents.as_ref(),
-            config,
-            safety,
-        },
-        name,
-    )
-    .map_err(|e| e.to_string())?;
+    let job = WxJob {
+        corridor: &corridor,
+        depart: Utc::now(),
+        polar: &polar,
+        polar_name,
+        forecast: &forecast,
+        waves: waves.as_ref(),
+        currents: currents.as_ref(),
+        config,
+        safety,
+    };
+    let mut planned = plan(&job, name).map_err(|e| e.to_string())?;
+    check_against_models(&job, &mut planned, &members);
+    planned.warnings.extend(wind_warning);
     if let Some(w) = wave_warning {
         planned.warnings.push(w);
     }
@@ -1598,6 +1708,52 @@ mod tests {
                 assert!(planned.warnings.contains(g), "lost {g:?}");
             }
         }
+    }
+
+    /// Twenty miles east, 5 kn under engine where there is no wind. Models
+    /// that give the same northerly agree; one that gives a calm arrives
+    /// hours later, and is named; one with gusts over the limit is named
+    /// first, with the limit; one that ends before the passage has no say.
+    #[test]
+    fn a_plan_says_where_the_weather_models_differ() {
+        use crate::nav::ensemble::{answer, Ensemble};
+        let nm = 1852.0 / 56f64.to_radians().cos();
+        let c = open_corridor(56.0, 11.0, [20.0 * nm, 0.0], 200.0);
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let config = RoutingConfig { motor_speed_kt: Some(4.0), max_gust_kt: 30.0, ..Default::default() };
+        let safety = SafetyConfig::default();
+        let steady = |kt: f32, gust: f32, hours: usize| vec![(kt, 0.0, Some(gust)); hours];
+        let checked = |models: &[(&str, Vec<(f32, f32, Option<f32>)>)]| {
+            let e = Ensemble::for_test(&answer(4, 24, models), &[55.0, 57.0], &[10.0, 13.0]).unwrap();
+            let job = WxJob {
+                corridor: &c,
+                depart: Utc.timestamp_millis_opt(0).single().unwrap(),
+                polar: &polar,
+                polar_name: "default",
+                forecast: &e.median,
+                waves: None,
+                currents: None,
+                config: &config,
+                safety: &safety,
+            };
+            let mut p = plan(&job, "test").unwrap();
+            check_against_models(&job, &mut p, &e.members);
+            p
+        };
+        let (ec, icon, gfs) = ("ecmwf_ifs025", "icon_seamless", "gfs_seamless");
+        let same = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(25.0, 40.0, 1))]);
+        assert_eq!(same.agreement.as_deref(), Some("2 weather models agree within 1 min"), "{:?}", same.warnings);
+        assert_eq!(count(&same.warnings, "model"), 0);
+
+        // 20 NM at 4 kn is 5 h; a beam reach in 12 kn takes about 3.
+        let calm = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(0.0, 0.0, 24))]);
+        assert_eq!(calm.agreement, None);
+        let said = calm.warnings.iter().find(|w| w.starts_with("the weather models disagree")).expect("said");
+        assert!(said.contains("(ECMWF) and") && said.ends_with(&format!("{} (GFS)", local_time(5 * H))), "{said}");
+
+        let gusty = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(12.0, 33.5, 24))]);
+        assert!(gusty.warnings[0].starts_with("1 OF 3 WEATHER MODELS GO OVER YOUR LIMITS — GFS: gusts 34 kn"), "{:?}", gusty.warnings);
+        assert_eq!(gusty.agreement, None);
     }
 
     /// Twenty miles east on a beam reach, with a canal from mile 8 to mile

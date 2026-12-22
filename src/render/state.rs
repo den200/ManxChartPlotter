@@ -7612,9 +7612,10 @@ impl RenderState {
             }) {
                 Ok(p) => RouteNetEvent::WxPlanned {
                     summary: format!(
-                        "{}: arrival {}{}",
+                        "{}: arrival {}{}{}",
                         p.route.name,
                         p.arrival.with_timezone(&chrono::Local).format("%a %d %b %H:%M"),
+                        p.agreement.as_ref().map(|a| format!(" — {a}")).unwrap_or_default(),
                         warnings_suffix(&p.warnings)
                     ),
                     route: p.route,
@@ -7725,14 +7726,14 @@ impl RenderState {
                 RouteNetEvent::WindLoaded(forecast) => {
                     let steps = forecast.steps().to_vec();
                     let run = forecast.run;
-                    let source = forecast.source.label().to_string();
+                    let source = forecast.label.clone();
                     self.wind_forecast = Some(*forecast);
                     if let Some(ref mut ui) = self.ui {
                         ui.wind.busy = false;
                         ui.wind.source = source;
                         ui.wind.steps = steps;
                         ui.wind.status =
-                            format!("run {}", run.format("%d %b %HZ"));
+                            run.map(|r| format!("run {}", r.format("%d %b %HZ"))).unwrap_or_default();
                         // Show what was fetched, but in the layer asked for:
                         // someone who wanted only the colour wash should not
                         // get barbs switched on over it.

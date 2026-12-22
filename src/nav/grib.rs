@@ -127,8 +127,10 @@ fn last_step_hours(hours_ahead: u32, run: DateTime<Utc>, now: DateTime<Utc>, ste
 /// One decoded forecast: a stack of (time, U-grid, V-grid) on one lat/lon
 /// grid.
 pub struct GribForecast {
-    pub source: GribSource,
-    pub run: DateTime<Utc>,
+    /// Where it comes from, for the skipper.
+    pub label: String,
+    /// The model run, where the source says.
+    pub run: Option<DateTime<Utc>>,
     /// Valid times, ms UTC, ascending.
     times: Vec<i64>,
     /// Grid axes as decoded (lats may descend; looked up, not assumed).
@@ -199,8 +201,8 @@ impl GribForecast {
         };
 
         let mut forecast = Self {
-            source,
-            run,
+            label: source.label().to_string(),
+            run: Some(run),
             times: Vec::new(),
             lats: Vec::new(),
             lons: Vec::new(),
@@ -290,6 +292,37 @@ impl GribForecast {
         }
     }
 
+    /// A forecast from winds as speed, bearing it comes from, and gust (NaN:
+    /// none given), in knots, per time step and row-major `[lat][lon]`.
+    pub fn from_winds(
+        label: String,
+        times: Vec<i64>,
+        lats: Vec<f64>,
+        lons: Vec<f64>,
+        steps: &[Vec<[f32; 3]>],
+    ) -> Self {
+        let ms = |kt: f32| kt as f64 / MS_TO_KNOTS;
+        let part = |f: &dyn Fn(f64) -> f64| -> Vec<Vec<f32>> {
+            steps
+                .iter()
+                .map(|s| s.iter().map(|w| (-ms(w[0]) * f((w[1] as f64).to_radians())) as f32).collect())
+                .collect()
+        };
+        Self {
+            label,
+            run: None,
+            u: part(&f64::sin),
+            v: part(&f64::cos),
+            gust: steps
+                .iter()
+                .map(|s| s.iter().map(|w| (!w[2].is_nan()).then(|| ms(w[2]) as f32)).collect())
+                .collect(),
+            times,
+            lats,
+            lons,
+        }
+    }
+
     /// Build a forecast directly from grids — the test seam, and the reason
     /// the interpolation below is testable without a network.
     #[cfg(test)]
@@ -301,8 +334,8 @@ impl GribForecast {
         v: Vec<Vec<f32>>,
     ) -> Self {
         Self {
-            source: GribSource::NoaaGfs025,
-            run: Utc::now(),
+            label: GribSource::NoaaGfs025.label().to_string(),
+            run: Some(Utc::now()),
             gust: vec![None; times.len()],
             times,
             lats,
@@ -1414,8 +1447,9 @@ mod tests {
         let f = GribForecast::fetch(GribSource::NoaaGfs025, AREA, 6, dir.path(), |_| {})
             .expect("every step is cached");
         // The newest candidate, allowing for a cycle turning over meanwhile.
-        assert!(f.run == before || f.run == newest(), "took run {}", f.run);
-        let t0 = f.run.timestamp_millis();
+        let run = f.run.expect("GFS names its run");
+        assert!(run == before || run == newest(), "took run {run}");
+        let t0 = run.timestamp_millis();
         assert_reaches_six_hours_from_now(t0, f.steps());
         for (k, &t) in f.steps().iter().enumerate() {
             let (u, v) = f.uv(56.1, 10.1, t);

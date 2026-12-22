@@ -37,7 +37,7 @@ pub const POINT_SOURCE_PENDING: &str = "Open-Meteo — multi-model, marine SMOC"
 /// They do not all reach as far: Météo-France stops around day five and the
 /// Met Office around day seven, so the count of models behind an hour falls
 /// with the horizon, and the confidence with it. AIFS has no gusts.
-const MODELS: [(&str, &str); 7] = [
+pub(super) const MODELS: [(&str, &str); 7] = [
     ("ecmwf_ifs025", "ECMWF"),
     ("ecmwf_aifs025_single", "AIFS"),
     ("icon_seamless", "ICON"),
@@ -222,7 +222,7 @@ impl PointForecast {
             "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}\
              &hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation\
              &daily=sunrise,sunset&wind_speed_unit=kn&timeformat=unixtime&timezone=UTC\
-             &forecast_days={days}&models={models}"
+             &cell_selection=sea&forecast_days={days}&models={models}"
         ))
         .map_err(|e| format!("forecast fetch failed: {e}"))?;
         let mut forecast = Self::from_air_json(&air, lat, lon)?;
@@ -617,7 +617,7 @@ pub fn place_label(lat: f64, lon: f64) -> String {
 /// `hourly.time` as ms UTC. `timeformat=unixtime` gives seconds; anything
 /// else in there is a sign the request changed and is refused rather than
 /// guessed at.
-fn time_series(hourly: &serde_json::Value) -> Option<Vec<i64>> {
+pub(super) fn time_series(hourly: &serde_json::Value) -> Option<Vec<i64>> {
     let a = hourly.get("time")?.as_array()?;
     let mut out = Vec::with_capacity(a.len());
     for v in a {
@@ -626,7 +626,7 @@ fn time_series(hourly: &serde_json::Value) -> Option<Vec<i64>> {
     Some(out)
 }
 
-fn series(hourly: &serde_json::Value, key: &str, n: usize) -> Vec<Option<f32>> {
+pub(super) fn series(hourly: &serde_json::Value, key: &str, n: usize) -> Vec<Option<f32>> {
     let Some(a) = hourly.get(key).and_then(|v| v.as_array()) else {
         return vec![None; n];
     };
@@ -648,7 +648,7 @@ fn int_series(block: &serde_json::Value, key: &str) -> Vec<Option<i64>> {
 
 /// The middle value; the mean of the middle two for an even count. Sorts in
 /// place.
-fn median(v: &mut [f32]) -> Option<f32> {
+pub(super) fn median(v: &mut [f32]) -> Option<f32> {
     if v.is_empty() {
         return None;
     }
@@ -674,7 +674,7 @@ fn trimmed_range(v: &mut [f32]) -> f32 {
 
 /// The mean of several bearings, as unit vectors (§8.5). Bearings that cancel
 /// out have no mean; the first is as good an answer as any.
-fn mean_bearing(v: &[f32]) -> Option<f32> {
+pub(super) fn mean_bearing(v: &[f32]) -> Option<f32> {
     let first = *v.first()?;
     let (x, y) = v.iter().fold((0.0f64, 0.0f64), |(x, y), d| {
         let r = (*d as f64).to_radians();

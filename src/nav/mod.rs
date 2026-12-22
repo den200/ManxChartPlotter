@@ -23,6 +23,7 @@ pub mod alarms;
 pub mod angles;
 pub mod autoroute;
 pub mod currents;
+pub mod ensemble;
 pub mod follow;
 pub mod gpx;
 pub mod grib;
