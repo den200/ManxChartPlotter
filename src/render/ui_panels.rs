@@ -15,23 +15,26 @@ use crate::senc::FeatureType;
 pub fn build(
     ctx: &Context,
     state: &UiState<'_>,
-    shop: &mut ShopView,
-    charts: &mut crate::render::ui::ChartFolderView,
-    instruments: &mut crate::render::ui::InstrumentView,
-    routes: &mut crate::render::ui::RoutesView,
-    weather: &mut crate::render::ui::WeatherView,
-    plan: &mut crate::render::ui::PlanView,
-    search: &mut crate::render::ui::SearchView,
-    boat: &mut crate::render::ui::BoatView,
-    wind: &mut crate::render::ui::WindView,
-    sheet: &mut crate::render::ui_weather::SheetView,
-    display: &mut crate::render::ui::DisplayView,
-    free: &mut crate::render::ui::FreeChartsView,
-    safety: &mut crate::render::ui_safety::SafetyView,
-    logbook: &mut crate::render::ui_logbook::LogView,
+    views: &mut crate::render::ui::Views,
     fleet: &crate::signalk::Fleet,
     actions: &mut Vec<UiAction>,
 ) {
+    let crate::render::ui::Views {
+        shop,
+        charts,
+        instruments,
+        routes,
+        weather,
+        plan,
+        search,
+        boat,
+        wind,
+        sheet,
+        display,
+        free,
+        safety,
+        logbook,
+    } = views;
     // Everything drawn on the chart goes into the panels' own background
     // layer, and goes in FIRST. egui orders layers of the same rank by
     // insertion, and layers that are not registered areas — which is what a

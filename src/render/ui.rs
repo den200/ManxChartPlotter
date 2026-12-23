@@ -1330,16 +1330,11 @@ pub struct UiState<'a> {
     pub logbook: super::ui_logbook::LogbookState,
 }
 
-pub struct Ui {
-    ctx: egui::Context,
-    state: egui_winit::State,
-    renderer: egui_wgpu::Renderer,
-    /// Collected during a frame, drained by the caller.
-    actions: Vec<UiAction>,
-    /// egui asked to be drawn again, and how soon.
-    repaint_after: Option<std::time::Duration>,
-    /// What the panels left for the chart, last frame.
-    chart_area: Option<egui::Rect>,
+/// Everything the windows show that is not drawn on the chart, and what the
+/// user has set or typed in them. Plain data: the application fills it in,
+/// the windows change it.
+#[derive(Default)]
+pub struct Views {
     /// The chart shop panel's own state.
     pub shop: ShopView,
     /// Which folder the charts came from, and the browser for changing it.
@@ -1365,6 +1360,18 @@ pub struct Ui {
     /// The notice, alarms, man overboard and anchor watch.
     pub safety: super::ui_safety::SafetyView,
     pub logbook: super::ui_logbook::LogView,
+}
+
+pub struct Ui {
+    ctx: egui::Context,
+    state: egui_winit::State,
+    renderer: egui_wgpu::Renderer,
+    /// Collected during a frame, drained by the caller.
+    actions: Vec<UiAction>,
+    /// egui asked to be drawn again, and how soon.
+    repaint_after: Option<std::time::Duration>,
+    /// What the panels left for the chart, last frame.
+    chart_area: Option<egui::Rect>,
 }
 
 impl Ui {
@@ -1393,22 +1400,6 @@ impl Ui {
             actions: Vec::new(),
             repaint_after: None,
             chart_area: None,
-            // Whatever was arranged last time, or the four readings a plotter
-            // is expected to answer without being asked.
-            instruments: crate::render::state::RenderState::load_settings().unwrap_or_default(),
-            shop: ShopView::default(),
-            charts: ChartFolderView::default(),
-            routes: RoutesView::default(),
-            weather: crate::render::state::RenderState::load_weather_settings(),
-            plan: PlanView::default(),
-            search: SearchView::default(),
-            boat: crate::render::state::RenderState::load_boat_settings(),
-            wind: WindView::default(),
-            sheet: Default::default(),
-            display: crate::render::state::RenderState::load_display_settings(),
-            free: FreeChartsView::default(),
-            safety: crate::render::state::RenderState::load_safety_settings(),
-            logbook: crate::render::state::RenderState::load_logbook_settings(),
         }
     }
 
@@ -1499,12 +1490,13 @@ impl Ui {
         view: &wgpu::TextureView,
         size: [u32; 2],
         state: UiState<'_>,
+        views: &mut Views,
         fleet: &crate::signalk::Fleet,
     ) -> Vec<UiAction> {
         self.actions.clear();
         let mut input = self.state.take_egui_input(window);
         // The whole surface, which on iOS is more than egui-winit reports.
-        self.ctx.set_zoom_factor(self.display.size.factor());
+        self.ctx.set_zoom_factor(views.display.size.factor());
         let ppp = egui_winit::pixels_per_point(&self.ctx, window).max(0.01);
         input.screen_rect = Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -1512,26 +1504,11 @@ impl Ui {
         ));
         let edges = Edges::of(window, ppp);
         let actions = &mut self.actions;
-        let shop = &mut self.shop;
-        let charts = &mut self.charts;
-        let instruments = &mut self.instruments;
-        let routes = &mut self.routes;
-        let weather = &mut self.weather;
-        let plan = &mut self.plan;
-        let search = &mut self.search;
-        let boat = &mut self.boat;
-        let wind = &mut self.wind;
-        let sheet = &mut self.sheet;
-        let display = &mut self.display;
-        let free = &mut self.free;
-        let safety = &mut self.safety;
-        let logbook = &mut self.logbook;
         let mut chart_area = egui::Rect::NOTHING;
         let output = self.ctx.run(input, |ctx| {
             edges.reserve(ctx);
             super::ui_panels::build(
-                ctx, &state, shop, charts, instruments, routes, weather, plan, search, boat, wind, sheet,
-                display, free, safety, logbook, fleet, actions,
+                ctx, &state, views, fleet, actions,
             );
             edges.paint(ctx);
             // Read inside the pass: afterwards egui no longer knows it.

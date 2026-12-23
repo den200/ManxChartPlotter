@@ -611,6 +611,8 @@ pub struct RenderState {
     pub label_renderer: Option<LabelRenderer>,
     /// egui. Optional only so a headless capture can run without it.
     ui: Option<crate::render::ui::Ui>,
+    /// What the windows show and what has been typed into them.
+    views: crate::render::ui::Views,
     /// The chart shop, on its own thread. Created on first use, because most
     /// sessions never open it.
     shop: Option<crate::shop::service::ShopService>,
@@ -956,6 +958,11 @@ fn slot_stride<T>(device: &wgpu::Device) -> u32 {
 }
 
 impl RenderState {
+    /// The part of the chart no panel covers, in logical points.
+    fn chart_area(&self) -> egui::Rect {
+        self.ui.as_ref().map_or(egui::Rect::NOTHING, |ui| ui.chart_area())
+    }
+
     /// Lay a world-anchored lattice over `area`, about `spacing` points apart.
     fn sample_grid(&self, spacing: f32, area: egui::Rect) -> SampleGrid {
         sample_grid_for(&self.camera, self.points_scale(), spacing, area, Octave::Nearest)
@@ -1729,6 +1736,7 @@ impl RenderState {
             text_camera_bind_group,
             label_renderer,
             ui: None,
+            views: Default::default(),
             shop: None,
             shop_remember: false,
             shop_resume_tried: false,
@@ -2242,10 +2250,8 @@ impl RenderState {
         // Loading a folder may have moved stray free charts into the
         // library; say what is there now.
         let free = self.free_root();
-        if let Some(ref mut ui) = self.ui {
-            for row in ui.free.rows.iter_mut() {
-                row.installed = crate::shop::noaa::installed(&free, row.code);
-            }
+        for row in self.views.free.rows.iter_mut() {
+            row.installed = crate::shop::noaa::installed(&free, row.code);
         }
     }
 
@@ -2279,18 +2285,14 @@ impl RenderState {
         // the folder is not opened; accepting comes back here.
         if let Some(pending) = crate::shop::eula::pending(&dir) {
             self.eula_waiting = Some((dir, keep_view));
-            if let Some(ref mut ui) = self.ui {
-                ui.shop.eula.gate = Some(pending);
-                ui.charts.loading = false;
-                ui.charts.status = "Waiting for the o-charts licence agreement".into();
-            }
+            self.views.shop.eula.gate = Some(pending);
+            self.views.charts.loading = false;
+            self.views.charts.status = "Waiting for the o-charts licence agreement".into();
             self.needs_redraw = true;
             return;
         }
-        if let Some(ref mut ui) = self.ui {
-            ui.charts.loading = true;
-            ui.charts.status = "Loading charts…".into();
-        }
+        self.views.charts.loading = true;
+        self.views.charts.status = "Loading charts…".into();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker_dir = dir.clone();
         std::thread::spawn(move || {
@@ -2307,25 +2309,21 @@ impl RenderState {
         if self.unread.len() == known {
             return;
         }
-        if let Some(ref mut ui) = self.ui {
-            let names: Vec<&str> = self.unread.iter().map(String::as_str).collect();
-            let more = match names.len().saturating_sub(5) {
-                0 => String::new(),
-                n => format!(" and {n} more"),
-            };
-            ui.charts.trouble = format!(
-                "Charts that could not be read: {}{more}. Dangers only they show are missing here.",
-                names[..names.len().min(5)].join(", ")
-            );
-        }
+        let names: Vec<&str> = self.unread.iter().map(String::as_str).collect();
+        let more = match names.len().saturating_sub(5) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        self.views.charts.trouble = format!(
+            "Charts that could not be read: {}{more}. Dangers only they show are missing here.",
+            names[..names.len().min(5)].join(", ")
+        );
         self.needs_redraw = true;
     }
 
     /// The chart folder itself could not be opened: a stick not plugged in.
     pub fn chart_folder_failed(&mut self, dir: &std::path::Path, why: &str) {
-        if let Some(ref mut ui) = self.ui {
-            ui.charts.trouble = format!("The charts in {} could not be opened: {why}", dir.display());
-        }
+        self.views.charts.trouble = format!("The charts in {} could not be opened: {why}", dir.display());
         self.needs_redraw = true;
     }
 
@@ -2333,9 +2331,9 @@ impl RenderState {
     fn poll_chart_load(&mut self) {
         // A folder waiting for its licence agreement: keep the question on
         // screen (the interface may not have existed when it was first put).
-        if let (Some((dir, _)), Some(ui)) = (&self.eula_waiting, self.ui.as_mut()) {
-            if ui.shop.eula.gate.is_none() {
-                ui.shop.eula.gate = crate::shop::eula::pending(dir);
+        if let Some((dir, _)) = &self.eula_waiting {
+            if self.views.shop.eula.gate.is_none() {
+                self.views.shop.eula.gate = crate::shop::eula::pending(dir);
                 self.needs_redraw = true;
             }
         }
@@ -2365,27 +2363,23 @@ impl RenderState {
                 if let Some(camera) = view {
                     self.camera = camera;
                 }
-                if let Some(ref mut ui) = self.ui {
-                    ui.charts.loading = false;
-                    // Reloading what is open is not choosing it: opened
-                    // because the boat's own folder is missing, it must not
-                    // take that folder's place in the settings.
-                    if !keep_view || ui.charts.chosen.is_empty() {
-                        ui.charts.chosen = dir.display().to_string();
-                        ui.charts.trouble.clear();
-                    }
-                    ui.charts.status = format!("{found} cells loaded{unread}");
+                self.views.charts.loading = false;
+                // Reloading what is open is not choosing it: opened
+                // because the boat's own folder is missing, it must not
+                // take that folder's place in the settings.
+                if !keep_view || self.views.charts.chosen.is_empty() {
+                    self.views.charts.chosen = dir.display().to_string();
+                    self.views.charts.trouble.clear();
                 }
+                self.views.charts.status = format!("{found} cells loaded{unread}");
                 self.refresh_installed();
                 // Only a folder that actually loaded is worth coming back to
                 // next time.
                 self.save_settings();
             }
             Err(e) => {
-                if let Some(ref mut ui) = self.ui {
-                    ui.charts.loading = false;
-                    ui.charts.status = e.clone();
-                }
+                self.views.charts.loading = false;
+                self.views.charts.status = e.clone();
                 self.chart_folder_failed(&dir, &e);
             }
         }
@@ -2414,19 +2408,17 @@ impl RenderState {
     /// and dates in the background.
     fn free_refresh(&mut self) {
         let root = self.free_root();
-        if let Some(ref mut ui) = self.ui {
-            ui.free.probed = true;
-            ui.free.folder = root.join("noaa").display().to_string();
-            ui.free.rows = crate::shop::noaa::REGIONS
-                .iter()
-                .map(|r| crate::render::ui::FreeRow {
-                    code: r.code,
-                    name: r.name,
-                    remote: None,
-                    installed: crate::shop::noaa::installed(&root, r.code),
-                })
-                .collect();
-        }
+        self.views.free.probed = true;
+        self.views.free.folder = root.join("noaa").display().to_string();
+        self.views.free.rows = crate::shop::noaa::REGIONS
+            .iter()
+            .map(|r| crate::render::ui::FreeRow {
+                code: r.code,
+                name: r.name,
+                remote: None,
+                installed: crate::shop::noaa::installed(&root, r.code),
+            })
+            .collect();
         let tx = self.free_tx.clone();
         self.free_jobs += 1;
         std::thread::spawn(move || {
@@ -2441,13 +2433,11 @@ impl RenderState {
     }
 
     fn free_download(&mut self, code: String) {
-        if self.ui.as_ref().is_some_and(|u| u.free.active.is_some()) {
+        if self.views.free.active.is_some() {
             return;
         }
         if self.free_installing.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some(ref mut ui) = self.ui {
-                ui.free.status = "Still stopping the last download — try again in a moment.".into();
-            }
+            self.views.free.status = "Still stopping the last download — try again in a moment.".into();
             return;
         }
         let root = self.free_root();
@@ -2456,12 +2446,10 @@ impl RenderState {
             .find(|r| r.code == code)
             .map(|r| r.name)
             .unwrap_or("charts");
-        if let Some(ref mut ui) = self.ui {
-            ui.free.active = Some((code.clone(), 0, 0));
-            ui.free.failed = None;
-            ui.free.folder = root.join("noaa").display().to_string();
-            ui.free.status = format!("Downloading {name}…");
-        }
+        self.views.free.active = Some((code.clone(), 0, 0));
+        self.views.free.failed = None;
+        self.views.free.folder = root.join("noaa").display().to_string();
+        self.views.free.status = format!("Downloading {name}…");
         self.free_cancel.store(false, std::sync::atomic::Ordering::Relaxed);
         let cancel = Arc::clone(&self.free_cancel);
         let installing = Arc::clone(&self.free_installing);
@@ -2496,16 +2484,14 @@ impl RenderState {
     fn free_remove(&mut self, code: &str) {
         let root = self.free_root();
         let result = crate::shop::noaa::remove(&root, code);
-        if let Some(ref mut ui) = self.ui {
-            match result {
-                Ok(()) => {
-                    if let Some(row) = ui.free.rows.iter_mut().find(|r| r.code == code) {
-                        row.installed = None;
-                    }
-                    ui.free.status = "Removed.".into();
+        match result {
+            Ok(()) => {
+                if let Some(row) = self.views.free.rows.iter_mut().find(|r| r.code == code) {
+                    row.installed = None;
                 }
-                Err(e) => ui.free.status = format!("Could not remove: {e}"),
+                self.views.free.status = "Removed.".into();
             }
+            Err(e) => self.views.free.status = format!("Could not remove: {e}"),
         }
         // Take the removed cells off the map.
         if self.chart_root.is_some() {
@@ -2521,7 +2507,7 @@ impl RenderState {
         }
         let mut reload = false;
         for event in events {
-            let Some(ref mut ui) = self.ui else { continue };
+            let ui = &mut self.views;
             match event {
                 FreeEvent::Probed(code, answer) => {
                     if let Some(row) = ui.free.rows.iter_mut().find(|r| r.code == code) {
@@ -2574,7 +2560,7 @@ impl RenderState {
     /// the table must stop saying "Not installed" about what it just put there.
     fn refresh_installed(&mut self) {
         let root = self.chart_root.clone().unwrap_or_else(|| "charts".into());
-        let Some(ref mut ui) = self.ui else { return };
+        let ui = &mut self.views;
         if ui.shop.charts.is_empty() {
             return;
         }
@@ -2622,11 +2608,9 @@ impl RenderState {
         // chart with the sheet shut, which is how the layer itself is seen.
         if let Ok(mode) = std::env::var("MANX_WIND") {
             let fill = mode == "fill";
-            if let Some(ref mut ui) = self.ui {
-                ui.wind.show = true;
-                ui.wind.fill = fill;
-                ui.sheet.show = !fill;
-            }
+            self.views.wind.show = true;
+            self.views.wind.fill = fill;
+            self.views.sheet.show = !fill;
             self.spawn_wind_fetch();
             if !fill {
                 self.spawn_point_fetch();
@@ -2637,10 +2621,8 @@ impl RenderState {
         let parts: Vec<String> = spec.split(';').map(str::to_string).collect();
         if parts.len() >= 2 {
             let sail = parts.get(2).map(|m| m != "motor").unwrap_or(true);
-            if let Some(ref mut ui) = self.ui {
-                ui.plan.from = parts[0].clone();
-                ui.plan.to = parts[1].clone();
-            }
+            self.views.plan.from = parts[0].clone();
+            self.views.plan.to = parts[1].clone();
             self.plan_passage(&parts[0], &parts[1], sail);
         } else {
             log::warn!("MANX_PLAN must be 'from;to[;motor]'; ignoring '{spec}'");
@@ -2719,9 +2701,7 @@ impl RenderState {
         if let Ok(r) = std::env::var("MANX_ROTATE") {
             match r.trim().parse::<f64>() {
                 Ok(deg) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.display.chart_up = crate::render::ui::ChartUp::Free;
-                    }
+                    self.views.display.chart_up = crate::render::ui::ChartUp::Free;
                     self.camera.rotation = deg.to_radians().rem_euclid(std::f64::consts::TAU);
                 }
                 Err(_) => log::warn!("MANX_ROTATE must be a number of degrees; ignoring '{}'", r),
@@ -3322,30 +3302,22 @@ impl RenderState {
 
         // The UI, in its own pass over the resolved surface. After this point
         // the chart is finished with the frame.
-        if let Some(ref ui) = self.ui {
-            self.ui_zoom = ui.display.size.factor();
-        }
-        // Projected before the take: routes_display reads ui.routes for the
-        // visible set, and inside the block self.ui is temporarily None.
-        // Projected before the take, like routes_display: inside the block
-        // self.ui is temporarily None and the pins would silently vanish.
+        self.ui_zoom = self.views.display.size.factor();
         let routes_display = self.routes_display();
         let plan_pins = self.plan_pins();
         let wind_barbs = self.wind_barbs();
-        // Projected before the take, like the routes and the pins: inside the
-        // block self.ui is None and both would silently vanish.
         let current_arrows = self.current_arrows();
         let wind_fill = self.wind_fill();
         // Either layer drawing something means the field reaches the view.
         let fill_drawn = wind_fill.kt.iter().filter(|k| k.is_some()).count();
         self.refresh_wind_coverage(wind_barbs.len() + fill_drawn);
         let weather_anchor = self.weather_anchor_screen();
-        // Before the UI is taken out to be drawn: it reads the window's state.
         let (log_track, log_notes, logbook) = self.logbook_view();
         // This frame shows everything asked for until now. What a button
         // changes from here on is for the next one.
         self.needs_redraw = false;
-        let ui_actions = if let Some(mut ui) = self.ui.take() {
+        let mut ui = self.ui.take();
+        let ui_actions = if let Some(ui) = ui.as_mut() {
             let anchor = self.pick_anchor.map(|a| {
                 let s = self.camera.world_to_screen(a[0], a[1]);
                 let ppp = self.points_scale();
@@ -3402,13 +3374,14 @@ impl RenderState {
                     depth_m,
                     logbook,
                 },
+                &mut self.views,
                 &self.fleet,
             );
-            self.ui = Some(ui);
             actions
         } else {
             Vec::new()
         };
+        self.ui = ui;
         for action in ui_actions {
             match action {
                 crate::render::ui::UiAction::DismissPick => self.dismiss_pick(),
@@ -3440,23 +3413,16 @@ impl RenderState {
                             },
                         ),
                         None => {
-                            if let Some(ref mut ui) = self.ui {
-                                ui.shop.status = "No chart licence on this machine, so it \
-                                                  cannot be registered."
-                                    .into();
-                            }
+                            self.views.shop.status = "No chart licence on this machine, so it \
+                                              cannot be registered."
+                                .into();
                         }
                     }
                 }
                 crate::render::ui::UiAction::ShopDownload { chart_id } => {
-                    let installed = self
-                        .ui
-                        .as_ref()
-                        .and_then(|u| u.shop.installed.get(&chart_id).copied());
+                    let installed = self.views.shop.installed.get(&chart_id).copied();
                     let root = self.chart_root.clone().unwrap_or_else(|| "charts".into());
-                    if let Some(ref mut ui) = self.ui {
-                        ui.shop.pending = None;
-                    }
+                    self.views.shop.pending = None;
                     self.shop_send(crate::shop::service::Request::Download {
                         chart_id,
                         installed,
@@ -3467,17 +3433,13 @@ impl RenderState {
                     self.prepare_download(&chart_id);
                 }
                 crate::render::ui::UiAction::ShopCancelDownload => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.shop.pending = None;
-                    }
+                    self.views.shop.pending = None;
                 }
                 crate::render::ui::UiAction::SignalKConnect { url } => {
                     let stream = crate::signalk::service::normalise_url(&url);
                     if stream.is_empty() {
-                        if let Some(ref mut ui) = self.ui {
-                            ui.instruments.status = "Enter the address of your Signal K server"
-                                .into();
-                        }
+                        self.views.instruments.status = "Enter the address of your Signal K server"
+                            .into();
                     } else {
                         log::info!("signalk: connecting to {stream}");
                         // Another server may be another boat.
@@ -3485,9 +3447,7 @@ impl RenderState {
                         self.signalk
                             .get_or_insert_with(crate::signalk::SignalKService::new)
                             .connect(stream);
-                        if let Some(ref mut ui) = self.ui {
-                            ui.instruments.active = true;
-                        }
+                        self.views.instruments.active = true;
                         self.save_settings();
                     }
                     self.needs_redraw = true;
@@ -3499,12 +3459,10 @@ impl RenderState {
                     // Drop the readings with the connection. Keeping them would
                     // leave a bar of numbers that look live and are not.
                     self.fleet.clear();
-                    if let Some(ref mut ui) = self.ui {
-                        ui.instruments.connected = false;
-                        ui.instruments.active = false;
-                        ui.instruments.status = "Not connected".into();
-                        ui.instruments.available.clear();
-                    }
+                    self.views.instruments.connected = false;
+                    self.views.instruments.active = false;
+                    self.views.instruments.status = "Not connected".into();
+                    self.views.instruments.available.clear();
                     self.needs_redraw = true;
                 }
                 crate::render::ui::UiAction::SettingsChanged => {
@@ -3518,10 +3476,8 @@ impl RenderState {
                     self.free_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     // The worker may be waiting on the network for up to a
                     // minute before it sees the flag; the window need not.
-                    if let Some(ref mut ui) = self.ui {
-                        ui.free.active = None;
-                        ui.free.status = "Download cancelled.".into();
-                    }
+                    self.views.free.active = None;
+                    self.views.free.status = "Download cancelled.".into();
                 }
                 crate::render::ui::UiAction::FreeChartsRemove { code } => self.free_remove(&code),
                 crate::render::ui::UiAction::DisplayChanged => {
@@ -3531,10 +3487,8 @@ impl RenderState {
                 crate::render::ui::UiAction::RoutesOpen => {
                     self.ensure_route_store();
                     self.refresh_route_rows();
-                    if let Some(ref mut ui) = self.ui {
-                        ui.routes.open = !ui.routes.open;
-                    }
-                    if !self.ui.as_ref().is_some_and(|u| u.routes.open) {
+                    self.views.routes.open = !self.views.routes.open;
+                    if !self.views.routes.open {
                         self.finish_route_edit();
                     }
                 }
@@ -3543,9 +3497,7 @@ impl RenderState {
                 }
                 crate::render::ui::UiAction::RouteDeactivate => {
                     self.deactivate_route();
-                    if let Some(ref mut ui) = self.ui {
-                        ui.routes.status = "Following stopped".into();
-                    }
+                    self.views.routes.status = "Following stopped".into();
                 }
                 crate::render::ui::UiAction::RouteExport { route_id } => {
                     self.ensure_route_store();
@@ -3560,26 +3512,19 @@ impl RenderState {
                         Some(Err(e)) => format!("Could not export {name}: {e}"),
                         None => "No route store".into(),
                     };
-                    if let Some(ref mut ui) = self.ui {
-                        ui.routes.status = status;
-                    }
+                    self.views.routes.status = status;
                 }
                 crate::render::ui::UiAction::RoutePublish { route_id } => {
                     self.ensure_route_store();
-                    let base = self
-                        .ui
-                        .as_ref()
-                        .and_then(|u| crate::signalk::resources::http_base(&u.instruments.url));
+                    let base = crate::signalk::resources::http_base(&self.views.instruments.url);
                     let job = self.route_store.as_ref().and_then(|s| {
                         s.route(route_id)
                             .map(|r| (r.clone(), s.waypoints.clone()))
                     });
                     match (base, job) {
                         (Some(base), Some((route, set))) => {
-                            if let Some(ref mut ui) = self.ui {
-                                ui.routes.net_busy = true;
-                                ui.routes.status = format!("Publishing \"{}\"…", route.name);
-                            }
+                            self.views.routes.net_busy = true;
+                            self.views.routes.status = format!("Publishing \"{}\"…", route.name);
                             let tx = self.route_net_sender();
                             std::thread::spawn(move || {
                                 let _done = JobGuard(tx.clone());
@@ -3593,10 +3538,8 @@ impl RenderState {
                             });
                         }
                         (None, _) => {
-                            if let Some(ref mut ui) = self.ui {
-                                ui.routes.status =
-                                    "Set a Signal K server under Instruments first".into();
-                            }
+                            self.views.routes.status =
+                                "Set a Signal K server under Instruments first".into();
                         }
                         (_, None) => {}
                     }
@@ -3612,9 +3555,7 @@ impl RenderState {
                     match endpoints {
                         Some((name, a, b)) => self.spawn_wx_plan(a, b, format!("{name} (wx)"), false),
                         None => {
-                            if let Some(ref mut ui) = self.ui {
-                                ui.weather.status = "that route has no endpoints".into();
-                            }
+                            self.views.weather.status = "that route has no endpoints".into();
                         }
                     }
                 }
@@ -3625,10 +3566,8 @@ impl RenderState {
                     // The workers notice at their next ring (or simply stay
                     // quiet when they finish); the UI is free at once.
                     crate::nav::isochrone::cancel_plans();
-                    if let Some(ref mut ui) = self.ui {
-                        ui.weather.busy = false;
-                        ui.weather.status = "planning cancelled".into();
-                    }
+                    self.views.weather.busy = false;
+                    self.views.weather.status = "planning cancelled".into();
                     self.needs_redraw = true;
                 }
                 crate::render::ui::UiAction::SafetyChanged => self.save_settings(),
@@ -3642,7 +3581,7 @@ impl RenderState {
                 }
                 crate::render::ui::UiAction::AnchorDrop => {
                     if let Some((at, true)) = self.own_fix() {
-                        let radius = self.ui.as_ref().map_or(40.0, |u| u.safety.anchor_radius_m as f64);
+                        let radius = self.views.safety.anchor_radius_m as f64;
                         self.watch.anchor = Some(crate::nav::watch::Anchor { at, radius_m: radius });
                         self.save_watch();
                     }
@@ -3693,24 +3632,22 @@ impl RenderState {
                 }
                 crate::render::ui::UiAction::PlanTo { lat, lon, sail } => {
                     let to = crate::geo::format_latlon(lat, lon);
-                    let from = self.ui.as_ref().map(|u| u.plan.from.clone()).unwrap_or_default();
+                    let from = self.views.plan.from.clone();
                     self.named_place = self.pick_name.clone().map(|name| (to.clone(), name));
-                    if let Some(ref mut ui) = self.ui {
-                        ui.plan.to = to.clone();
-                    }
+                    self.views.plan.to = to.clone();
                     self.dismiss_pick();
                     self.plan_passage(&from, &to, sail);
                 }
                 crate::render::ui::UiAction::PlacesRead => self.spawn_place_names(),
                 crate::render::ui::UiAction::PlaceSearch => self.search_places(),
                 crate::render::ui::UiAction::PlaceShow { index } => {
-                    let place = self.ui.as_ref().and_then(|u| u.search.results.get(index)).cloned();
+                    let place = self.views.search.results.get(index).cloned();
                     if let Some(place) = place {
                         self.show_place(place);
                     }
                 }
                 crate::render::ui::UiAction::RouteAddPoint { lat, lon } => {
-                    if self.ui.as_ref().and_then(|u| u.routes.editing).is_none() {
+                    if self.views.routes.editing.is_none() {
                         self.create_route();
                     }
                     let (x, y) = crate::render::projection::Projection::to_mercator(lat, lon);
@@ -3719,11 +3656,9 @@ impl RenderState {
                 }
                 crate::render::ui::UiAction::WeatherAt { lat, lon } => {
                     self.weather_at = Some(crate::geo::LatLon::new(lat.clamp(-89.0, 89.0), lon));
-                    if let Some(ref mut ui) = self.ui {
-                        // A forecast asked for by place replaces the one
-                        // showing, as moving the chart and pressing Here does.
-                        ui.sheet.data = None;
-                    }
+                    // A forecast asked for by place replaces the one
+                    // showing, as moving the chart and pressing Here does.
+                    self.views.sheet.data = None;
                     self.spawn_point_fetch();
                     self.dismiss_pick();
                 }
@@ -3731,12 +3666,10 @@ impl RenderState {
                     self.show_route(route_id);
                 }
                 crate::render::ui::UiAction::PlanDismiss => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.weather.planned = None;
-                        ui.weather.cable_way = None;
-                        ui.weather.departures.clear();
-                        ui.weather.status.clear();
-                    }
+                    self.views.weather.planned = None;
+                    self.views.weather.cable_way = None;
+                    self.views.weather.departures.clear();
+                    self.views.weather.status.clear();
                     self.ready_plans.clear();
                     self.needs_redraw = true;
                 }
@@ -3744,11 +3677,11 @@ impl RenderState {
                 crate::render::ui::UiAction::ReplanNow => self.spawn_replan(true),
                 crate::render::ui::UiAction::RerouteTake => {
                     let old = self.route_follow.as_ref().map(|f| f.route_id);
-                    let new = self.ui.as_mut().and_then(|ui| ui.weather.reroute.take()).and_then(|r| r.route_id);
+                    let new = self.views.weather.reroute.take().and_then(|r| r.route_id);
                     if let Some(new) = new {
                         self.activate_route(new);
-                        if let (Some(ui), Some(old)) = (self.ui.as_mut(), old) {
-                            ui.routes.visible.remove(&old);
+                        if let Some(old) = old {
+                            self.views.routes.visible.remove(&old);
                         }
                         self.refresh_route_rows();
                         self.needs_redraw = true;
@@ -3756,7 +3689,7 @@ impl RenderState {
                 }
                 crate::render::ui::UiAction::RerouteKeep => self.drop_reroute(),
                 crate::render::ui::UiAction::PlanUnderCable => {
-                    if let Some(w) = self.ui.as_mut().and_then(|ui| ui.weather.cable_way.take()) {
+                    if let Some(w) = self.views.weather.cable_way.take() {
                         // Named for what it is, wherever the route is listed.
                         let name = format!("{} (UNDER CABLE)", w.name);
                         if w.sail {
@@ -3781,7 +3714,7 @@ impl RenderState {
                     self.ensure_route_store();
                     // Following a route that is about to stop existing would
                     // leave the strip guiding towards nothing.
-                    if self.ui.as_ref().and_then(|u| u.routes.active) == Some(route_id) {
+                    if self.views.routes.active == Some(route_id) {
                         self.deactivate_route();
                     }
                     let result = self
@@ -3789,17 +3722,15 @@ impl RenderState {
                         .as_mut()
                         .map(|s| s.delete_route(route_id))
                         .transpose();
-                    if let Some(ref mut ui) = self.ui {
-                        match result {
-                            Ok(_) => {
-                                ui.routes.status = "route deleted".into();
-                                ui.routes.visible.remove(&route_id);
-                                if ui.routes.editing == Some(route_id) {
-                                    ui.routes.editing = None;
-                                }
+                    match result {
+                        Ok(_) => {
+                            self.views.routes.status = "route deleted".into();
+                            self.views.routes.visible.remove(&route_id);
+                            if self.views.routes.editing == Some(route_id) {
+                                self.views.routes.editing = None;
                             }
-                            Err(e) => ui.routes.status = format!("could not delete: {e}"),
                         }
+                        Err(e) => self.views.routes.status = format!("could not delete: {e}"),
                     }
                     self.refresh_route_rows();
                     self.needs_redraw = true;
@@ -3816,24 +3747,22 @@ impl RenderState {
                 crate::render::ui::UiAction::RouteEdit { route_id } => {
                     // Switching straight from one route to another still
                     // finishes the first, so an empty one does not linger.
-                    if self.ui.as_ref().and_then(|u| u.routes.editing).is_some() {
+                    if self.views.routes.editing.is_some() {
                         self.finish_route_edit();
                     }
-                    if let Some(ref mut ui) = self.ui {
-                        ui.routes.editing = route_id;
-                        ui.routes.status = match route_id {
-                            Some(_) => "tap the chart to add a waypoint".into(),
-                            None => String::new(),
-                        };
-                        // Drawing happens on the chart: the window that was
-                        // covering it gets out of the way, and the strip
-                        // under the chart takes over. (List brings it back.)
-                        if route_id.is_some() {
-                            ui.routes.open = false;
-                        }
-                        if let Some(id) = route_id {
-                            ui.routes.visible.insert(id);
-                        }
+                    self.views.routes.editing = route_id;
+                    self.views.routes.status = match route_id {
+                        Some(_) => "tap the chart to add a waypoint".into(),
+                        None => String::new(),
+                    };
+                    // Drawing happens on the chart: the window that was
+                    // covering it gets out of the way, and the strip
+                    // under the chart takes over. (List brings it back.)
+                    if route_id.is_some() {
+                        self.views.routes.open = false;
+                    }
+                    if let Some(id) = route_id {
+                        self.views.routes.visible.insert(id);
                     }
                     self.needs_redraw = true;
                 }
@@ -3860,9 +3789,7 @@ impl RenderState {
                     });
                     if removed {
                         self.push_route_undo(before);
-                        if let Some(ref mut ui) = self.ui {
-                            ui.routes.selected = None;
-                        }
+                        self.views.routes.selected = None;
                     }
                 }
                 crate::render::ui::UiAction::RouteWaypointUndo => {
@@ -3915,9 +3842,7 @@ impl RenderState {
                         // store knows which those are.
                         if let Err(e) = store.update_waypoint(wp) {
                             log::warn!("waypoint rename not saved: {e}");
-                            if let Some(ref mut ui) = self.ui {
-                                ui.routes.status = format!("could not save the waypoint: {e}");
-                            }
+                            self.views.routes.status = format!("could not save the waypoint: {e}");
                         }
                     }
                     self.refresh_route_rows();
@@ -3932,14 +3857,9 @@ impl RenderState {
                     self.push_route_undo(before);
                 }
                 crate::render::ui::UiAction::WindToggle => {
-                    let showing = self
-                        .ui
-                        .as_mut()
-                        .map(|u| {
-                            u.wind.show = !u.wind.show;
-                            u.wind.show
-                        })
-                        .unwrap_or(false);
+                    let shown = &mut self.views.wind.show;
+                    *shown = !*shown;
+                    let showing = *shown;
                     // Turning it on with nothing loaded fetches for what is
                     // on screen — one click, not two.
                     let empty = self.wind_forecast.is_none();
@@ -3949,7 +3869,7 @@ impl RenderState {
                     self.needs_redraw = true;
                 }
                 crate::render::ui::UiAction::EulaAccept => {
-                    let gate = self.ui.as_mut().and_then(|u| u.shop.eula.gate.take());
+                    let gate = self.views.shop.eula.gate.take();
                     if let Some(pending) = gate {
                         crate::shop::eula::accept(&pending.id);
                         self.save_settings();
@@ -3960,12 +3880,10 @@ impl RenderState {
                 }
                 crate::render::ui::UiAction::EulaDecline => {
                     self.eula_waiting = None;
-                    if let Some(ref mut ui) = self.ui {
-                        ui.shop.eula.gate = None;
-                        ui.charts.status = "These charts are not open: the o-charts licence \
-                             agreement was not accepted."
-                            .into();
-                    }
+                    self.views.shop.eula.gate = None;
+                    self.views.charts.status = "These charts are not open: the o-charts licence \
+                         agreement was not accepted."
+                        .into();
                     self.needs_redraw = true;
                 }
                 crate::render::ui::UiAction::EulaRead => {
@@ -3983,9 +3901,7 @@ impl RenderState {
                             ),
                         ),
                     };
-                    if let Some(ref mut ui) = self.ui {
-                        ui.shop.eula.reading = Some(reading);
-                    }
+                    self.views.shop.eula.reading = Some(reading);
                     self.needs_redraw = true;
                 }
                 crate::render::ui::UiAction::ChartFolderOpen { path } => {
@@ -3997,13 +3913,9 @@ impl RenderState {
                     }
                 }
                 crate::render::ui::UiAction::WeatherSheetToggle => {
-                    let (showing, empty) = match self.ui.as_mut() {
-                        Some(u) => {
-                            u.sheet.show = !u.sheet.show;
-                            (u.sheet.show, u.sheet.data.is_none())
-                        }
-                        None => (false, true),
-                    };
+                    let sheet = &mut self.views.sheet;
+                    sheet.show = !sheet.show;
+                    let (showing, empty) = (sheet.show, sheet.data.is_none());
                     // Opening it with nothing in it fetches for where the
                     // chart is looking — one click, not two, same as the
                     // barbs have always done.
@@ -4014,11 +3926,7 @@ impl RenderState {
                 }
                 crate::render::ui::UiAction::WeatherRefreshHere => {
                     self.spawn_point_fetch();
-                    let (barbs, set) = self
-                        .ui
-                        .as_ref()
-                        .map(|u| (u.wind.show || u.wind.fill, u.sheet.current_field))
-                        .unwrap_or((false, false));
+                    let (barbs, set) = (self.views.wind.show || self.views.wind.fill, self.views.sheet.current_field);
                     if barbs {
                         self.spawn_wind_fetch();
                     }
@@ -4027,14 +3935,9 @@ impl RenderState {
                     }
                 }
                 crate::render::ui::UiAction::WindFillToggle => {
-                    let showing = self
-                        .ui
-                        .as_mut()
-                        .map(|u| {
-                            u.wind.fill = !u.wind.fill;
-                            u.wind.fill
-                        })
-                        .unwrap_or(false);
+                    let shown = &mut self.views.wind.fill;
+                    *shown = !*shown;
+                    let showing = *shown;
                     // The wash and the barbs read the same field, so turning
                     // it on with nothing loaded fetches once, exactly as the
                     // barbs do.
@@ -4044,14 +3947,9 @@ impl RenderState {
                     self.needs_redraw = true;
                 }
                 crate::render::ui::UiAction::CurrentFieldToggle => {
-                    let showing = self
-                        .ui
-                        .as_mut()
-                        .map(|u| {
-                            u.sheet.current_field = !u.sheet.current_field;
-                            u.sheet.current_field
-                        })
-                        .unwrap_or(false);
+                    let shown = &mut self.views.sheet.current_field;
+                    *shown = !*shown;
+                    let showing = *shown;
                     if showing && self.current_forecast.is_none() {
                         self.spawn_current_fetch();
                     }
@@ -4067,16 +3965,11 @@ impl RenderState {
                 }
                 crate::render::ui::UiAction::RoutesFetchSignalK => {
                     self.ensure_route_store();
-                    match self
-                        .ui
-                        .as_ref()
-                        .and_then(|u| crate::signalk::resources::http_base(&u.instruments.url))
+                    match crate::signalk::resources::http_base(&self.views.instruments.url)
                     {
                         Some(base) => {
-                            if let Some(ref mut ui) = self.ui {
-                                ui.routes.net_busy = true;
-                                ui.routes.status = "Fetching routes from Signal K…".into();
-                            }
+                            self.views.routes.net_busy = true;
+                            self.views.routes.status = "Fetching routes from Signal K…".into();
                             let tx = self.route_net_sender();
                             std::thread::spawn(move || {
                                 let _done = JobGuard(tx.clone());
@@ -4103,10 +3996,8 @@ impl RenderState {
                             });
                         }
                         None => {
-                            if let Some(ref mut ui) = self.ui {
-                                ui.routes.status =
-                                    "Set a Signal K server under Instruments first".into();
-                            }
+                            self.views.routes.status =
+                                "Set a Signal K server under Instruments first".into();
                         }
                     }
                 }
@@ -5204,6 +5095,7 @@ impl RenderState {
             return;
         }
         if self.ui.is_none() {
+            self.views = Self::load_views();
             self.ui = Some(crate::render::ui::Ui::new(
                 &self.device,
                 &self.window,
@@ -5214,17 +5106,13 @@ impl RenderState {
             // once on the command line, still saves its settings when the
             // user moves an instrument — and an empty field written then
             // would quietly forget the boat's own charts.
-            if let (Some(ref mut ui), Some(dir)) =
-                (self.ui.as_mut(), Self::saved_chart_folder())
-            {
-                ui.charts.chosen = dir.display().to_string();
+            if let Some(dir) = Self::saved_chart_folder() {
+                self.views.charts.chosen = dir.display().to_string();
             }
             if SETTINGS_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Some(ref mut ui) = self.ui {
-                    ui.charts.trouble = "Some settings could not be read and are back at their defaults. \
-                                         Check the boat's draft and the alarms."
-                        .into();
-                }
+                self.views.charts.trouble = "Some settings could not be read and are back at their defaults. \
+                                     Check the boat's draft and the alarms."
+                    .into();
             }
             // Not for a capture, which shows the boat of its own run.
             if std::env::var_os("MANX_SHOT").is_none() {
@@ -5245,10 +5133,8 @@ impl RenderState {
                 if let Some(store) = self.route_store.as_mut() {
                     let _ = store.upsert_route(route);
                 }
-                if let Some(ref mut ui) = self.ui {
-                    ui.routes.editing = Some(id);
-                    ui.routes.visible.insert(id);
-                }
+                self.views.routes.editing = Some(id);
+                self.views.routes.visible.insert(id);
                 for point in spec.split(';').filter(|s| !s.trim().is_empty()) {
                     match crate::geo::parse_latlon(point) {
                         Some(p) => {
@@ -5264,31 +5150,25 @@ impl RenderState {
             // `MANX_BOAT="query[;country]"` opens the boat window and
             // fires the polar search, for captures. "1" just opens it.
             if let Ok(spec) = std::env::var("MANX_BOAT") {
-                if let Some(ref mut ui) = self.ui {
-                    ui.boat.open = true;
-                }
+                self.views.boat.open = true;
                 if spec != "1" {
                     let (query, country) = match spec.split_once(';') {
                         Some((q, c)) => (q.to_string(), c.to_string()),
                         None => (spec.clone(), "DEN".to_string()),
                     };
-                    if let Some(ref mut ui) = self.ui {
-                        ui.boat.search = query.clone();
-                        ui.boat.country = country.clone();
-                    }
+                    self.views.boat.search = query.clone();
+                    self.views.boat.country = country.clone();
                     self.spawn_orc_search(query, country);
                 }
             }
             // `MANX_PLAN_PICK=from|to` arms a planner pin at startup, so
             // the tap-to-fill path can be driven by MANX_PICK below.
             if let Ok(which) = std::env::var("MANX_PLAN_PICK") {
-                if let Some(ref mut ui) = self.ui {
-                    ui.plan.picking = match which.as_str() {
-                        "from" => Some(crate::render::ui::PlanPickTarget::From),
-                        "to" => Some(crate::render::ui::PlanPickTarget::To),
-                        _ => None,
-                    };
-                }
+                self.views.plan.picking = match which.as_str() {
+                    "from" => Some(crate::render::ui::PlanPickTarget::From),
+                    "to" => Some(crate::render::ui::PlanPickTarget::To),
+                    _ => None,
+                };
             }
             // `MANX_PICK=lat,lon` taps the chart at startup, so the object
             // bubble can be captured without a click.
@@ -5303,9 +5183,7 @@ impl RenderState {
             if std::env::var("MANX_ROUTES_OPEN").is_ok_and(|v| v != "0") {
                 self.ensure_route_store();
                 self.refresh_route_rows();
-                if let Some(ref mut ui) = self.ui {
-                    ui.routes.open = true;
-                }
+                self.views.routes.open = true;
             }
             // `MANX_FOLLOW=1` activates the first stored route at startup,
             // so the guidance strip can be captured without a click.
@@ -5323,56 +5201,54 @@ impl RenderState {
             // `MANX_SHOP=1` opens the chart shop at startup, so it can be
             // captured without a click.
             let mut signalk_override_saved: Option<String> = None;
-            if let Some(ui) = self.ui.as_mut() {
-                // `MANX_INSTRUMENTS_OPEN=1` opens the instrument settings,
-                // for the same reason.
-                if std::env::var("MANX_INSTRUMENTS_OPEN").is_ok_and(|v| v != "0") {
-                    ui.instruments.open = true;
+            // `MANX_INSTRUMENTS_OPEN=1` opens the instrument settings,
+            // for the same reason.
+            if std::env::var("MANX_INSTRUMENTS_OPEN").is_ok_and(|v| v != "0") {
+                self.views.instruments.open = true;
+            }
+            if std::env::var("MANX_SHOP").is_ok_and(|v| v != "0") {
+                self.views.shop.open = true;
+                self.views.shop.email = std::env::var("MANX_SHOP_EMAIL").unwrap_or_default();
+                // `MANX_SHOP=free` or `=folder` opens that tab.
+                self.views.charts.tab = match std::env::var("MANX_SHOP").as_deref() {
+                    Ok("free") => crate::render::ui::ChartsTab::Free,
+                    Ok("folder") => crate::render::ui::ChartsTab::Folder,
+                    _ => crate::render::ui::ChartsTab::Shop,
+                };
+            }
+            // `MANX_SIGNALK=<address>` overrides the saved server for
+            // this run only. It used to claim it did not touch settings
+            // while quietly doing exactly that: the override went into
+            // the live view, and the next save — which any settings
+            // change triggers — wrote it over the address the user had
+            // actually configured. The real one is kept here and put
+            // back at save time.
+            // `MANX_LOG_OPEN=list|YYYY-MM-DD` opens the logbook on its
+            // list or on a day, for captures.
+            if let Ok(v) = std::env::var("MANX_LOG_OPEN") {
+                self.views.logbook.open = true;
+                if let Ok(day) = chrono::NaiveDate::parse_from_str(&v, "%Y-%m-%d") {
+                    self.views.logbook.selected = Some(day);
+                    self.log_samples = crate::nav::logbook::read_day(self.logbook.dir(), day);
                 }
-                if std::env::var("MANX_SHOP").is_ok_and(|v| v != "0") {
-                    ui.shop.open = true;
-                    ui.shop.email = std::env::var("MANX_SHOP_EMAIL").unwrap_or_default();
-                    // `MANX_SHOP=free` or `=folder` opens that tab.
-                    ui.charts.tab = match std::env::var("MANX_SHOP").as_deref() {
-                        Ok("free") => crate::render::ui::ChartsTab::Free,
-                        Ok("folder") => crate::render::ui::ChartsTab::Folder,
-                        _ => crate::render::ui::ChartsTab::Shop,
-                    };
-                }
-                // `MANX_SIGNALK=<address>` overrides the saved server for
-                // this run only. It used to claim it did not touch settings
-                // while quietly doing exactly that: the override went into
-                // the live view, and the next save — which any settings
-                // change triggers — wrote it over the address the user had
-                // actually configured. The real one is kept here and put
-                // back at save time.
-                // `MANX_LOG_OPEN=list|YYYY-MM-DD` opens the logbook on its
-                // list or on a day, for captures.
-                if let Ok(v) = std::env::var("MANX_LOG_OPEN") {
-                    ui.logbook.open = true;
-                    if let Ok(day) = chrono::NaiveDate::parse_from_str(&v, "%Y-%m-%d") {
-                        ui.logbook.selected = Some(day);
-                        self.log_samples = crate::nav::logbook::read_day(self.logbook.dir(), day);
-                    }
-                }
-                // `MANX_SAFETY=window|anchor|guide` opens the Alarms window,
-                // the Anchor window or
-                // the man overboard guide, for captures.
-                // `MANX_GOTO=1` opens the Go to window, for captures.
-                if std::env::var("MANX_GOTO").is_ok_and(|v| v != "0") {
-                    ui.plan.open = true;
-                }
-                match std::env::var("MANX_SAFETY").as_deref() {
-                    Ok("anchor") => ui.safety.anchor_open = true,
-                    Ok("window") => ui.safety.open = true,
-                    Ok("guide") => ui.safety.guide_open = true,
-                    _ => {}
-                }
-                if let Ok(url) = std::env::var("MANX_SIGNALK") {
-                    if !url.is_empty() {
-                        signalk_override_saved = Some(ui.instruments.url.clone());
-                        ui.instruments.url = url;
-                    }
+            }
+            // `MANX_SAFETY=window|anchor|guide` opens the Alarms window,
+            // the Anchor window or
+            // the man overboard guide, for captures.
+            // `MANX_GOTO=1` opens the Go to window, for captures.
+            if std::env::var("MANX_GOTO").is_ok_and(|v| v != "0") {
+                self.views.plan.open = true;
+            }
+            match std::env::var("MANX_SAFETY").as_deref() {
+                Ok("anchor") => self.views.safety.anchor_open = true,
+                Ok("window") => self.views.safety.open = true,
+                Ok("guide") => self.views.safety.guide_open = true,
+                _ => {}
+            }
+            if let Ok(url) = std::env::var("MANX_SIGNALK") {
+                if !url.is_empty() {
+                    signalk_override_saved = Some(self.views.instruments.url.clone());
+                    self.views.instruments.url = url;
                 }
             }
             self.signalk_override_saved = signalk_override_saved;
@@ -5380,20 +5256,14 @@ impl RenderState {
             // Open the stream to the server this plotter was last using. A
             // chart plotter that has to be told to reconnect every time the
             // boat's power cycles is not a chart plotter.
-            let url = self
-                .ui
-                .as_ref()
-                .map(|u| u.instruments.url.clone())
-                .unwrap_or_default();
+            let url = self.views.instruments.url.clone();
             let stream = crate::signalk::service::normalise_url(&url);
             if !stream.is_empty() {
                 log::info!("signalk: reconnecting to {stream}");
                 self.signalk
                     .get_or_insert_with(crate::signalk::SignalKService::new)
                     .connect(stream);
-                if let Some(ref mut ui) = self.ui {
-                    ui.instruments.active = true;
-                }
+                self.views.instruments.active = true;
             }
         }
     }
@@ -5435,35 +5305,31 @@ impl RenderState {
             self.dismiss_pick();
             return true;
         }
-        if let Some(ref mut ui) = self.ui {
-            if ui.plan.picking.take().is_some() {
-                self.needs_redraw = true;
-                return true;
-            }
+        if self.views.plan.picking.take().is_some() {
+            self.needs_redraw = true;
+            return true;
         }
-        if self.ui.as_ref().and_then(|u| u.routes.editing).is_some() {
+        if self.views.routes.editing.is_some() {
             self.finish_route_edit();
             return true;
         }
         // Then the windows, one per press, the last-opened kind first as far
         // as a fixed order can guess it: the object-level ones before the
         // settings-level ones.
-        if let Some(ref mut ui) = self.ui {
-            for open in [
-                &mut ui.safety.guide_open,
-                &mut ui.logbook.open,
-                &mut ui.safety.open,
-                &mut ui.display.open,
-                &mut ui.boat.open,
-                &mut ui.routes.open,
-                &mut ui.instruments.open,
-                &mut ui.shop.open,
-            ] {
-                if *open {
-                    *open = false;
-                    self.needs_redraw = true;
-                    return true;
-                }
+        for open in [
+            &mut self.views.safety.guide_open,
+            &mut self.views.logbook.open,
+            &mut self.views.safety.open,
+            &mut self.views.display.open,
+            &mut self.views.boat.open,
+            &mut self.views.routes.open,
+            &mut self.views.instruments.open,
+            &mut self.views.shop.open,
+        ] {
+            if *open {
+                *open = false;
+                self.needs_redraw = true;
+                return true;
             }
         }
         false
@@ -5537,7 +5403,7 @@ impl RenderState {
     /// If a planner pin is armed, fill its field from this tap and disarm.
     /// Answers whether the tap was claimed.
     fn plan_pick_fill(&mut self, x: f64, y: f64) -> bool {
-        let Some(ref mut ui) = self.ui else { return false };
+        let ui = &mut self.views;
         let Some(target) = ui.plan.picking.take() else { return false };
         let (lat, lon) = crate::render::projection::Projection::to_wgs84(x, y);
         let text = crate::geo::format_latlon(lat, lon);
@@ -5551,9 +5417,8 @@ impl RenderState {
 
     /// The planner's endpoints, projected for the pins. Same discipline as
     /// [`routes_display`](Self::routes_display): runs before the frame takes
-    /// `self.ui`, or it would see None and draw nothing.
     fn plan_pins(&self) -> Vec<crate::render::ui::PlanPin> {
-        let Some(ref ui) = self.ui else { return Vec::new() };
+        let ui = &self.views;
         let ppp = self.points_scale();
         let mut pins = Vec::new();
         for (text, is_start) in [(&ui.plan.from, true), (&ui.plan.to, false)] {
@@ -5670,9 +5535,12 @@ impl RenderState {
     }
 
     fn save_settings(&mut self) {
-        let (Some(ui), Some(path)) = (self.ui.as_ref(), Self::settings_path()) else {
+        // Without an interface nothing was loaded, and nothing may be saved
+        // over what is on disk.
+        let (Some(_), Some(path)) = (self.ui.as_ref(), Self::settings_path()) else {
             return;
         };
+        let ui = &self.views;
         #[derive(serde::Serialize)]
         struct Persisted<'a> {
             instruments: &'a crate::render::ui::InstrumentView,
@@ -5708,9 +5576,7 @@ impl RenderState {
         if let Err(e) = crate::paths::write_whole(&path, json.as_bytes()) {
             // Not fatal: the session works, it just will not be remembered.
             log::warn!("could not save settings to {}: {e}", path.display());
-            if let Some(ref mut ui) = self.ui {
-                ui.charts.trouble = format!("The settings could not be saved and will be lost when Manx closes: {e}");
-            }
+            self.views.charts.trouble = format!("The settings could not be saved and will be lost when Manx closes: {e}");
         }
     }
 
@@ -5767,7 +5633,7 @@ impl RenderState {
     /// when they changed. Safe to call often — nothing happens when nothing
     /// changed.
     pub fn apply_display(&mut self) {
-        let Some(ref ui) = self.ui else { return };
+        let ui = &self.views;
         self.ui_zoom = ui.display.size.factor();
         let display = ui.display.clone();
         let draft = ui.boat.draft_m;
@@ -5887,9 +5753,7 @@ impl RenderState {
                 )
             })
             .unwrap_or_default();
-        if let Some(ref mut ui) = self.ui {
-            ui.routes.visible.insert(route_id);
-        }
+        self.views.routes.visible.insert(route_id);
         self.fit_points(&pts);
     }
 
@@ -5947,9 +5811,7 @@ impl RenderState {
     ) {
         use crate::nav::logbook;
         use crate::render::ui_logbook::{DayDetail, DayRow};
-        let Some(view) = self.ui.as_ref().map(|u| u.logbook.clone()) else {
-            return Default::default();
-        };
+        let view = self.views.logbook.clone();
         let dir = self.logbook.dir().to_path_buf();
         let today = self.logbook.day;
         let row = |day: chrono::NaiveDate, samples: &[logbook::Sample]| DayRow {
@@ -6090,10 +5952,8 @@ impl RenderState {
         let Some(path) = crate::nav::watch::path() else { return };
         if let Err(e) = self.watch.save(&path) {
             log::warn!("could not save the watch to {}: {e}", path.display());
-            if let Some(ref mut ui) = self.ui {
-                ui.charts.trouble =
-                    format!("The man overboard mark and anchor watch could not be saved for a restart: {e}");
-            }
+            self.views.charts.trouble =
+                format!("The man overboard mark and anchor watch could not be saved for a restart: {e}");
         }
     }
 
@@ -6107,11 +5967,9 @@ impl RenderState {
                 log::warn!("unreadable watch file {}: {e}", path.display());
                 // Set aside, so that it is said once.
                 let _ = std::fs::rename(&path, path.with_extension("json.unreadable"));
-                if let Some(ref mut ui) = self.ui {
-                    ui.charts.trouble = "The man overboard mark or anchor watch from before could not be read. \
-                                         If the boat is at anchor, set the watch again."
-                        .into();
-                }
+                self.views.charts.trouble = "The man overboard mark or anchor watch from before could not be read. \
+                                     If the boat is at anchor, set the watch again."
+                    .into();
                 return;
             }
         };
@@ -6138,7 +5996,7 @@ impl RenderState {
     fn update_watch(&mut self) {
         use crate::nav::alarms::{self, AlarmKey};
         let now = Instant::now();
-        let Some(ui) = self.ui.as_ref() else { return };
+        let ui = &self.views;
         let (sound, depth_alarm, depth_limit, record) = (
             ui.safety.sound,
             ui.safety.depth_alarm,
@@ -6226,8 +6084,8 @@ impl RenderState {
             self.logbook.flush();
         }
         // Said once, not at every try.
-        if let (true, Some(e), Some(ui)) = (wrote, &self.logbook.trouble, self.ui.as_mut()) {
-            ui.charts.trouble = format!("The logbook cannot be written, and what is not is lost when Manx closes: {e}");
+        if let (true, Some(e)) = (wrote, &self.logbook.trouble) {
+            self.views.charts.trouble = format!("The logbook cannot be written, and what is not is lost when Manx closes: {e}");
         }
     }
 
@@ -6292,6 +6150,21 @@ impl RenderState {
         !self.alarms.is_empty() || self.watch.mob.is_some() || self.watch.anchor.is_some()
     }
 
+    /// The windows as they were left: their settings, and nothing open.
+    fn load_views() -> crate::render::ui::Views {
+        crate::render::ui::Views {
+            // Whatever was arranged last time, or the four readings a plotter
+            // is expected to answer without being asked.
+            instruments: Self::load_settings().unwrap_or_default(),
+            weather: Self::load_weather_settings(),
+            boat: Self::load_boat_settings(),
+            display: Self::load_display_settings(),
+            safety: Self::load_safety_settings(),
+            logbook: Self::load_logbook_settings(),
+            ..Default::default()
+        }
+    }
+
     pub(crate) fn load_boat_settings() -> crate::render::ui::BoatView {
         Self::settings_section("boat")
     }
@@ -6354,12 +6227,8 @@ impl RenderState {
 
         let (lat, lon) = crate::render::projection::Projection::to_wgs84(world[0], world[1]);
         let at = LatLon::new(lat, lon);
-        let prefs = self
-            .ui
-            .as_ref()
-            .map(|u| u.instruments.units)
-            .unwrap_or_default();
-        let show_ais = self.ui.as_ref().map(|u| u.instruments.show_ais).unwrap_or(true);
+        let prefs = self.views.instruments.units;
+        let show_ais = self.views.instruments.show_ais;
         if !show_ais {
             return Vec::new();
         }
@@ -6507,9 +6376,7 @@ impl RenderState {
         let Some(store) = self.route_store.as_ref() else {
             return Vec::new();
         };
-        let Some(ui) = self.ui.as_ref() else {
-            return Vec::new();
-        };
+        let ui = &self.views;
         let ppp = self.points_scale();
         let active = ui.routes.active;
         let active_leg = self.route_follow.as_ref().map(|f| f.leg);
@@ -6675,12 +6542,10 @@ impl RenderState {
                         crate::signalk::service::Status::Disconnected => self.fleet.clear(),
                         _ => {}
                     }
-                    if let Some(ref mut ui) = self.ui {
-                        ui.instruments.connected = s.is_connected();
-                        ui.instruments.active =
-                            !matches!(s, crate::signalk::service::Status::Disconnected);
-                        ui.instruments.status = s.summary();
-                    }
+                    self.views.instruments.connected = s.is_connected();
+                    self.views.instruments.active =
+                        !matches!(s, crate::signalk::service::Status::Disconnected);
+                    self.views.instruments.status = s.summary();
                 }
                 crate::signalk::service::Event::Delta(d) => self.fleet.apply(&d),
                 crate::signalk::service::Event::SelfContext(ctx) => {
@@ -6693,19 +6558,14 @@ impl RenderState {
         // vessel reports would keep a lone ghost for ever on a quiet sea.
         self.fleet.forget_stale();
 
-        let mut follow = false;
-        if let Some(ref mut ui) = self.ui {
-            // The picker offers what the boat actually sends, which is the
-            // only list worth showing: a menu of every path Signal K defines
-            // would be hundreds long and mostly absent.
-            if ui.instruments.available.len() != self.fleet.own.len() {
-                ui.instruments.available = self.fleet.own.paths().map(str::to_string).collect();
-            }
-            follow = ui.instruments.follow;
+        // The picker offers what the boat actually sends, which is the
+        // only list worth showing: a menu of every path Signal K defines
+        // would be hundreds long and mostly absent.
+        if self.views.instruments.available.len() != self.fleet.own.len() {
+            self.views.instruments.available = self.fleet.own.paths().map(str::to_string).collect();
         }
-
         self.following = false;
-        if follow {
+        if self.views.instruments.follow {
             self.recentre_on_boat();
         }
         self.needs_redraw = true;
@@ -6731,9 +6591,7 @@ impl RenderState {
     /// Turn following on or off, from the button on the chart or the `C` key.
     /// On means now, not at the next position report.
     pub fn set_follow(&mut self, on: bool) {
-        if let Some(ref mut ui) = self.ui {
-            ui.instruments.follow = on;
-        }
+        self.views.instruments.follow = on;
         self.following = false;
         if on {
             self.recentre_on_boat();
@@ -6744,16 +6602,14 @@ impl RenderState {
 
     /// Which way up the chart is drawn, from the button on the chart or `H`.
     pub fn set_chart_up(&mut self, mode: crate::render::ui::ChartUp) {
-        if let Some(ref mut ui) = self.ui {
-            ui.display.chart_up = mode;
-        }
+        self.views.display.chart_up = mode;
         self.chart_turn_at = None;
         self.save_settings();
         self.needs_redraw = true;
     }
 
     pub fn chart_up(&self) -> crate::render::ui::ChartUp {
-        self.ui.as_ref().map(|u| u.display.chart_up).unwrap_or_default()
+        self.views.display.chart_up
     }
 
     /// Two fingers twisted the chart by `delta` radians clockwise about a
@@ -6761,9 +6617,7 @@ impl RenderState {
     /// straight back, so a twist leaves it free until the button is pressed.
     /// Following, the turn is about the boat, which is where she stays.
     pub fn twist_chart(&mut self, delta: f64, screen_x: f32, screen_y: f32) {
-        if let Some(ref mut ui) = self.ui {
-            ui.display.chart_up = crate::render::ui::ChartUp::Free;
-        }
+        self.views.display.chart_up = crate::render::ui::ChartUp::Free;
         if self.follow_on() {
             let (w, h) = (self.camera.viewport_width, self.camera.viewport_height);
             self.camera.rotate_at(delta, w * 0.5, h * 0.5);
@@ -6815,7 +6669,7 @@ impl RenderState {
 
     /// Whether the chart is keeping the boat centred.
     pub fn follow_on(&self) -> bool {
-        self.ui.as_ref().is_some_and(|u| u.instruments.follow)
+        self.views.instruments.follow
     }
 
     fn shop_send(&mut self, request: crate::shop::service::Request) {
@@ -6823,9 +6677,7 @@ impl RenderState {
             .shop
             .get_or_insert_with(crate::shop::service::ShopService::new);
         shop.send(request);
-        if let Some(ref mut ui) = self.ui {
-            ui.shop.busy = true;
-        }
+        self.views.shop.busy = true;
         self.needs_redraw = true;
     }
 
@@ -6834,7 +6686,7 @@ impl RenderState {
     /// at all: an install can only happen during the licensing period
     /// (o-charts' conditions).
     fn prepare_download(&mut self, chart_id: &str) {
-        let Some(ref mut ui) = self.ui else { return };
+        let ui = &mut self.views;
         let Some(chart) = ui.shop.charts.iter().find(|c| c.id == chart_id) else {
             return;
         };
@@ -6881,8 +6733,8 @@ impl RenderState {
             .unwrap_or_else(|| std::path::PathBuf::from("routes"));
         match crate::nav::RouteStore::open(dir) {
             Ok((store, problems)) => {
-                if let (Some(ui), false) = (self.ui.as_mut(), problems.is_empty()) {
-                    ui.routes.status = problems
+                if !problems.is_empty() {
+                    self.views.routes.status = problems
                         .iter()
                         .map(|p| p.to_string())
                         .collect::<Vec<_>>()
@@ -6891,9 +6743,7 @@ impl RenderState {
                 self.route_store = Some(store);
             }
             Err(e) => {
-                if let Some(ref mut ui) = self.ui {
-                    ui.routes.status = format!("Route store unavailable: {e}");
-                }
+                self.views.routes.status = format!("Route store unavailable: {e}");
             }
         }
     }
@@ -6914,22 +6764,18 @@ impl RenderState {
             Some((f, name)) => {
                 self.route_follow = Some(f);
                 self.replanned_at = None;
-                if let Some(ref mut ui) = self.ui {
-                    // The better route on offer, taken from the list: it is
-                    // no longer an offer, to be thrown away unanswered.
-                    if ui.weather.reroute.as_ref().is_some_and(|o| o.route_id == Some(route_id)) {
-                        ui.weather.reroute = None;
-                    }
-                    ui.routes.active = Some(route_id);
-                    ui.routes.visible.insert(route_id);
-                    ui.routes.status = format!("Following {name}");
+                // The better route on offer, taken from the list: it is
+                // no longer an offer, to be thrown away unanswered.
+                if self.views.weather.reroute.as_ref().is_some_and(|o| o.route_id == Some(route_id)) {
+                    self.views.weather.reroute = None;
                 }
+                self.views.routes.active = Some(route_id);
+                self.views.routes.visible.insert(route_id);
+                self.views.routes.status = format!("Following {name}");
             }
             None => {
-                if let Some(ref mut ui) = self.ui {
-                    ui.routes.status =
-                        "That route cannot be followed (fewer than two waypoints)".into();
-                }
+                self.views.routes.status =
+                    "That route cannot be followed (fewer than two waypoints)".into();
             }
         }
         self.refresh_route_rows();
@@ -6937,7 +6783,7 @@ impl RenderState {
 
     /// Rebuild the routes window's table from the store.
     fn refresh_route_rows(&mut self) {
-        let Some(ref mut ui) = self.ui else { return };
+        let ui = &mut self.views;
         let active = ui.routes.active;
         let editing = ui.routes.editing;
         ui.routes.rows = self
@@ -7023,12 +6869,10 @@ impl RenderState {
     /// No guidance this frame. `why`, when a route is still being followed,
     /// is what the strip says instead.
     fn guidance_waiting(&mut self, why: Option<String>) {
-        if let Some(ref mut ui) = self.ui {
-            if ui.routes.guidance.take().is_some() || ui.routes.guidance_waiting != why {
-                self.needs_redraw = true;
-            }
-            ui.routes.guidance_waiting = why;
+        if self.views.routes.guidance.take().is_some() || self.views.routes.guidance_waiting != why {
+            self.needs_redraw = true;
         }
+        self.views.routes.guidance_waiting = why;
     }
 
     /// Start a new, empty route and open it for drawing on the chart.
@@ -7046,20 +6890,16 @@ impl RenderState {
             .transpose();
         match saved {
             Ok(_) => {
-                if let Some(ref mut ui) = self.ui {
-                    ui.routes.editing = Some(id);
-                    ui.routes.open = false;
-                    ui.routes.visible.insert(id);
-                    ui.routes.status =
-                        "tap the chart to place the first waypoint".into();
-                }
+                self.views.routes.editing = Some(id);
+                self.views.routes.open = false;
+                self.views.routes.visible.insert(id);
+                self.views.routes.status =
+                    "tap the chart to place the first waypoint".into();
                 self.refresh_route_rows();
                 self.needs_redraw = true;
             }
             Err(e) => {
-                if let Some(ref mut ui) = self.ui {
-                    ui.routes.status = format!("could not create the route: {e}");
-                }
+                self.views.routes.status = format!("could not create the route: {e}");
             }
         }
     }
@@ -7068,12 +6908,10 @@ impl RenderState {
     fn deactivate_route(&mut self) {
         self.route_follow = None;
         self.drop_reroute();
-        if let Some(ref mut ui) = self.ui {
-            ui.routes.weather_routed = false;
-            ui.routes.active = None;
-            ui.routes.guidance = None;
-            ui.routes.guidance_waiting = None;
-        }
+        self.views.routes.weather_routed = false;
+        self.views.routes.active = None;
+        self.views.routes.guidance = None;
+        self.views.routes.guidance_waiting = None;
         self.refresh_route_rows();
         self.needs_redraw = true;
     }
@@ -7103,9 +6941,7 @@ impl RenderState {
         }
         let result = store.upsert_route(route);
         if let Err(e) = result {
-            if let Some(ref mut ui) = self.ui {
-                ui.routes.status = format!("could not save the route: {e}");
-            }
+            self.views.routes.status = format!("could not save the route: {e}");
             // The route in use has changed all the same: go on below.
             log::warn!("route edit not saved: {e}");
         }
@@ -7117,9 +6953,7 @@ impl RenderState {
             }
         }
         // A route the user is editing is a route they want to watch.
-        if let Some(ref mut ui) = self.ui {
-            ui.routes.visible.insert(id);
-        }
+        self.views.routes.visible.insert(id);
         self.refresh_route_rows();
         self.update_route_following();
         self.needs_redraw = true;
@@ -7132,18 +6966,14 @@ impl RenderState {
     /// is discarded — pressing New route and changing your mind should not
     /// leave "Route 3 · 0 legs" behind to be cleaned up by hand.
     fn finish_route_edit(&mut self) {
-        if let Some(ref mut ui) = self.ui {
-            ui.routes.status.clear();
-        }
+        self.views.routes.status.clear();
         // A mark still held is put down where it is, and saved.
         self.route_drag_end();
-        let mut status = self.ui.as_ref().map(|u| u.routes.status.clone()).unwrap_or_default();
-        if let Some(ref mut ui) = self.ui {
-            ui.routes.undo = None;
-            ui.routes.selected = None;
-        }
+        let mut status = self.views.routes.status.clone();
+        self.views.routes.undo = None;
+        self.views.routes.selected = None;
         self.route_undo.clear();
-        let Some(id) = self.ui.as_mut().and_then(|u| u.routes.editing.take()) else {
+        let Some(id) = self.views.routes.editing.take() else {
             return;
         };
         let empty = self
@@ -7152,25 +6982,21 @@ impl RenderState {
             .and_then(|s| s.route(id))
             .is_some_and(|r| r.waypoints.is_empty());
         if empty {
-            if self.ui.as_ref().and_then(|u| u.routes.active) == Some(id) {
+            if self.views.routes.active == Some(id) {
                 self.deactivate_route();
             }
             if let Some(Ok(_)) = self.route_store.as_mut().map(|s| s.delete_route(id)) {
                 status = "empty route discarded".into();
             }
-            if let Some(ref mut ui) = self.ui {
-                ui.routes.visible.remove(&id);
-            }
+            self.views.routes.visible.remove(&id);
         }
-        if let Some(ref mut ui) = self.ui {
-            ui.routes.status = status;
-        }
+        self.views.routes.status = status;
         self.refresh_route_rows();
         self.needs_redraw = true;
     }
 
     fn route_edit_append(&mut self, x: f64, y: f64) -> bool {
-        let Some(id) = self.ui.as_ref().and_then(|u| u.routes.editing) else {
+        let Some(id) = self.views.routes.editing else {
             return false;
         };
         let (lat, lon) = crate::render::projection::Projection::to_wgs84(x, y);
@@ -7179,9 +7005,7 @@ impl RenderState {
         if store.route(id).is_none() {
             // The route went away under the editor; drop the mode rather
             // than swallowing taps forever.
-            if let Some(ref mut ui) = self.ui {
-                ui.routes.editing = None;
-            }
+            self.views.routes.editing = None;
             return false;
         }
         let name = next_waypoint_name(store, id);
@@ -7201,7 +7025,7 @@ impl RenderState {
     /// The route being drawn, as it lies on the screen: its id, its marks
     /// and where each is, in physical pixels.
     fn editing_route_on_screen(&self) -> Option<(uuid::Uuid, Vec<uuid::Uuid>, Vec<[f32; 2]>)> {
-        let id = self.ui.as_ref()?.routes.editing?;
+        let id = self.views.routes.editing?;
         let store = self.route_store.as_ref()?;
         let route = store.route(id)?;
         let (marks, points) = route
@@ -7238,9 +7062,7 @@ impl RenderState {
         use crate::render::ui_routes::RouteHit;
         match self.route_edit_hit(x, y) {
             Some((_, _, RouteHit::Waypoint(i))) => {
-                if let Some(ref mut ui) = self.ui {
-                    ui.routes.selected = (ui.routes.selected != Some(i)).then_some(i);
-                }
+                self.views.routes.selected = (self.views.routes.selected != Some(i)).then_some(i);
                 self.needs_redraw = true;
                 true
             }
@@ -7260,15 +7082,11 @@ impl RenderState {
                     true
                 });
                 self.push_route_undo(before);
-                if let Some(ref mut ui) = self.ui {
-                    ui.routes.selected = Some(i + 1);
-                }
+                self.views.routes.selected = Some(i + 1);
                 true
             }
             None => {
-                if let Some(ref mut ui) = self.ui {
-                    ui.routes.selected = None;
-                }
+                self.views.routes.selected = None;
                 self.route_edit_append(wx, wy)
             }
         }
@@ -7293,7 +7111,7 @@ impl RenderState {
     pub fn route_drag_to(&mut self, x: f32, y: f32) {
         let Some(drag) = self.route_drag.as_ref() else { return };
         let (waypoint, first_move) = (drag.waypoint, !drag.moved);
-        let Some(id) = self.ui.as_ref().and_then(|u| u.routes.editing) else { return };
+        let Some(id) = self.views.routes.editing else { return };
         if first_move {
             let name = self
                 .route_store
@@ -7329,9 +7147,7 @@ impl RenderState {
             Some(store.update_waypoint(wp))
         });
         if let Some(Err(e)) = saved {
-            if let Some(ref mut ui) = self.ui {
-                ui.routes.status = format!("could not save the route: {e}");
-            }
+            self.views.routes.status = format!("could not save the route: {e}");
         }
         self.refresh_route_rows();
         self.update_route_following();
@@ -7360,12 +7176,10 @@ impl RenderState {
         let Some(before) = before else { return };
         // Only for the route on the chart's drawing board: the list's
         // buttons work on any route, and their Undo lives with the editor.
-        if self.ui.as_ref().and_then(|u| u.routes.editing) != Some(before.route_id) {
+        if self.views.routes.editing != Some(before.route_id) {
             return;
         }
-        if let Some(ref mut ui) = self.ui {
-            ui.routes.undo = Some(before.what.clone());
-        }
+        self.views.routes.undo = Some(before.what.clone());
         self.route_undo.push(before);
         // Fifty steps back is further than anyone retraces by hand.
         if self.route_undo.len() > 50 {
@@ -7392,10 +7206,8 @@ impl RenderState {
             route.waypoints = waypoints;
             true
         });
-        if let Some(ref mut ui) = self.ui {
-            ui.routes.undo = self.route_undo.last().map(|s| s.what.clone());
-            ui.routes.selected = None;
-        }
+        self.views.routes.undo = self.route_undo.last().map(|s| s.what.clone());
+        self.views.routes.selected = None;
     }
 
     /// The lat/lon box now on screen, padded a little so a small pan does
@@ -7428,17 +7240,11 @@ impl RenderState {
     /// Fetch the wind for the visible area on a worker thread.
     fn spawn_wind_fetch(&mut self) {
         let area = self.visible_geo_box();
-        let hours = self
-            .ui
-            .as_ref()
-            .map(|u| u.weather.hours.min(48))
-            .unwrap_or(24);
-        if let Some(ref mut ui) = self.ui {
-            ui.wind.busy = true;
-            ui.wind.failed = false;
-            ui.wind.status = "fetching…".into();
-            ui.wind.source = crate::nav::grib::GribSource::NoaaGfs025.label().into();
-        }
+        let hours = self.views.weather.hours.min(48);
+        self.views.wind.busy = true;
+        self.views.wind.failed = false;
+        self.views.wind.status = "fetching…".into();
+        self.views.wind.source = crate::nav::grib::GribSource::NoaaGfs025.label().into();
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -7470,12 +7276,13 @@ impl RenderState {
     /// one hour and the numbers on another.
     fn weather_cursor_ms(&self) -> i64 {
         let now = chrono::Utc::now().timestamp_millis();
-        match self.ui.as_ref() {
-            // A closed sheet has no visible cursor, so nothing on screen says
-            // which hour the overlays show — they must then show the present,
-            // not the +30 h someone scrubbed to before closing it.
-            Some(ui) if ui.sheet.show => ui.sheet.cursor(now),
-            _ => now,
+        // A closed sheet has no visible cursor, so nothing on screen says
+        // which hour the overlays show — they must then show the present,
+        // not the +30 h someone scrubbed to before closing it.
+        if self.views.sheet.show {
+            self.views.sheet.cursor(now)
+        } else {
+            now
         }
     }
 
@@ -7491,11 +7298,9 @@ impl RenderState {
 
     /// The wind field projected onto a screen grid, for the overlay.
     ///
-    /// Runs before the frame takes `self.ui`, like every other projector
-    /// here — inside that block the option is None and the overlay would
-    /// silently draw nothing.
     fn wind_barbs(&self) -> Vec<crate::render::ui_wind::WindBarb> {
-        let (Some(ui), Some(forecast)) = (self.ui.as_ref(), self.wind_forecast.as_ref()) else {
+        let ui = &self.views;
+        let Some(forecast) = self.wind_forecast.as_ref() else {
             return Vec::new();
         };
         if !ui.wind.show || ui.wind.steps.is_empty() {
@@ -7519,7 +7324,7 @@ impl RenderState {
         // The figures go on every other barb each way: a label is wider than
         // a barb, and a field of numbers is harder to read than a few.
         const LABEL_SPACING: f32 = BARB_SPACING * 2.0;
-        let area = ui.chart_area();
+        let area = self.chart_area();
         let grid = self.sample_grid_faded(BARB_SPACING, area);
         let mut barbs = Vec::new();
         for (k, (screen, &(lat, lon))) in grid.screen.iter().zip(grid.geo.iter()).enumerate() {
@@ -7556,7 +7361,8 @@ impl RenderState {
     /// panel opens.
     fn wind_fill(&self) -> crate::render::ui_wind::WindFill {
         let empty = crate::render::ui_wind::WindFill::default();
-        let (Some(ui), Some(forecast)) = (self.ui.as_ref(), self.wind_forecast.as_ref()) else {
+        let ui = &self.views;
+        let Some(forecast) = self.wind_forecast.as_ref() else {
             return empty;
         };
         if !ui.wind.fill || ui.wind.steps.is_empty() {
@@ -7571,7 +7377,7 @@ impl RenderState {
         // Finer than the barbs because the GPU draws the gradient between the
         // corners, and anchored to the water for the same reason they are:
         // a wash that stands still under a pan reads as a smear on the glass.
-        let grid = self.sample_grid(32.0, ui.chart_area());
+        let grid = self.sample_grid(32.0, self.chart_area());
         if grid.is_empty() {
             return empty;
         }
@@ -7619,7 +7425,7 @@ impl RenderState {
             .and_then(|f| f.valid_span())
             .filter(|&(first, last)| self.field_time_ms(first, last).is_none())
             .map(|(_, last)| last);
-        let Some(ref mut ui) = self.ui else { return };
+        let ui = &mut self.views;
         if !(ui.wind.show || ui.wind.fill) || ui.wind.busy || ui.wind.failed || !loaded {
             return;
         }
@@ -7655,25 +7461,19 @@ impl RenderState {
     /// Fetch the point forecast behind the sheet on a worker thread.
     fn spawn_point_fetch(&mut self) {
         let at = self.weather_at.take().unwrap_or_else(|| self.weather_anchor_latlon());
-        let days = self
-            .ui
-            .as_ref()
-            // At least the sheet's widest span (3 days), or a third of it
-            // would be blank.
-            .map(|u| u.weather.hours.div_ceil(24).clamp(3, 8))
-            .unwrap_or(3);
-        if let Some(ref mut ui) = self.ui {
-            ui.sheet.busy = true;
-            ui.sheet.status = "fetching…".into();
-            // The place moves only when its forecast arrives: moved now, a
-            // failed fetch would leave the old lanes under the new name.
-            if ui.sheet.data.is_none() {
-                ui.sheet.anchor = Some([at.lat, at.lon]);
-                ui.sheet.place = crate::nav::pointfx::place_label(at.lat, at.lon);
-                ui.sheet.source = crate::nav::pointfx::POINT_SOURCE_PENDING.into();
-            }
-            ui.sheet.show = true;
+        // At least the sheet's widest span (3 days), or a third of it would be
+        // blank.
+        let days = self.views.weather.hours.div_ceil(24).clamp(3, 8);
+        self.views.sheet.busy = true;
+        self.views.sheet.status = "fetching…".into();
+        // The place moves only when its forecast arrives: moved now, a
+        // failed fetch would leave the old lanes under the new name.
+        if self.views.sheet.data.is_none() {
+            self.views.sheet.anchor = Some([at.lat, at.lon]);
+            self.views.sheet.place = crate::nav::pointfx::place_label(at.lat, at.lon);
+            self.views.sheet.source = crate::nav::pointfx::POINT_SOURCE_PENDING.into();
         }
+        self.views.sheet.show = true;
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -7689,14 +7489,8 @@ impl RenderState {
     /// Fetch the surface current for the visible area on a worker thread.
     fn spawn_current_fetch(&mut self) {
         let area = self.visible_geo_box();
-        let hours = self
-            .ui
-            .as_ref()
-            .map(|u| u.weather.hours.min(72))
-            .unwrap_or(48);
-        if let Some(ref mut ui) = self.ui {
-            ui.sheet.current_status = "fetching the set…".into();
-        }
+        let hours = self.views.weather.hours.min(72);
+        self.views.sheet.current_status = "fetching the set…".into();
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -7716,7 +7510,8 @@ impl RenderState {
     /// story of the two: a grid every ~96 points reads as a pattern the eye
     /// can follow round a headland.
     fn current_arrows(&self) -> Vec<crate::render::ui_weather::CurrentArrow> {
-        let (Some(ui), Some(field)) = (self.ui.as_ref(), self.current_forecast.as_ref()) else {
+        let ui = &self.views;
+        let Some(field) = self.current_forecast.as_ref() else {
             return Vec::new();
         };
         if !ui.sheet.current_field {
@@ -7732,7 +7527,7 @@ impl RenderState {
         // Only over the chart the reader can see, and anchored to the water
         // like the barbs: an arrow that stands still while the tide it
         // describes slides past is worse than no arrow.
-        let area = ui.chart_area();
+        let area = self.chart_area();
         let grid = self.sample_grid(96.0, area);
         let mut out = Vec::new();
         for (screen, &(lat, lon)) in grid.screen.iter().zip(grid.geo.iter()) {
@@ -7754,7 +7549,7 @@ impl RenderState {
     /// `None` when there is none, or when it has panned off the screen —
     /// a marker clamped to the edge would claim the forecast was taken there.
     fn weather_anchor_screen(&self) -> Option<[f32; 2]> {
-        let ui = self.ui.as_ref()?;
+        let ui = &self.views;
         if !ui.sheet.show {
             return None;
         }
@@ -7773,7 +7568,7 @@ impl RenderState {
     /// Read the names off the charts on a worker thread, for the search.
     fn spawn_place_names(&mut self) {
         self.forget_place_names();
-        let Some(ref mut ui) = self.ui else { return };
+        let ui = &mut self.views;
         ui.search.started = true;
         let Some(dir) = self.chart_root.clone() else {
             ui.search.status = "No charts to search. Get some under Charts.".into();
@@ -7799,12 +7594,10 @@ impl RenderState {
         self.place_stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.place_stop = Default::default();
         self.place_names = Default::default();
-        if let Some(ref mut ui) = self.ui {
-            ui.search.started = false;
-            ui.search.reading = None;
-            ui.search.status.clear();
-            ui.search.results.clear();
-        }
+        self.views.search.started = false;
+        self.views.search.reading = None;
+        self.views.search.status.clear();
+        self.views.search.results.clear();
     }
 
     /// What the charts have by the name typed; or the position, if it is one.
@@ -7816,7 +7609,7 @@ impl RenderState {
             Some(at) => (at, "from the boat"),
             None => (crate::geo::LatLon::new(lat, lon), "from here"),
         };
-        let Some(ref mut ui) = self.ui else { return };
+        let ui = &mut self.views;
         let row = |name: String, what: &str, at: crate::geo::LatLon| {
             let nm = crate::geo::distance_m(near, at) / crate::geo::METRES_PER_NM;
             let about = if nm < 10.0 { format!("{what} · {nm:.1} NM {from}") } else { format!("{what} · {nm:.0} NM {from}") };
@@ -7840,9 +7633,7 @@ impl RenderState {
         self.release_follow();
         self.camera.position = glam::DVec2::new(x, y);
         self.camera.zoom = METRES_PER_PIXEL.min(self.camera.max_zoom);
-        if let Some(ref mut ui) = self.ui {
-            ui.search.open = false;
-        }
+        self.views.search.open = false;
         self.pick_name = Some(place.name);
         self.ask_chart(x, y);
     }
@@ -7850,10 +7641,8 @@ impl RenderState {
     /// Search ORC certificates on a worker thread; results drain back into
     /// the boat window.
     fn spawn_orc_search(&mut self, query: String, country: String) {
-        if let Some(ref mut ui) = self.ui {
-            ui.boat.busy = true;
-            ui.boat.status = "searching…".into();
-        }
+        self.views.boat.busy = true;
+        self.views.boat.status = "searching…".into();
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -7876,7 +7665,7 @@ impl RenderState {
     /// specs the user has not typed — the certificate knows the class, the
     /// user knows their boat, and a typed number always wins.
     fn adopt_orc_polar(&mut self, index: usize) {
-        let Some(ref mut ui) = self.ui else { return };
+        let ui = &mut self.views;
         let Some(hit) = ui.boat.results.get(index).cloned() else { return };
         let dir = crate::paths::config_dir()
             .map(|d| d.join("polars"))
@@ -7900,12 +7689,9 @@ impl RenderState {
     /// The routers' safety envelope, from the boat's own numbers where the
     /// user has entered them, and a note naming those assumed.
     fn safety_from_boat(&self) -> (crate::nav::autoroute::SafetyConfig, Option<String>) {
-        let (loa, draft, air) = self
-            .ui
-            .as_ref()
-            .map_or((0.0, 0.0, 0.0), |u| (u.boat.loa_m, u.boat.draft_m, u.boat.air_draft_m));
-        let (mut safety, assumed) = crate::nav::autoroute::SafetyConfig::for_boat(loa, draft, air);
-        safety.use_canals = self.ui.as_ref().is_none_or(|u| u.weather.use_canals);
+        let boat = &self.views.boat;
+        let (mut safety, assumed) = crate::nav::autoroute::SafetyConfig::for_boat(boat.loa_m, boat.draft_m, boat.air_draft_m);
+        safety.use_canals = self.views.weather.use_canals;
         (safety, assumed)
     }
 
@@ -7922,9 +7708,7 @@ impl RenderState {
         };
         let finish = crate::geo::parse_latlon(to);
         let status = |s: &mut Self, msg: &str| {
-            if let Some(ref mut ui) = s.ui {
-                ui.weather.status = msg.into();
-            }
+            s.views.weather.status = msg.into();
         };
         match (start, finish) {
             (Some(a), Some(b)) => {
@@ -7942,9 +7726,7 @@ impl RenderState {
                 }
                 // The window has done its job, and it sits where the route
                 // is about to be drawn: the card under the chart takes over.
-                if let Some(ref mut ui) = self.ui {
-                    ui.plan.open = false;
-                }
+                self.views.plan.open = false;
             }
             (None, _) if from.trim().is_empty() => {
                 // The card's own words: there is no pin by "from" any more;
@@ -7973,7 +7755,7 @@ impl RenderState {
 
     fn wx_settings(&self) -> WxSettings {
         let (weather, boat) =
-            self.ui.as_ref().map(|u| (u.weather.clone(), u.boat.clone())).unwrap_or_default();
+            (self.views.weather.clone(), self.views.boat.clone());
         let limits = boat.comfort.limits(boat.loa_m);
         WxSettings {
             hours: weather.hours,
@@ -7998,16 +7780,14 @@ impl RenderState {
     /// Another plan is asked for while the card still asks whether to save
     /// this one: the answer was no.
     fn drop_unsaved_plan(&mut self) {
-        let Some(plan) = self.ui.as_mut().and_then(|ui| ui.weather.planned.take()) else { return };
+        let Some(plan) = self.views.weather.planned.take() else { return };
         if self.route_follow.as_ref().map(|f| f.route_id) == Some(plan.route_id) {
             return;
         }
         if let Some(store) = self.route_store.as_mut() {
             let _ = store.delete_route(plan.route_id);
         }
-        if let Some(ui) = self.ui.as_mut() {
-            ui.routes.visible.remove(&plan.route_id);
-        }
+        self.views.routes.visible.remove(&plan.route_id);
         self.refresh_route_rows();
     }
 
@@ -8020,7 +7800,7 @@ impl RenderState {
         self.ensure_route_store();
         let planned_id = route.id;
         let suggested = route.name.clone();
-        let asked = self.ui.as_ref().and_then(|ui| ui.weather.planned.as_ref());
+        let asked = self.views.weather.planned.as_ref();
         let before = asked.map(|p| p.route_id);
         // A name typed for one departure holds for the next one looked at.
         let name = asked.and_then(|p| p.given_name()).unwrap_or_else(|| suggested.clone());
@@ -8049,18 +7829,16 @@ impl RenderState {
                 summary = format!("THIS ROUTE COULD NOT BE SAVED and is lost when Manx closes: {e}. {summary}");
             }
         }
-        if let Some(ref mut ui) = self.ui {
-            ui.weather.busy = false;
-            ui.weather.status = summary;
-            ui.weather.departure = index;
-            ui.weather.planned = Some(crate::render::ui::PlannedView { route_id: planned_id, arrival, name, suggested });
-            if let Some(old) = before {
-                ui.routes.visible.remove(&old);
-            }
-            // The plan someone just waited for belongs on the chart, not
-            // behind a checkbox.
-            ui.routes.visible.insert(planned_id);
+        self.views.weather.busy = false;
+        self.views.weather.status = summary;
+        self.views.weather.departure = index;
+        self.views.weather.planned = Some(crate::render::ui::PlannedView { route_id: planned_id, arrival, name, suggested });
+        if let Some(old) = before {
+            self.views.routes.visible.remove(&old);
         }
+        // The plan someone just waited for belongs on the chart, not
+        // behind a checkbox.
+        self.views.routes.visible.insert(planned_id);
         self.refresh_route_rows();
         self.needs_redraw = true;
     }
@@ -8089,7 +7867,8 @@ impl RenderState {
         if asked {
             self.drop_unsaved_plan();
         }
-        if let (Some(ui), true) = (self.ui.as_mut(), asked) {
+        if asked {
+            let ui = &mut self.views;
             ui.weather.busy = true;
             ui.weather.departures.clear();
             ui.weather.status = "looking for a better way from here…".into();
@@ -8139,14 +7918,12 @@ impl RenderState {
 
     /// Put away what the newest forecast had to say, and the route with it.
     fn drop_reroute(&mut self) {
-        let Some(offer) = self.ui.as_mut().and_then(|ui| ui.weather.reroute.take()) else { return };
+        let Some(offer) = self.views.weather.reroute.take() else { return };
         if let Some(id) = offer.route_id {
             if let Some(store) = self.route_store.as_mut() {
                 let _ = store.delete_route(id);
             }
-            if let Some(ui) = self.ui.as_mut() {
-                ui.routes.visible.remove(&id);
-            }
+            self.views.routes.visible.remove(&id);
             self.refresh_route_rows();
         }
         self.needs_redraw = true;
@@ -8156,7 +7933,8 @@ impl RenderState {
         use crate::nav::wxroute::Replanned;
         use crate::render::ui::RerouteView;
         self.replanning = false;
-        if let (Some(ui), true) = (self.ui.as_mut(), asked) {
+        if asked {
+            let ui = &mut self.views;
             ui.weather.busy = false;
             ui.weather.status.clear();
         }
@@ -8165,8 +7943,8 @@ impl RenderState {
             return;
         }
         let say = |s: &mut Self, text: String| {
-            if let (Some(ui), true) = (s.ui.as_mut(), asked) {
-                ui.weather.status = text;
+            if asked {
+                s.views.weather.status = text;
             }
         };
         match answer {
@@ -8175,9 +7953,7 @@ impl RenderState {
                 format!("No better way in the newest forecast. This route arrives {}.", local_hour(arrival)),
             ),
             Ok(Replanned::NoWay(text)) => {
-                if let Some(ui) = self.ui.as_mut() {
-                    ui.weather.reroute = Some(RerouteView { text, route_id: None });
-                }
+                self.views.weather.reroute = Some(RerouteView { text, route_id: None });
             }
             Ok(Replanned::Better(p, why)) => {
                 let id = p.route.id;
@@ -8191,10 +7967,8 @@ impl RenderState {
                         return;
                     }
                 }
-                if let Some(ui) = self.ui.as_mut() {
-                    ui.routes.visible.insert(id);
-                    ui.weather.reroute = Some(RerouteView { text, route_id: Some(id) });
-                }
+                self.views.routes.visible.insert(id);
+                self.views.weather.reroute = Some(RerouteView { text, route_id: Some(id) });
             }
             Err(e) => {
                 log::info!("replan: {e}");
@@ -8218,22 +7992,18 @@ impl RenderState {
         self.ensure_route_store();
         self.save_settings();
         let Some(dir) = self.chart_root.clone() else {
-            if let Some(ref mut ui) = self.ui {
-                ui.weather.status = "no chart folder loaded — choose one under Charts".into();
-            }
+            self.views.weather.status = "no chart folder loaded — choose one under Charts".into();
             return;
         };
         let set = self.wx_settings();
         self.drop_unsaved_plan();
-        if let Some(ref mut ui) = self.ui {
-            ui.weather.busy = true;
-            ui.weather.cable_way = None;
-            ui.weather.departures.clear();
-            ui.weather.status = "starting…".into();
-        }
+        self.views.weather.busy = true;
+        self.views.weather.cable_way = None;
+        self.views.weather.departures.clear();
+        self.views.weather.status = "starting…".into();
         let (mut safety, assumed) = self.safety_from_boat();
         safety.allow_unknown_overhead = under_cables;
-        let leave = self.ui.as_mut().and_then(|u| u.plan.leaving(chrono::Utc::now()));
+        let leave = self.views.plan.leaving(chrono::Utc::now());
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -8299,21 +8069,17 @@ impl RenderState {
     ) {
         self.ensure_route_store();
         let Some(dir) = self.chart_root.clone() else {
-            if let Some(ref mut ui) = self.ui {
-                ui.weather.status = "no chart folder loaded — choose one under Charts".into();
-            }
+            self.views.weather.status = "no chart folder loaded — choose one under Charts".into();
             return;
         };
         self.drop_unsaved_plan();
-        if let Some(ref mut ui) = self.ui {
-            ui.weather.busy = true;
-            ui.weather.cable_way = None;
-            ui.weather.departures.clear();
-            ui.weather.status = "planning…".into();
-        }
+        self.views.weather.busy = true;
+        self.views.weather.cable_way = None;
+        self.views.weather.departures.clear();
+        self.views.weather.status = "planning…".into();
         let (mut safety, assumed) = self.safety_from_boat();
         safety.allow_unknown_overhead = under_cables;
-        let leave = self.ui.as_mut().and_then(|u| u.plan.leaving(chrono::Utc::now()));
+        let leave = self.views.plan.leaving(chrono::Utc::now());
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -8373,88 +8139,68 @@ impl RenderState {
         for event in events {
             match event {
                 RouteNetEvent::Status(msg) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.routes.status = msg;
-                        ui.routes.net_busy = false;
-                    }
+                    self.views.routes.status = msg;
+                    self.views.routes.net_busy = false;
                 }
                 RouteNetEvent::WxProgress(msg) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.weather.status = msg;
-                    }
+                    self.views.weather.status = msg;
                 }
                 RouteNetEvent::WindProgress(msg) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.wind.status = msg;
-                    }
+                    self.views.wind.status = msg;
                 }
                 RouteNetEvent::WindFailed(msg) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.wind.busy = false;
-                        ui.wind.failed = true;
-                        ui.wind.status = msg;
-                    }
+                    self.views.wind.busy = false;
+                    self.views.wind.failed = true;
+                    self.views.wind.status = msg;
                 }
                 RouteNetEvent::WindLoaded(forecast) => {
                     let steps = forecast.steps().to_vec();
                     let run = forecast.run;
                     let source = forecast.label.clone();
                     self.wind_forecast = Some(*forecast);
-                    if let Some(ref mut ui) = self.ui {
-                        ui.wind.busy = false;
-                        ui.wind.source = source;
-                        ui.wind.steps = steps;
-                        ui.wind.status =
-                            run.map(|r| format!("run {}", r.format("%d %b %HZ"))).unwrap_or_default();
-                    }
+                    self.views.wind.busy = false;
+                    self.views.wind.source = source;
+                    self.views.wind.steps = steps;
+                    self.views.wind.status =
+                        run.map(|r| format!("run {}", r.format("%d %b %HZ"))).unwrap_or_default();
                     self.needs_redraw = true;
                 }
                 RouteNetEvent::CurrentFailed(msg) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.sheet.current_status = msg;
-                    }
+                    self.views.sheet.current_status = msg;
                 }
                 RouteNetEvent::CurrentLoaded(field) => {
                     self.current_forecast = Some(*field);
-                    if let Some(ref mut ui) = self.ui {
-                        // The switch is the skipper's, and may have been
-                        // turned off while this was on its way.
-                        ui.sheet.current_status.clear();
-                    }
+                    // The switch is the skipper's, and may have been
+                    // turned off while this was on its way.
+                    self.views.sheet.current_status.clear();
                     self.needs_redraw = true;
                 }
                 RouteNetEvent::PointFailed(msg) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.sheet.busy = false;
-                        ui.sheet.status = msg;
-                    }
+                    self.views.sheet.busy = false;
+                    self.views.sheet.status = msg;
                 }
                 RouteNetEvent::PointLoaded(point) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.sheet.busy = false;
-                        ui.sheet.anchor = Some([point.lat, point.lon]);
-                        ui.sheet.place =
-                            crate::nav::pointfx::place_label(point.lat, point.lon);
-                        ui.sheet.source = point.source_label();
-                        ui.sheet.status = match &point.sea_failed {
-                            Some(why) => format!("waves, set and tide could not be fetched: {why}"),
-                            None if point.has_sea => String::new(),
-                            None => "no sea data here — waves, set and tide are ashore".into(),
-                        };
-                        // A new place is a new picture: hand the cursor back
-                        // to the present rather than leaving it parked on an
-                        // hour the reader chose for somewhere else.
-                        ui.sheet.cursor_ms = None;
-                        ui.sheet.window_start_ms = None;
-                        ui.sheet.data = Some(point);
-                        ui.sheet.show = true;
-                    }
+                    self.views.sheet.busy = false;
+                    self.views.sheet.anchor = Some([point.lat, point.lon]);
+                    self.views.sheet.place =
+                        crate::nav::pointfx::place_label(point.lat, point.lon);
+                    self.views.sheet.source = point.source_label();
+                    self.views.sheet.status = match &point.sea_failed {
+                        Some(why) => format!("waves, set and tide could not be fetched: {why}"),
+                        None if point.has_sea => String::new(),
+                        None => "no sea data here — waves, set and tide are ashore".into(),
+                    };
+                    // A new place is a new picture: hand the cursor back
+                    // to the present rather than leaving it parked on an
+                    // hour the reader chose for somewhere else.
+                    self.views.sheet.cursor_ms = None;
+                    self.views.sheet.window_start_ms = None;
+                    self.views.sheet.data = Some(point);
+                    self.views.sheet.show = true;
                     self.needs_redraw = true;
                 }
                 RouteNetEvent::OrcProgress(msg) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.boat.status = msg;
-                    }
+                    self.views.boat.status = msg;
                 }
                 RouteNetEvent::JobDone => {
                     self.route_net_jobs = self.route_net_jobs.saturating_sub(1);
@@ -8464,75 +8210,61 @@ impl RenderState {
                     // for the rest of the session.
                     if self.route_net_jobs == 0 {
                         self.replanning = false;
-                        if let Some(ref mut ui) = self.ui {
-                            ui.routes.net_busy = false;
-                            ui.wind.busy = false;
-                            ui.search.reading = None;
-                            if ui.weather.busy {
-                                ui.weather.busy = false;
-                                ui.weather.status = "the planner stopped unexpectedly".into();
-                            }
-                            if ui.boat.busy {
-                                ui.boat.busy = false;
-                                ui.boat.status = "the search stopped unexpectedly".into();
-                            }
-                            if ui.sheet.busy {
-                                ui.sheet.busy = false;
-                                ui.sheet.status =
-                                    "the forecast stopped unexpectedly".into();
-                            }
+                        self.views.routes.net_busy = false;
+                        self.views.wind.busy = false;
+                        self.views.search.reading = None;
+                        if self.views.weather.busy {
+                            self.views.weather.busy = false;
+                            self.views.weather.status = "the planner stopped unexpectedly".into();
+                        }
+                        if self.views.boat.busy {
+                            self.views.boat.busy = false;
+                            self.views.boat.status = "the search stopped unexpectedly".into();
+                        }
+                        if self.views.sheet.busy {
+                            self.views.sheet.busy = false;
+                            self.views.sheet.status =
+                                "the forecast stopped unexpectedly".into();
                         }
                     }
                 }
                 RouteNetEvent::OrcFailed(msg) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.boat.busy = false;
-                        ui.boat.status = msg;
-                    }
+                    self.views.boat.busy = false;
+                    self.views.boat.status = msg;
                 }
                 RouteNetEvent::OrcResults(hits) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.boat.busy = false;
-                        ui.boat.status = if hits.is_empty() {
-                            "no certificates match — try fewer letters or another country".into()
-                        } else {
-                            format!("{} boat(s) found", hits.len())
-                        };
-                        ui.boat.results = hits;
-                    }
+                    self.views.boat.busy = false;
+                    self.views.boat.status = if hits.is_empty() {
+                        "no certificates match — try fewer letters or another country".into()
+                    } else {
+                        format!("{} boat(s) found", hits.len())
+                    };
+                    self.views.boat.results = hits;
                 }
                 RouteNetEvent::PlacesRead { places, progress, of } => {
                     // From a chart folder since left, it is not wanted.
                     if Arc::ptr_eq(&of, &self.place_stop) {
                         self.place_names.add(places);
-                        if let Some(ref mut ui) = self.ui {
-                            ui.search.reading = progress;
-                        }
+                        self.views.search.reading = progress;
                         self.search_places();
                     }
                 }
                 RouteNetEvent::PlacesFailed { why, of } => {
-                    if let Some(ref mut ui) = self.ui.as_mut().filter(|_| Arc::ptr_eq(&of, &self.place_stop)) {
-                        ui.search.reading = None;
-                        ui.search.status = format!("The charts could not be read: {why}");
+                    if Arc::ptr_eq(&of, &self.place_stop) {
+                        self.views.search.reading = None;
+                        self.views.search.status = format!("The charts could not be read: {why}");
                     }
                 }
                 RouteNetEvent::CableWay(offer) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.weather.cable_way = Some(offer);
-                    }
+                    self.views.weather.cable_way = Some(offer);
                 }
                 RouteNetEvent::WxFailed(msg) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.weather.busy = false;
-                        ui.weather.status = msg;
-                    }
+                    self.views.weather.busy = false;
+                    self.views.weather.status = msg;
                 }
                 RouteNetEvent::WxPlanned { plans, show } => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.weather.busy = false;
-                        ui.weather.departures = plans.iter().map(|p| p.view.clone()).collect();
-                    }
+                    self.views.weather.busy = false;
+                    self.views.weather.departures = plans.iter().map(|p| p.view.clone()).collect();
                     self.ready_plans = plans;
                     self.show_plan(show);
                 }
@@ -8558,25 +8290,21 @@ impl RenderState {
                                 Ok(Some(kept)) => kept_local.push(kept),
                                 Ok(None) => {}
                                 Err(e) => {
-                                    if let Some(ref mut ui) = self.ui {
-                                        ui.routes.status = format!("Could not save: {e}");
-                                    }
+                                    self.views.routes.status = format!("Could not save: {e}");
                                 }
                             }
                         }
                     }
-                    if let Some(ref mut ui) = self.ui {
-                        ui.routes.net_busy = false;
-                        ui.routes.status = if kept_local.is_empty() {
-                            format!("Fetched {count} route(s) from Signal K")
-                        } else {
-                            format!(
-                                "Fetched {count} route(s). Kept your changes to {}; \
-                                 the server's version is beside it as \"… (Signal K)\".",
-                                kept_local.join(", ")
-                            )
-                        };
-                    }
+                    self.views.routes.net_busy = false;
+                    self.views.routes.status = if kept_local.is_empty() {
+                        format!("Fetched {count} route(s) from Signal K")
+                    } else {
+                        format!(
+                            "Fetched {count} route(s). Kept your changes to {}; \
+                             the server's version is beside it as \"… (Signal K)\".",
+                            kept_local.join(", ")
+                        )
+                    };
                     if let Some((id, ahead)) = steering_to {
                         let route =
                             self.route_store.as_ref().and_then(|s| s.route(id)).cloned();
@@ -8654,10 +8382,8 @@ impl RenderState {
         let by_weather = followed.is_some_and(|r| r.generated.as_ref().is_some_and(|g| g.grib_source.is_some()));
         let due = followed.is_some_and(|r| crate::nav::wxroute::replan_due(r, self.replanned_at, chrono::Utc::now()));
         let finished = update.as_ref().is_none_or(|g| g.finished);
-        if let Some(ref mut ui) = self.ui {
-            ui.routes.weather_routed = by_weather && !finished;
-        }
-        let planning = self.ui.as_ref().is_some_and(|u| u.weather.busy);
+        self.views.routes.weather_routed = by_weather && !finished;
+        let planning = self.views.weather.busy;
         if due && !finished && !planning {
             self.spawn_replan(false);
         }
@@ -8667,13 +8393,11 @@ impl RenderState {
             return;
         };
 
-        if let Some(ref mut ui) = self.ui {
-            if ui.routes.guidance.as_ref() != Some(&guidance) {
-                self.needs_redraw = true;
-            }
-            ui.routes.guidance = Some(guidance);
-            ui.routes.guidance_waiting = None;
+        if self.views.routes.guidance.as_ref() != Some(&guidance) {
+            self.needs_redraw = true;
         }
+        self.views.routes.guidance = Some(guidance);
+        self.views.routes.guidance_waiting = None;
     }
 
     fn machine_fingerprint() -> Option<crate::shop::Fingerprint> {
@@ -8686,15 +8410,13 @@ impl RenderState {
     /// charts are usable here rather than merely owned.
     fn shop_sign_in(&mut self, email: String, password: String) {
         let fingerprint = Self::machine_fingerprint();
-        if let Some(ref mut ui) = self.ui {
-            ui.shop.warning = if fingerprint.is_none() {
-                "No chart licence found on this machine; charts can be listed but not \
-                 assigned here."
-                    .into()
-            } else {
-                String::new()
-            };
-        }
+        self.views.shop.warning = if fingerprint.is_none() {
+            "No chart licence found on this machine; charts can be listed but not \
+             assigned here."
+                .into()
+        } else {
+            String::new()
+        };
         self.shop_send(crate::shop::service::Request::SignIn {
             email,
             password,
@@ -8706,21 +8428,19 @@ impl RenderState {
     fn poll_shop(&mut self) {
         // The first time the shop is opened, carry on with a remembered
         // session rather than asking for the password again.
-        let open = self.ui.as_ref().is_some_and(|u| u.shop.open);
+        let open = self.views.shop.open;
         if !open {
             // Closing the window is how to try again after the shop could not
             // be reached.
             self.shop_resume_tried = false;
         }
-        let signed_in = self.ui.as_ref().is_some_and(|u| u.shop.signed_in || u.shop.busy);
+        let signed_in = self.views.shop.signed_in || self.views.shop.busy;
         if open && !signed_in && !self.shop_resume_tried {
             self.shop_resume_tried = true;
             if let Some((username, key)) = Self::load_shop_session() {
-                if let Some(ref mut ui) = self.ui {
-                    ui.shop.email = username.clone();
-                    ui.shop.remember = true;
-                    ui.shop.busy = true;
-                }
+                self.views.shop.email = username.clone();
+                self.views.shop.remember = true;
+                self.views.shop.busy = true;
                 self.shop_remember = true;
                 let fingerprint = Self::machine_fingerprint();
                 self.shop_send(crate::shop::service::Request::Resume {
@@ -8744,9 +8464,8 @@ impl RenderState {
 
     fn poll_shop_events(&mut self, reload_after_install: &mut bool) {
         use crate::shop::service::Event;
-        let (Some(shop), Some(ui)) = (self.shop.as_ref(), self.ui.as_mut()) else {
-            return;
-        };
+        let Some(shop) = self.shop.as_ref() else { return };
+        let ui = &mut self.views;
         for event in shop.poll() {
             match event {
                 Event::Status(text) => ui.shop.status = text,
@@ -8855,18 +8574,16 @@ impl RenderState {
     /// nobody touches the screen — otherwise an unattended plotter shows the
     /// boat, the traffic and the instruments as they were when last touched.
     pub fn signalk_live(&self) -> bool {
-        self.signalk.is_some() && self.ui.as_ref().is_some_and(|u| u.instruments.active)
+        self.signalk.is_some() && self.views.instruments.active
     }
 
     pub fn routing_busy(&self) -> bool {
         self.route_net_jobs > 0
             || self.chart_load.is_some()
             || self.free_jobs > 0
-            || self
-                .ui
-                .as_ref()
-                .map(|u| u.weather.busy || u.boat.busy || u.shop.busy)
-                .unwrap_or(false)
+            || self.views.weather.busy
+            || self.views.boat.busy
+            || self.views.shop.busy
     }
 
     /// Mark that a redraw is needed (called on camera move, etc.)
@@ -8882,11 +8599,7 @@ impl RenderState {
     /// the chart simply refuses to move. "Keep the boat centred" is then a
     /// mode with no way out except finding the checkbox that turns it off.
     pub fn release_follow(&mut self) {
-        let released = self
-            .ui
-            .as_mut()
-            .map(|u| std::mem::replace(&mut u.instruments.follow, false))
-            .unwrap_or(false);
+        let released = std::mem::replace(&mut self.views.instruments.follow, false);
         if released {
             self.following = false;
             self.save_settings();
