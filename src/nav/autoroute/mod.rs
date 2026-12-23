@@ -215,6 +215,8 @@ fn crossings(cables: &[[[f64; 2]; 2]], points: &[[f64; 2]], apart_m: f64) -> Vec
 
 /// Wires closer than this are one line.
 const CABLES_APART_M: f64 = 200.0;
+/// Spans closer than this open together.
+const BRIDGES_APART_M: f64 = 200.0;
 /// Gates closer than this are one lock, or one flight of them.
 const LOCKS_APART_M: f64 = 1_000.0;
 
@@ -266,13 +268,26 @@ impl Corridor {
     }
 
     /// What to say first of a route along `points`: the cables it passes
-    /// under, then the locks it goes through.
+    /// under, then the bridges that must open for it and the locks it goes
+    /// through.
     pub fn notes_on_the_way(&self, points: &[[f64; 2]]) -> Vec<String> {
         let mut notes: Vec<String> = cable_warning(&self.cables, points).into_iter().collect();
-        let locks: Vec<String> = crossings(&self.grid.locks, points, LOCKS_APART_M)
-            .iter()
-            .map(|p| crate::nav::pointfx::place_label(p.lat, p.lon))
-            .collect();
+        let places = |lines: &[[[f64; 2]; 2]], apart_m: f64| -> Vec<String> {
+            crossings(lines, points, apart_m)
+                .iter()
+                .map(|p| crate::nav::pointfx::place_label(p.lat, p.lon))
+                .collect()
+        };
+        let bridges = places(&self.grid.bridges, BRIDGES_APART_M);
+        if !bridges.is_empty() {
+            notes.push(format!(
+                "{} must open for you, near {} — check opening hours and how to call. Waiting \
+                 there is not counted",
+                if bridges.len() == 1 { "a bridge" } else { "bridges" },
+                bridges.join(" and near ")
+            ));
+        }
+        let locks = places(&self.grid.locks, LOCKS_APART_M);
         if !locks.is_empty() {
             notes.push(format!(
                 "goes through {} near {} — check opening hours, depth and fees. Waiting \
@@ -795,9 +810,7 @@ fn stamp_hazards(grid: &mut Grid, sources: &[ChartSource<'_>], safety: &SafetyCo
     // cells it shares with them, and a 30 m opening is a single cell. Carved
     // any earlier, a later chart would stamp it shut again.
     for span in gates {
-        if let Some(centre) = grid.open_gate(&span) {
-            grid.gates.push(centre);
-        }
+        grid.open_gate(&span);
     }
     if safety.use_canals {
         locks::open_locks(grid, &lock_gates, &ordered, safety);
@@ -875,6 +888,7 @@ fn stamp_chart(
             if let Some(mp) = &feature.multipoint_geometry {
                 for p in &mp.points {
                     if (p[2] as f64) < contour {
+                        grid.hold = true;
                         grid.stamp_point([ref_mx + p[0] as f64, ref_my + p[1] as f64], true);
                     }
                 }
@@ -885,6 +899,7 @@ fn stamp_chart(
             continue;
         };
         let hard = severity == Severity::Hard;
+        grid.hold = !hazards::stands_at_a_bridge(feature);
         if hazards::is_lock_gate(feature) {
             let mut pts: Vec<[f64; 2]> = Vec::new();
             if let Some(geom) = &feature.area_geometry {
@@ -2202,6 +2217,37 @@ mod tests {
         };
         assert!(through(5));
         assert!(!through(1));
+    }
+
+    /// A bridge that opens is a way through, and the route says it must. A
+    /// rock in the opening, a shoal or a low cable over it are not opened
+    /// with the bridge; its own piers do not shut it.
+    #[test]
+    fn an_opening_bridge_is_named_and_opens_nothing_but_itself() {
+        let r = |x0, y0, x1, y1| rect(at(x0, y0), at(x1, y1));
+        let cover = r(-6_000.0, -4_000.0, 6_000.0, 4_000.0);
+        let (a, _) = end(at(-3_000.0, 0.0));
+        let (b, _) = end(at(3_000.0, 0.0));
+        // An opening 100 m of plane wide between fixed spans.
+        let through = |extra: &dyn Fn(Sea) -> Sea| {
+            let sea = Sea::new()
+                .covered(cover)
+                .area("BRIDGE", &[], r(-20.0, 50.0, 20.0, 4_000.0))
+                .area("BRIDGE", &[], r(-20.0, -4_000.0, 20.0, -50.0))
+                .area("BRIDGE", &[("CATBRG", AttributeValue::Integer(5))], r(-20.0, -50.0, 20.0, 50.0));
+            let chart = extra(sea).chart(cover);
+            let c = corridor(&[chart.source()], a, b, &safety(), MARGIN_FACTORS[0]).ok()?;
+            let crossed = c.points[0][0] < at(-20.0, 0.0)[0] && c.points.last().unwrap()[0] > at(20.0, 0.0)[0];
+            crossed.then(|| route_from_corridor(&c, a, b).warnings)
+        };
+        let said = through(&|s| s).expect("through the opening");
+        assert_eq!(said.iter().filter(|w| w.contains("must open for you")).count(), 1, "{said:?}");
+        assert!(through(&|s| s.area("PYLONS", &[], r(-20.0, 45.0, 20.0, 60.0))).is_some());
+
+        let shoal = [("DRVAL1", AttributeValue::Float(1.0))];
+        assert!(through(&|s| s.area("DEPARE", &shoal, r(-80.0, -60.0, 80.0, 60.0))).is_none(), "a shoal");
+        let low = [("VERCLR", AttributeValue::Float(10.0))];
+        assert!(through(&|s| s.line("CBLOHD", &low, &[at(40.0, -4_000.0), at(40.0, 4_000.0)])).is_none(), "a cable");
     }
 
     #[test]

@@ -54,18 +54,21 @@ pub struct GeoBox {
 }
 
 impl GeoBox {
+    /// The box round a way, each point the short way from the one before: a
+    /// way across the date line runs on past 180, not round the world.
     pub fn around(points: &[crate::geo::LatLon], margin_deg: f64) -> Self {
+        let lons = unwrapped(points.iter().map(|p| p.lon).collect());
         let mut b = Self {
             south: 90.0,
             north: -90.0,
-            west: 180.0,
-            east: -180.0,
+            west: f64::INFINITY,
+            east: f64::NEG_INFINITY,
         };
-        for p in points {
+        for (p, lon) in points.iter().zip(lons) {
             b.south = b.south.min(p.lat);
             b.north = b.north.max(p.lat);
-            b.west = b.west.min(p.lon);
-            b.east = b.east.max(p.lon);
+            b.west = b.west.min(lon);
+            b.east = b.east.max(lon);
         }
         b.south -= margin_deg;
         b.north += margin_deg;
@@ -267,7 +270,7 @@ impl GribForecast {
                     .map_err(|e| GribError::Decode(e.to_string()))?
                     .lat_lng();
                 self.lats = lats;
-                self.lons = lons.into_iter().map(normalize_lon).collect();
+                self.lons = unwrapped(lons);
             }
             let data: Vec<f32> = message
                 .data()
@@ -369,7 +372,7 @@ impl GribForecast {
     /// quite wrong for a display: clamping would paint the edge's wind
     /// across the whole ocean beyond it.
     pub fn covers(&self, lat: f64, lon: f64) -> bool {
-        let lon = normalize_lon(lon);
+        let lon = on_axis(&self.lons, lon);
         let within = |axis: &[f64], x: f64| match (
             axis.iter().cloned().fold(f64::INFINITY, f64::min),
             axis.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
@@ -408,7 +411,7 @@ impl GribForecast {
         if !self.covers(lat, lon) {
             return None;
         }
-        let lon = normalize_lon(lon);
+        let lon = on_axis(&self.lons, lon);
         let (i0, i1, fy) = bracket_axis(&self.lats, lat);
         let (j0, j1, fx) = bracket_axis(&self.lons, lon);
         let (t0, t1, ft) = bracket_axis_i64(&self.times, time_ms);
@@ -429,7 +432,7 @@ impl GribForecast {
     /// the honest option for a forecast fetched *for* this passage: any
     /// clamped lookup is edge noise, and NaN would poison the router.
     fn uv(&self, lat: f64, lon: f64, time_ms: i64) -> (f64, f64) {
-        let lon = normalize_lon(lon);
+        let lon = on_axis(&self.lons, lon);
         let (i0, i1, fy) = bracket_axis(&self.lats, lat);
         let (j0, j1, fx) = bracket_axis(&self.lons, lon);
         let (t0, t1, ft) = bracket_axis_i64(&self.times, time_ms);
@@ -597,7 +600,7 @@ impl WaveForecast {
                     .map_err(|e| GribError::Decode(e.to_string()))?
                     .lat_lng();
                 self.lats = lats;
-                self.lons = lons.into_iter().map(normalize_lon).collect();
+                self.lons = unwrapped(lons);
             }
             let data: Vec<f32> = message
                 .data()
@@ -625,6 +628,11 @@ impl WaveForecast {
         Self { run: Utc::now(), times, lats, lons, hs }
     }
 
+    /// The hours it covers, ascending.
+    pub fn steps(&self) -> &[i64] {
+        &self.times
+    }
+
     /// Hs at a place and time, or `None` where the model has no sea (land
     /// mask, or outside the box on a coastal fetch). Space is bilinear with
     /// NaN corners dropped and the weights renormalized; time is linear,
@@ -633,7 +641,7 @@ impl WaveForecast {
         if self.times.is_empty() {
             return None;
         }
-        let lon = normalize_lon(lon);
+        let lon = on_axis(&self.lons, lon);
         let (i0, i1, fy) = bracket_axis(&self.lats, lat);
         let (j0, j1, fx) = bracket_axis(&self.lons, lon);
         let (t0, t1, ft) = bracket_axis_i64(&self.times, time_ms);
@@ -799,7 +807,7 @@ fn complete_grib2(bytes: &[u8]) -> bool {
 
 /// Old forecast files are dead weight; anything older than five days at
 /// `now` is deleted.
-fn sweep_cache(dir: &std::path::Path, now: std::time::SystemTime) {
+pub(super) fn sweep_cache(dir: &std::path::Path, now: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let cutoff = now - std::time::Duration::from_secs(5 * 86_400);
     for entry in entries.flatten() {
@@ -815,7 +823,7 @@ fn sweep_cache(dir: &std::path::Path, now: std::time::SystemTime) {
 /// meridian, and a grid decoded from 0..360 holds it as +180 — so a position
 /// at −180 must come out as +180 too, or it falls outside the grid's last
 /// column while standing on it.
-fn normalize_lon(lon: f64) -> f64 {
+pub(super) fn normalize_lon(lon: f64) -> f64 {
     let mut l = lon % 360.0;
     if l > 180.0 {
         l -= 360.0;
@@ -823,6 +831,26 @@ fn normalize_lon(lon: f64) -> f64 {
         l += 360.0;
     }
     l
+}
+
+/// Longitudes as one run without a jump at the date line, each the short way
+/// from the one before: 179, 180, 181 and not 179, 180, −179.
+fn unwrapped(lons: Vec<f64>) -> Vec<f64> {
+    let mut last: Option<f64> = None;
+    lons.into_iter()
+        .map(|lon| {
+            let here = last.map_or(normalize_lon(lon), |l| l + normalize_lon(lon - l));
+            last = Some(here);
+            here
+        })
+        .collect()
+}
+
+/// `lon` counted the way `axis` is, which may run on past ±180.
+pub(super) fn on_axis(axis: &[f64], lon: f64) -> f64 {
+    let (Some(first), Some(last)) = (axis.first(), axis.last()) else { return lon };
+    let middle = (first + last) / 2.0;
+    lon + 360.0 * ((middle - lon) / 360.0).round()
 }
 
 /// Bracketing indices and the interpolation fraction along an axis that may
@@ -1816,6 +1844,33 @@ pub(crate) mod tests {
         assert_eq!(empty_waves().wave_height_m([x, y], 0), None, "no steps, no waves");
     }
 
+    /// Wind along 34° S across the date line, as NOMADS sends it: 179, 180,
+    /// 181, 182 E, 1 to 4 m/s from the west. A boat at 178.5 W is at 181.5 E,
+    /// half way from 3 to 4.
+    #[test]
+    fn a_forecast_goes_on_across_the_date_line() {
+        let lons = unwrapped(vec![179.0, 180.0, 181.0, 182.0]);
+        let row = vec![1.0, 2.0, 3.0, 4.0];
+        let grid = [row.clone(), row].concat();
+        let f = GribForecast::synthetic(vec![0], vec![-33.0, -34.0], lons, vec![grid.clone()], vec![vec![0.0; 8]]);
+        for (lon, ms) in [(179.5, 1.5), (180.0, 2.0), (-180.0, 2.0), (-178.5, 3.5), (181.5, 3.5)] {
+            let (from, kt) = f.sample(-33.5, lon, 0).expect("inside");
+            assert!((kt - ms * MS_TO_KNOTS).abs() < 1e-5 && (from - 270.0).abs() < 1e-9, "{lon}: {kt}");
+        }
+        for lon in [178.5, -177.5, 0.0] {
+            assert_eq!(f.sample(-33.5, lon, 0), None, "{lon}");
+        }
+        let w = WaveForecast::synthetic(vec![0], vec![-33.0, -34.0], unwrapped(vec![179.0, 180.0, 181.0, 182.0]), vec![grid]);
+        assert_eq!(w.hs_at(-33.5, -178.5, 0), Some(3.5));
+
+        // And the box asked for round such a way is two degrees, not 358.
+        let ll = crate::geo::LatLon::new;
+        for way in [[ll(-33.0, 179.0), ll(-34.0, -179.0)], [ll(-33.0, -179.0), ll(-34.0, 179.0)]] {
+            let b = GeoBox::around(&way, 0.5);
+            assert!((b.east - b.west - 3.0).abs() < 1e-9, "{b:?}");
+        }
+    }
+
     #[test]
     fn bracket_axis_finds_the_cell_on_a_longer_axis() {
         // Three nodes a quarter degree apart, the value in the second cell.
@@ -2019,11 +2074,16 @@ pub(crate) mod tests {
 
         #[test]
         fn geobox_around_contains_every_point_with_its_margin(
-            pts in prop::collection::vec((-80.0..80.0f64, -170.0..170.0f64), 1..8),
+            pts in prop::collection::vec((-80.0..80.0f64, -80.0..80.0f64), 1..8),
+            middle in -180.0..180.0f64,
             margin in 0.0..5.0f64,
         ) {
-            let pts: Vec<_> = pts.into_iter().map(|(a, o)| crate::geo::LatLon::new(a, o)).collect();
-            let b = GeoBox::around(&pts, margin);
+            // Anywhere, the date line included.
+            let ll: Vec<_> = pts.iter().map(|p| crate::geo::LatLon::new(p.0, normalize_lon(middle + p.1))).collect();
+            let b = GeoBox::around(&ll, margin);
+            // The same points and box, counted from the first point.
+            let first = ll[0].lon;
+            let pts: Vec<_> = pts.iter().map(|p| crate::geo::LatLon::new(p.0, first + p.1 - pts[0].1)).collect();
             for p in &pts {
                 prop_assert!(b.south <= p.lat - margin + 1e-9 && b.north >= p.lat + margin - 1e-9);
                 prop_assert!(b.west <= p.lon - margin + 1e-9 && b.east >= p.lon + margin - 1e-9);

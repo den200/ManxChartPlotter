@@ -133,6 +133,10 @@ impl CurrentForecast {
                 max_ms = max_ms.max(ms);
             }
         }
+        // Still water everywhere is an answer; no numbers at all is not.
+        if u.iter().flatten().all(|c| c.is_nan()) {
+            return Err("no current is forecast for these waters".into());
+        }
         Ok(Self { lats, lons, times, u, v, max_ms })
     }
 
@@ -152,7 +156,7 @@ impl CurrentForecast {
             (Some(&lo), Some(&hi)) => x >= lo && x <= hi,
             _ => false,
         };
-        within(&self.lats, lat) && within(&self.lons, lon)
+        within(&self.lats, lat) && within(&self.lons, super::grib::on_axis(&self.lons, lon))
     }
 
     /// Current at a position and time for display: `(set towards °T, knots)`.
@@ -183,7 +187,7 @@ impl CurrentForecast {
     /// The same lookup, but saying so when the model had nothing to say.
     fn uv_opt(&self, lat: f64, lon: f64, time_ms: i64) -> Option<(f64, f64)> {
         let (i0, i1, fy) = bracket(&self.lats, lat);
-        let (j0, j1, fx) = bracket(&self.lons, lon);
+        let (j0, j1, fx) = bracket(&self.lons, super::grib::on_axis(&self.lons, lon));
         let (t0, t1, ft) = bracket_i64(&self.times, time_ms);
 
         let w = self.lons.len();
@@ -304,7 +308,7 @@ fn marine_url(lats: &[f64], lons: &[f64], hours_ahead: u32) -> String {
                 lon_list.push(',');
             }
             lat_list.push_str(&format!("{la:.3}"));
-            lon_list.push_str(&format!("{lo:.3}"));
+            lon_list.push_str(&format!("{:.3}", super::grib::normalize_lon(*lo)));
         }
     }
     // forecast_days counts calendar days from TODAY 00:00, so an
@@ -418,6 +422,29 @@ mod tests {
         let (to, kt) = f.sample(56.25, 11.75, 0).expect("inside the box");
         assert!((to - 0.75f64.atan2(0.5).to_degrees()).abs() < 1e-3, "{to}");
         assert!((kt - 0.75f64.hypot(0.5) * 3600.0 / 1852.0).abs() < 1e-4);
+    }
+
+    /// An inland sea the model has no water for answers with nulls: that is
+    /// no answer, not still water.
+    #[test]
+    fn an_answer_without_one_number_is_no_current() {
+        let json = |v: &str| {
+            format!(
+                r#"[{{"hourly":{{"time":[0],"ocean_current_velocity":[{v}],"ocean_current_direction":[{v}]}}}}]"#
+            )
+        };
+        assert!(CurrentForecast::from_json(&json("null"), vec![56.0], vec![11.0]).is_err());
+        assert!(CurrentForecast::from_json(&json("0.0"), vec![56.0], vec![11.0]).is_ok());
+    }
+
+    /// The far side of the date line is in the same field.
+    #[test]
+    fn currents_go_on_across_the_date_line() {
+        let (east, still) = (vec![vec![0.0, 1.0, 0.0, 1.0]], vec![vec![0.0; 4]]);
+        let f = CurrentForecast::synthetic(vec![-34.0, -33.0], vec![179.0, 181.0], vec![0], east, still, 1.0);
+        let (to, kt) = f.sample(-33.5, -179.5, 0).expect("inside");
+        assert!((to - 90.0).abs() < 1e-6 && (kt - 0.75 * 3600.0 / 1852.0).abs() < 1e-6, "{kt}");
+        assert!(marine_url(&[-33.0], &[181.0], 24).contains("longitude=-179.000"));
     }
 
     /// The display sampler must refuse what the router is happy to clamp.

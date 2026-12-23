@@ -10,8 +10,7 @@
 //!
 //! Two keyless calls, both Open-Meteo:
 //!
-//! * the forecast API for wind, gusts, precipitation and the day's sunrise
-//!   and sunset — the last so the sheet can shade the night. The lanes draw
+//! * the forecast API for wind, gusts, and precipitation. The lanes draw
 //!   the best local model for as long as local models reach ([`BEST_LOCAL`]),
 //!   and past that the median of every model in [`MODELS`]: a fine model sees
 //!   the coast the global ones blur, and further ahead none wins
@@ -178,13 +177,6 @@ pub struct TideExtreme {
     pub high: bool,
 }
 
-/// Sunrise and sunset for one day, ms UTC.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SunDay {
-    pub sunrise_ms: i64,
-    pub sunset_ms: i64,
-}
-
 /// The hourly series for one position.
 ///
 /// Every series is the same length as [`times`](Self::times) and holds `None`
@@ -230,10 +222,11 @@ pub struct PointForecast {
     /// number, and is emphatically not a tide table's height above chart
     /// datum. The sheet says so.
     pub tide_m: Vec<Option<f32>>,
-    pub sun: Vec<SunDay>,
     /// Did the marine call come back? False means the sea lanes are empty
     /// because nobody answered, not because the sea is flat.
     pub has_sea: bool,
+    /// Why it did not, if it was asked and failed.
+    pub sea_failed: Option<String>,
 }
 
 /// Wherever the fetch could not reach, in words fit for the status line.
@@ -262,7 +255,7 @@ impl PointForecast {
         let air = get(format!(
             "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}\
              &hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation\
-             &daily=sunrise,sunset&wind_speed_unit=kn&timeformat=unixtime&timezone=UTC\
+             &wind_speed_unit=kn&timeformat=unixtime&timezone=UTC\
              &cell_selection=sea&forecast_days={days}&models={models},{BEST_LOCAL}"
         ))
         .map_err(|e| format!("forecast fetch failed: {e}"))?;
@@ -279,9 +272,13 @@ impl PointForecast {
             Ok(sea) => {
                 if let Err(e) = forecast.absorb_sea_json(&sea) {
                     log::info!("pointfx: marine answer unusable: {e}");
+                    forecast.sea_failed = Some(e);
                 }
             }
-            Err(e) => log::info!("pointfx: marine fetch failed: {e}"),
+            Err(e) => {
+                log::info!("pointfx: marine fetch failed: {e}");
+                forecast.sea_failed = Some(e);
+            }
         }
         log::info!(
             "pointfx: {:.3},{:.3} — {} hours, models {}, sea {}",
@@ -317,7 +314,7 @@ impl PointForecast {
     /// Parse the forecast API's answer. Split out as the test seam.
     ///
     /// Asked for several models, Open-Meteo suffixes every key with the
-    /// model's id — `wind_speed_10m_gfs_seamless`, `sunrise_gfs_seamless`.
+    /// model's id — `wind_speed_10m_gfs_seamless`.
     /// A model with no wind anywhere in the answer did not answer, and is not
     /// counted.
     pub(crate) fn from_air_json(text: &str, lat: f64, lon: f64, now_ms: i64) -> FetchResult {
@@ -336,7 +333,6 @@ impl PointForecast {
         let n = times.len();
 
         struct Member {
-            id: &'static str,
             name: &'static str,
             wind: Vec<Option<f32>>,
             gust: Vec<Option<f32>>,
@@ -348,7 +344,6 @@ impl PointForecast {
             .filter_map(|&(id, name)| {
                 let wind = series(hourly, &format!("wind_speed_10m_{id}"), n);
                 wind.iter().any(Option::is_some).then(|| Member {
-                    id,
                     name,
                     wind,
                     gust: series(hourly, &format!("wind_gusts_10m_{id}"), n),
@@ -382,8 +377,8 @@ impl PointForecast {
             current_kt: vec![None; n],
             current_to_deg: vec![None; n],
             tide_m: vec![None; n],
-            sun: Vec::new(),
             has_sea: false,
+            sea_failed: None,
             times,
         };
         let column = |pick: fn(&Member) -> &Vec<Option<f32>>, i: usize| -> Vec<f32> {
@@ -430,27 +425,6 @@ impl PointForecast {
             });
         }
 
-        if let Some(daily) = root.get("daily") {
-            // Every model sends the same sun; take the first that sent any.
-            let (rise, set) = members
-                .iter()
-                .map(|m| {
-                    (
-                        int_series(daily, &format!("sunrise_{}", m.id)),
-                        int_series(daily, &format!("sunset_{}", m.id)),
-                    )
-                })
-                .find(|(r, _)| r.iter().any(Option::is_some))
-                .unwrap_or_default();
-            for (a, b) in rise.iter().zip(set.iter()) {
-                if let (Some(a), Some(b)) = (a, b) {
-                    f.sun.push(SunDay {
-                        sunrise_ms: a * 1000,
-                        sunset_ms: b * 1000,
-                    });
-                }
-            }
-        }
         Ok(f)
     }
 
@@ -635,22 +609,6 @@ impl PointForecast {
             })
     }
 
-    /// Is `time_ms` in darkness?
-    ///
-    /// Daylight is any `[sunrise, sunset)` the API sent; everything else
-    /// inside the covered days is night. A forecast that came back without
-    /// sun times reports daylight throughout rather than guessing — a wrongly
-    /// shaded night is worse than none.
-    pub fn is_night(&self, time_ms: i64) -> bool {
-        if self.sun.is_empty() {
-            return false;
-        }
-        !self
-            .sun
-            .iter()
-            .any(|d| time_ms >= d.sunrise_ms && time_ms < d.sunset_ms)
-    }
-
     /// A forecast with only a tide in it; every other series is empty, which
     /// [`Self::at`] reads as nothing to say.
     #[cfg(test)]
@@ -660,6 +618,7 @@ impl PointForecast {
             lon: 12.0,
             tide_m: tide,
             has_sea: true,
+            sea_failed: None,
             times,
             ..Default::default()
         }
@@ -704,14 +663,6 @@ pub(super) fn series(hourly: &serde_json::Value, key: &str, n: usize) -> Vec<Opt
         .collect();
     out.resize(n, None);
     out
-}
-
-fn int_series(block: &serde_json::Value, key: &str) -> Vec<Option<i64>> {
-    block
-        .get(key)
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().map(|v| v.as_i64()).collect())
-        .unwrap_or_default()
 }
 
 /// The middle value; the mean of the middle two for an even count. Sorts in
@@ -1204,17 +1155,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn night_is_everything_that_is_not_between_a_sunrise_and_a_sunset() {
-        let mut f = PointForecast::synthetic(vec![0, HOUR], vec![None, None]);
-        assert!(!f.is_night(0), "without sun times nothing is shaded");
-        f.sun = vec![SunDay { sunrise_ms: 6 * HOUR, sunset_ms: 20 * HOUR }];
-        assert!(f.is_night(3 * HOUR));
-        assert!(!f.is_night(6 * HOUR));
-        assert!(!f.is_night(19 * HOUR));
-        assert!(f.is_night(20 * HOUR));
-    }
-
-    #[test]
     fn a_position_reads_as_a_chart_writes_it() {
         assert_eq!(place_label(55.5, -12.25), "55°30.0'N 12°15.0'W");
         assert_eq!(place_label(-33.875, 151.2), "33°52.5'S 151°12.0'E");
@@ -1225,42 +1165,6 @@ pub(crate) mod tests {
     #[test]
     fn minutes_that_round_to_sixty_carry_into_the_degree() {
         assert_eq!(place_label(55.99999, 12.0), "56°00.0'N 12°00.0'E");
-    }
-
-    /// `timeformat=unixtime` gives sunrise and sunset in seconds, exactly as
-    /// it gives the hours; the sheet keeps milliseconds. The GFS day in
-    /// `air_json` rises at 999 000 s and sets at 1 006 000 s.
-    #[test]
-    fn sunrise_and_sunset_arrive_in_seconds_and_are_kept_in_milliseconds() {
-        let f = PointForecast::from_air_json(&air_json(), 55.7, 12.6, 0).unwrap();
-        assert_eq!(
-            f.sun,
-            vec![SunDay { sunrise_ms: 999_000_000, sunset_ms: 1_006_000_000 }]
-        );
-    }
-
-    /// Every day the API sent is kept, in order, from the first model that
-    /// sent any sun at all.
-    #[test]
-    fn every_day_of_sun_is_kept() {
-        let f = PointForecast::from_air_json(
-            r#"{"hourly":{"time":[0],"wind_speed_10m_ecmwf_ifs025":[5.0],
-                          "wind_speed_10m_gfs_seamless":[6.0]},
-                "daily":{"sunrise_ecmwf_ifs025":[null,null],"sunset_ecmwf_ifs025":[null,null],
-                         "sunrise_gfs_seamless":[21600,108000],
-                         "sunset_gfs_seamless":[72000,158400]}}"#,
-            0.0,
-            0.0,
-            0,
-        )
-        .unwrap();
-        assert_eq!(
-            f.sun,
-            vec![
-                SunDay { sunrise_ms: 6 * HOUR, sunset_ms: 20 * HOUR },
-                SunDay { sunrise_ms: 30 * HOUR, sunset_ms: 44 * HOUR },
-            ]
-        );
     }
 
     /// Sixty percent apart is the edge of fair, not yet poor: the edges

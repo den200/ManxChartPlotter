@@ -372,7 +372,11 @@ pub(crate) enum RouteNetEvent {
         progress: Option<(usize, usize)>,
         of: Arc<std::sync::atomic::AtomicBool>,
     },
-    PlacesFailed(String),
+    PlacesFailed {
+        why: String,
+        /// The reading it ended.
+        of: Arc<std::sync::atomic::AtomicBool>,
+    },
     OrcProgress(String),
     /// A wind field for the overlay arrived.
     WindLoaded(Box<crate::nav::grib::GribForecast>),
@@ -7278,7 +7282,17 @@ impl RenderState {
                 crate::geo::LatLon::new(lat.clamp(-89.0, 89.0), lon)
             })
             .collect();
-        crate::nav::grib::GeoBox::around(&points, 0.5)
+        let mut area = crate::nav::grib::GeoBox::around(&points, 0.5);
+        // Over half the world across, the short way from one side to the
+        // other is round the back.
+        let at_x = |&(x, y): &(f32, f32)| {
+            crate::render::projection::Projection::x_to_lon(self.camera.screen_to_world(x, y).x as f64)
+        };
+        let lons = corners.iter().map(at_x);
+        if lons.clone().fold(f64::MIN, f64::max) - lons.fold(f64::MAX, f64::min) >= 180.0 {
+            (area.west, area.east) = (-180.0, 180.0);
+        }
+        area
     }
 
     /// Fetch the wind for the visible area on a worker thread.
@@ -7291,6 +7305,7 @@ impl RenderState {
             .unwrap_or(24);
         if let Some(ref mut ui) = self.ui {
             ui.wind.busy = true;
+            ui.wind.failed = false;
             ui.wind.status = "fetching…".into();
             ui.wind.source = crate::nav::grib::GribSource::NoaaGfs025.label().into();
         }
@@ -7475,7 +7490,7 @@ impl RenderState {
             .filter(|&(first, last)| self.field_time_ms(first, last).is_none())
             .map(|(_, last)| last);
         let Some(ref mut ui) = self.ui else { return };
-        if !(ui.wind.show || ui.wind.fill) || ui.wind.busy || !loaded {
+        if !(ui.wind.show || ui.wind.fill) || ui.wind.busy || ui.wind.failed || !loaded {
             return;
         }
         let uncovered = "the wind field does not reach this view — press Here";
@@ -7550,7 +7565,7 @@ impl RenderState {
             .map(|u| u.weather.hours.min(72))
             .unwrap_or(48);
         if let Some(ref mut ui) = self.ui {
-            ui.sheet.status = "fetching the set…".into();
+            ui.sheet.current_status = "fetching the set…".into();
         }
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
@@ -7644,7 +7659,7 @@ impl RenderState {
             });
             let _ = tx.send(match read {
                 Ok(()) => RouteNetEvent::PlacesRead { places: Vec::new(), progress: None, of: stop.clone() },
-                Err(e) => RouteNetEvent::PlacesFailed(e),
+                Err(why) => RouteNetEvent::PlacesFailed { why, of: stop.clone() },
             });
         });
     }
@@ -7747,18 +7762,7 @@ impl RenderState {
             return;
         }
         ui.weather.polar_path = path.display().to_string();
-        if ui.boat.boat_type.trim().is_empty() {
-            ui.boat.boat_type = hit.class.clone();
-        }
-        if ui.boat.loa_m == 0.0 {
-            ui.boat.loa_m = hit.loa_m;
-        }
-        if ui.boat.beam_m == 0.0 {
-            ui.boat.beam_m = hit.beam_m;
-        }
-        if ui.boat.draft_m == 0.0 {
-            ui.boat.draft_m = hit.draft_m;
-        }
+        ui.boat.fill_from_certificate(&hit.class, hit.loa_m, hit.beam_m, hit.draft_m);
         ui.boat.status = format!("polar installed: {} ({})", hit.class, path.display());
         log::info!("orc: installed polar for {} at {}", hit.class, path.display());
     }
@@ -8255,6 +8259,7 @@ impl RenderState {
                 RouteNetEvent::WindFailed(msg) => {
                     if let Some(ref mut ui) = self.ui {
                         ui.wind.busy = false;
+                        ui.wind.failed = true;
                         ui.wind.status = msg;
                     }
                 }
@@ -8269,27 +8274,20 @@ impl RenderState {
                         ui.wind.steps = steps;
                         ui.wind.status =
                             run.map(|r| format!("run {}", r.format("%d %b %HZ"))).unwrap_or_default();
-                        // Show what was fetched, but in the layer asked for:
-                        // someone who wanted only the colour wash should not
-                        // get barbs switched on over it.
-                        if !ui.wind.fill {
-                            ui.wind.show = true;
-                        }
                     }
                     self.needs_redraw = true;
                 }
                 RouteNetEvent::CurrentFailed(msg) => {
                     if let Some(ref mut ui) = self.ui {
-                        ui.sheet.status = msg;
+                        ui.sheet.current_status = msg;
                     }
                 }
                 RouteNetEvent::CurrentLoaded(field) => {
                     self.current_forecast = Some(*field);
                     if let Some(ref mut ui) = self.ui {
-                        ui.sheet.current_field = true;
-                        if ui.sheet.status == "fetching the set…" {
-                            ui.sheet.status.clear();
-                        }
+                        // The switch is the skipper's, and may have been
+                        // turned off while this was on its way.
+                        ui.sheet.current_status.clear();
                     }
                     self.needs_redraw = true;
                 }
@@ -8306,10 +8304,10 @@ impl RenderState {
                         ui.sheet.place =
                             crate::nav::pointfx::place_label(point.lat, point.lon);
                         ui.sheet.source = point.source_label();
-                        ui.sheet.status = if point.has_sea {
-                            String::new()
-                        } else {
-                            "no sea data here — waves, set and tide are ashore".into()
+                        ui.sheet.status = match &point.sea_failed {
+                            Some(why) => format!("waves, set and tide could not be fetched: {why}"),
+                            None if point.has_sea => String::new(),
+                            None => "no sea data here — waves, set and tide are ashore".into(),
                         };
                         // A new place is a new picture: hand the cursor back
                         // to the present rather than leaving it parked on an
@@ -8381,10 +8379,10 @@ impl RenderState {
                         self.search_places();
                     }
                 }
-                RouteNetEvent::PlacesFailed(e) => {
-                    if let Some(ref mut ui) = self.ui {
+                RouteNetEvent::PlacesFailed { why, of } => {
+                    if let Some(ref mut ui) = self.ui.as_mut().filter(|_| Arc::ptr_eq(&of, &self.place_stop)) {
                         ui.search.reading = None;
-                        ui.search.status = format!("The charts could not be read: {e}");
+                        ui.search.status = format!("The charts could not be read: {why}");
                     }
                 }
                 RouteNetEvent::CableWay(offer) => {

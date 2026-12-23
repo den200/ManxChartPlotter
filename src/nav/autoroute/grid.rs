@@ -42,6 +42,8 @@ const TILE_CELLS: usize = TILE * TILE;
 const STRICT: u8 = 1;
 /// The loose hard flag: a hazard covers the cell's centre.
 const LOOSE: u8 = 2;
+/// Closed by something an opening bridge does not move ([`Grid::hold`]).
+const HELD: u8 = 4;
 
 struct Tile {
     /// [`STRICT`] | [`LOOSE`].
@@ -84,6 +86,11 @@ pub struct Grid {
     /// [`Grid::open_gate`], Mercator. A search fades its offing near them,
     /// as near its ends: a 30 m opening has no room for one.
     pub gates: Vec<[f64; 2]>,
+    /// Those spans, each a line along its deck, Mercator.
+    pub bridges: Vec<[[f64; 2]; 2]>,
+    /// What is stamped now stays when a bridge is opened over it: a rock, a
+    /// shoal, a cable.
+    pub hold: bool,
     /// The gates of the locks opened by `locks::open_locks`, each a line
     /// across its chamber, Mercator.
     pub locks: Vec<[[f64; 2]; 2]>,
@@ -186,7 +193,7 @@ impl Grid {
                     );
                 }
                 let tiles = wanted.into_iter().map(|k| k.then(Tile::new)).collect();
-                return Self { origin: min, res, w, h, tw, th, tiles, gates: Vec::new(), locks: Vec::new(), rows: (0, i64::MAX) };
+                return Self { origin: min, res, w, h, tw, th, tiles, gates: Vec::new(), bridges: Vec::new(), hold: false, locks: Vec::new(), rows: (0, i64::MAX) };
             }
             res *= 1.5;
         }
@@ -237,7 +244,7 @@ impl Grid {
             if taken >= share {
                 let mut tiles = Vec::new();
                 tiles.resize_with(self.tiles.len(), || None);
-                bands.push(Grid { tiles, gates: Vec::new(), locks: Vec::new(), rows: (row, row), ..*self });
+                bands.push(Grid { tiles, gates: Vec::new(), bridges: Vec::new(), locks: Vec::new(), rows: (row, row), ..*self });
                 taken = 0;
             }
             let band = bands.last_mut().unwrap();
@@ -307,9 +314,10 @@ impl Grid {
     /// `loose`: the stamp covers the cell's centre (or is a thin line or
     /// point feature), so it closes the loose raster as well.
     fn mark(&mut self, x: i64, y: i64, hard: bool, loose: bool) {
+        let held = if self.hold { HELD } else { 0 };
         let Some((t, i)) = self.at_mut(x, y) else { return };
         if hard {
-            t.blocked[i] |= if loose { STRICT | LOOSE } else { STRICT };
+            t.blocked[i] |= if loose { STRICT | LOOSE | held } else { STRICT };
         } else {
             t.soft[i] = t.soft[i].saturating_add(128);
         }
@@ -326,11 +334,13 @@ impl Grid {
     /// squeezes through. The opening is carved as the span's own box,
     /// stretched a cell and a half up and down the channel — the channel runs
     /// across the span's short side — which always leaves a straight way
-    /// through. Returns the span's centre.
-    pub fn open_gate(&mut self, span: &[[[f64; 2]; 3]]) -> Option<[f64; 2]> {
+    /// through. What was stamped under [`hold`](Self::hold) stays closed.
+    /// Remembered in [`gates`](Self::gates) and [`bridges`](Self::bridges);
+    /// false when the span is empty or its middle is held shut.
+    pub fn open_gate(&mut self, span: &[[[f64; 2]; 3]]) -> bool {
         let pts: Vec<[f64; 2]> = span.iter().flatten().copied().collect();
         if pts.is_empty() {
-            return None;
+            return false;
         }
         let n = pts.len() as f64;
         let c = [
@@ -368,7 +378,19 @@ impl Grid {
             corner(half_deck, half_channel),
             corner(-half_deck, half_channel),
         ];
+        // Something held in the very middle: the opening leads nowhere, and
+        // the cells beside it are only room made for a way through it.
+        let mut shut = false;
+        self.walk_segment(corner(0.0, -half_channel), corner(0.0, half_channel), |g, x, y| {
+            shut |= g.at_mut(x, y).is_some_and(|(t, i)| t.blocked[i] & HELD != 0);
+        });
+        if shut {
+            return false;
+        }
         let open = |g: &mut Self, x: i64, y: i64| {
+            if g.at_mut(x, y).is_some_and(|(t, i)| t.blocked[i] & HELD != 0) {
+                return;
+            }
             g.clear_cell(x, y);
             g.mark(x, y, false, false);
         };
@@ -378,7 +400,11 @@ impl Grid {
         for i in 0..4 {
             self.walk_segment(quad[i], quad[(i + 1) % 4], open);
         }
-        Some(c)
+        self.gates.push(c);
+        // A cell longer than the deck: a route goes by whole cells.
+        let end = half_deck + self.res;
+        self.bridges.push([corner(-end, 0.0), corner(end, 0.0)]);
+        true
     }
 
     /// Open every cell a lane touches.
@@ -1608,8 +1634,7 @@ mod tests {
         grid.finalize();
         assert!(!grid.component(west, false).get(east.0, east.1), "the spans bleed over the opening");
 
-        assert!(grid.open_gate(&opening).is_some());
-        grid.gates.push(c);
+        assert!(grid.open_gate(&opening));
         grid.finalize();
         assert!(grid.component(west, false).get(east.0, east.1), "the carved opening joins the water");
         let mut p = params();

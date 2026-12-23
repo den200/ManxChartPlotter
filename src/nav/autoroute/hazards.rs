@@ -192,6 +192,16 @@ pub fn is_gate(feature: &Feature, safety: &SafetyConfig) -> bool {
         && classify(feature, safety) == Some(Severity::Soft)
 }
 
+/// Part of a bridge, or of what stands at its feet. A grid cell is wider
+/// than an opening, so these reach into cells of the way through it, and
+/// make room for it; anything else charted there stays.
+pub fn stands_at_a_bridge(feature: &Feature) -> bool {
+    matches!(
+        s57_code_to_acronym(feature.type_code),
+        "BRIDGE" | "PYLONS" | "SLCONS" | "PONTON" | "MORFAC" | "PILPNT" | "DAMCON" | "CAUSWY" | "GATCON"
+    )
+}
+
 /// The height the chart gives an overhead cable, pipe or conveyor. A power
 /// line gives a *safe* clearance (VERCSA), which allows for the arc and is
 /// the one to respect; without it, the physical clearance.
@@ -230,7 +240,21 @@ pub fn is_canal(feature: &Feature) -> bool {
 /// down: a WRECKS or OBSTRN with neither a sounding nor a depth-clearing
 /// WATLEV is dangerous; a sounded value clears it only when it clears the
 /// safety contour.
+///
+/// Whatever the object, a restriction on it (RESTRN) counts: the entry
+/// prohibited to a firing range or a wind farm is as closed as any
+/// restricted area.
 pub fn classify(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
+    match classify_object(feature, safety) {
+        Some(Severity::Hard) => Some(Severity::Hard),
+        _ if entry_prohibited(feature) => Some(Severity::Hard),
+        None if passage_restricted(feature) => Some(Severity::Soft),
+        found => found,
+    }
+}
+
+/// [`classify`] by what the object is, leaving out its RESTRN.
+fn classify_object(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
     let contour = safety.safety_contour_m();
     let acronym = s57_code_to_acronym(feature.type_code);
     let valsou = feature.attribute_float("VALSOU");
@@ -267,6 +291,9 @@ pub fn classify(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
             true => Severity::Soft,
             false => Severity::Hard,
         }),
+        // Beacons stand on the sea bed at the edge of the channel they mark.
+        // A wall there would shut the narrow ones, so: gone round.
+        "BCNCAR" | "BCNISD" | "BCNLAT" | "BCNSAW" | "BCNSPP" => Some(Severity::Soft),
         // Stakes, traps, weirs and tunny nets: gone round where there is room.
         "FSHFAC" => Some(Severity::Soft),
         // Windmills and wind turbines (CATLMK 18, 19), which stand in the sea
@@ -278,15 +305,6 @@ pub fn classify(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
         "UNSARE" => (!safety.unsare_navigable).then_some(Severity::Hard),
         "MARCUL" => Some(Severity::Hard),
         "CANALS" | "SEAARE" => (!safety.use_canals && is_canal(feature)).then_some(Severity::Hard),
-        "RESARE" => {
-            if entry_prohibited(feature) {
-                Some(Severity::Hard)
-            } else if passage_restricted(feature) {
-                Some(Severity::Soft)
-            } else {
-                None
-            }
-        }
         // Military practice: firing, exercises — worth going round.
         "MIPARE" => Some(Severity::Soft),
         // A caution area is a note on the chart ("mandatory reporting",
@@ -405,6 +423,28 @@ mod tests {
         for f in [&area, &bridge] {
             assert_eq!(classify(f, &cfg()), None);
             assert_eq!(classify(f, &now), Some(Severity::Hard));
+        }
+    }
+
+    /// RESTRN is an attribute of many classes in the S-57 catalogue, not of
+    /// restricted areas alone: 7 is "entry prohibited", 8 "entry restricted",
+    /// 14 "area to be avoided", 1 "anchoring prohibited".
+    #[test]
+    fn a_restriction_counts_on_whatever_it_is_charted() {
+        let area = |what: &str, restrn: &str| {
+            classify(&feature(what, &[("RESTRN", AttributeValue::String(restrn.into()))]), &cfg())
+        };
+        for what in ["RESARE", "MIPARE", "CTNARE", "DMPGRD", "OSPARE", "PRCARE"] {
+            assert_eq!(area(what, "1,7"), Some(Severity::Hard), "{what}");
+            assert_eq!(area(what, "14"), Some(Severity::Soft), "{what}");
+        }
+        assert_eq!(area("CTNARE", "1"), None);
+    }
+
+    #[test]
+    fn beacons_are_steered_round() {
+        for what in ["BCNCAR", "BCNISD", "BCNLAT", "BCNSAW", "BCNSPP"] {
+            assert_eq!(classify(&feature(what, &[]), &cfg()), Some(Severity::Soft), "{what}");
         }
     }
 

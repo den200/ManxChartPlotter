@@ -188,7 +188,6 @@ fn forecasts() {
             if let Ok(f) = pointfx::PointForecast::from_air_json(&text(b), 55.0, 12.0, 0) {
                 for t in [0, 1_000_000_000, 1_003_600_000] {
                     f.at(t);
-                    f.is_night(t);
                 }
                 f.tide_extremes();
                 f.tide_range();

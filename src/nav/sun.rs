@@ -14,6 +14,32 @@ pub fn is_up(pos: LatLon, time_ms: i64) -> bool {
     altitude_deg(pos, time_ms) > HORIZON_DEG
 }
 
+/// Every stretch of darkness at `pos` within a time span, to the second.
+pub fn nights(pos: LatLon, from_ms: i64, to_ms: i64) -> Vec<(i64, i64)> {
+    const STEP_MS: i64 = 15 * 60_000;
+    let mut out = Vec::new();
+    let mut up = is_up(pos, from_ms);
+    let mut dark_from = from_ms;
+    let mut t = from_ms;
+    while t < to_ms {
+        let next = (t + STEP_MS).min(to_ms);
+        if is_up(pos, next) != up {
+            let (mut before, mut after) = (t, next);
+            while after - before > 1000 {
+                let mid = (before + after) / 2;
+                if is_up(pos, mid) == up { before = mid } else { after = mid }
+            }
+            if up { dark_from = after } else { out.push((dark_from, after)) }
+            up = !up;
+        }
+        t = next;
+    }
+    if !up && dark_from < to_ms {
+        out.push((dark_from, to_ms));
+    }
+    out
+}
+
 fn altitude_deg(pos: LatLon, time_ms: i64) -> f64 {
     // Days since noon on 1 January 2000.
     let n = time_ms as f64 / 86_400_000.0 - 10_957.5;
@@ -52,6 +78,23 @@ mod tests {
         day(51.507, -0.128, (2024, 12, 21), (8, 4), (15, 53));
         // New York the same day: 07:17 to 16:32, five hours behind.
         day(40.713, -74.006, (2024, 12, 21), (12, 17), (21, 32));
+    }
+
+    /// Auckland, where the UTC day begins at one in the afternoon: from noon
+    /// UTC on the 20th to noon on the 21st of December 2024 it is dark until
+    /// 05:58 local (16:58 UTC) and again from 20:39 (07:39 UTC).
+    #[test]
+    fn the_nights_are_found_far_from_greenwich() {
+        let at = |d, h, m| Utc.with_ymd_and_hms(2024, 12, d, h, m, 0).unwrap().timestamp_millis();
+        let (from, to) = (at(20, 12, 0), at(21, 12, 0));
+        let n = nights(LatLon::new(-36.85, 174.76), from, to);
+        assert_eq!(n.len(), 2);
+        assert_eq!((n[0].0, n[1].1), (from, to));
+        assert!((n[0].1 - at(20, 16, 58)).abs() < 120_000, "{n:?}");
+        assert!((n[1].0 - at(21, 7, 39)).abs() < 120_000, "{n:?}");
+        // The polar night is one night, and the midnight sun none.
+        assert_eq!(nights(LatLon::new(78.0, 15.0), from, to), vec![(from, to)]);
+        assert_eq!(nights(LatLon::new(-78.0, 15.0), from, to), vec![]);
     }
 
     #[test]

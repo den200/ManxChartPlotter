@@ -542,6 +542,9 @@ pub struct BoatView {
     /// night.
     pub polar_day_pct: f64,
     pub polar_night_pct: f64,
+    /// What the last certificate filled in, to tell it from what was typed:
+    /// class, length, beam and draft.
+    pub certificate: (String, f64, f64, f64),
     // Live state below.
     #[serde(skip)]
     pub open: bool,
@@ -570,6 +573,7 @@ impl Default for BoatView {
             comfort: Default::default(),
             polar_day_pct: crate::nav::CREW_POLAR.0 * 100.0,
             polar_night_pct: crate::nav::CREW_POLAR.1 * 100.0,
+            certificate: Default::default(),
             open: false,
             search: String::new(),
             country: "DEN".into(),
@@ -577,6 +581,43 @@ impl Default for BoatView {
             busy: false,
             status: String::new(),
         }
+    }
+}
+
+impl BoatView {
+    /// Take the boat's class and sizes from an ORC certificate, wherever
+    /// nothing was typed. What an earlier certificate filled in was not
+    /// typed, and belongs to another boat.
+    pub fn fill_from_certificate(&mut self, class: &str, loa_m: f64, beam_m: f64, draft_m: f64) {
+        let last = std::mem::replace(&mut self.certificate, (class.into(), loa_m, beam_m, draft_m));
+        if self.boat_type.trim().is_empty() || self.boat_type == last.0 {
+            self.boat_type = class.into();
+        }
+        for (own, was, new) in [
+            (&mut self.loa_m, last.1, loa_m),
+            (&mut self.beam_m, last.2, beam_m),
+            (&mut self.draft_m, last.3, draft_m),
+        ] {
+            if *own == 0.0 || *own == was {
+                *own = new;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod boat_tests {
+    use super::BoatView;
+
+    /// One boat's certificate and then another's: the second replaces what
+    /// the first filled in, the draft above all, and never what was typed.
+    #[test]
+    fn a_certificate_replaces_the_one_before_and_nothing_typed() {
+        let mut b = BoatView { beam_m: 3.3, ..Default::default() };
+        b.fill_from_certificate("First 31.7", 9.6, 3.2, 1.9);
+        assert_eq!((b.boat_type.as_str(), b.loa_m, b.beam_m, b.draft_m), ("First 31.7", 9.6, 3.3, 1.9));
+        b.fill_from_certificate("Swan 45", 13.8, 3.9, 2.8);
+        assert_eq!((b.boat_type.as_str(), b.loa_m, b.beam_m, b.draft_m), ("Swan 45", 13.8, 3.3, 2.8));
     }
 }
 
@@ -599,6 +640,8 @@ pub struct WindView {
     pub steps: Vec<i64>,
     pub source: String,
     pub busy: bool,
+    /// The last fetch failed, and `status` says why.
+    pub failed: bool,
     pub status: String,
 }
 

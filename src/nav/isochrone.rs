@@ -1176,7 +1176,8 @@ fn extract(
         prev_tack = Some(leg.tack);
     }
 
-    // §7.8: simplify. Tack changes are real manoeuvres and always survive;
+    // §7.8: simplify. Tack changes are real manoeuvres and always survive,
+    // and so does the place where the engine starts or stops;
     // between them Douglas–Peucker at the configured tolerance eats the
     // sector-boundary zigzag a discrete heading fan cannot help producing.
     let (lat0, _) = Projection::to_wgs84(chain[0].pos[0], chain[0].pos[1]);
@@ -1184,7 +1185,13 @@ fn extract(
     let tol_plane = input.config.simplify_tolerance_nm * METRES_PER_NM * k0;
     let mut anchors: Vec<usize> = vec![0];
     for j in 1..chain.len() {
-        if chain[j].tack != chain[j - 1].tack && chain[j].parent != u32::MAX {
+        let (was, now) = (chain[j - 1], chain[j]);
+        // Under engine up to the node before, and not after it, or the other
+        // way about. The first node was not reached by either.
+        if was.parent != u32::MAX && now.motoring != was.motoring && anchors.last() != Some(&(j - 1)) {
+            anchors.push(j - 1);
+        }
+        if now.tack != was.tack && now.parent != u32::MAX {
             anchors.push(j);
         }
     }
@@ -1236,6 +1243,10 @@ fn extract(
             }
         })
         .collect();
+    // A leg names the strongest wind met on it, not its last hour's.
+    for (i, w) in keep.windows(2).enumerate() {
+        points[i + 1].tws_kt = (w[0] + 1..=w[1]).map(|j| chain[j].tws_kt).fold(0.0, f64::max);
+    }
     // The analytic closing legs finish the route, ending exactly at the mark
     // at the exact arrival time.
     for leg in &closing {
@@ -1274,7 +1285,9 @@ fn extract(
         let brg_in = plane_bearing(merc(a.pos), merc(b.pos));
         let brg_out = plane_bearing(merc(b.pos), merc(c.pos));
         let straight = signed_diff_deg(brg_out, brg_in).abs() < 1.0;
-        if straight && b.tack == c.tack && leg_clear(input, merc(a.pos), merc(c.pos)) {
+        let same = b.tack == c.tack && b.motoring == c.motoring;
+        if straight && same && leg_clear(input, merc(a.pos), merc(c.pos)) {
+            points[i + 1].tws_kt = b.tws_kt.max(c.tws_kt);
             points.remove(i);
         } else {
             i += 1;
@@ -1382,7 +1395,7 @@ mod tests {
 
     /// Run the engine over open water with a constant wind.
     fn run(
-        wind: ConstantWind,
+        wind: impl WindField,
         start: LatLon,
         finish: LatLon,
         cfg: &RoutingConfig,
@@ -1673,6 +1686,25 @@ mod tests {
         let r = run(ConstantWind { from_deg: 0.0, tws_kt: 0.0 }, START, mark(START, 0.0, 40.0), &cfg, 600).expect("motor on");
         assert!(r.points.len() > 1);
         assert!(r.points[1..].iter().all(|p| p.motoring), "{:?}", r.points);
+    }
+
+    /// Calm for two hours, then 12 kn on the beam, on one straight course:
+    /// the plan shows where the engine stops, two hours out, and does not
+    /// lose it in one long leg. Steps are ten minutes.
+    #[test]
+    fn the_engines_hours_are_kept_apart_from_the_sails() {
+        struct FillsIn;
+        impl WindField for FillsIn {
+            fn wind(&self, _: [f64; 2], t: i64) -> (Bam, f64) {
+                (deg_to_bam(270.0), if t < 2 * 3_600_000 { 0.0 } else { 12.0 })
+            }
+        }
+        let mut cfg = config();
+        cfg.motor_speed_kt = Some(5.0);
+        let r = run(FillsIn, START, mark(START, 0.0, 40.0), &cfg, 600).expect("sailed");
+        let engine_ms: i64 = r.points.windows(2).filter(|w| w[1].motoring).map(|w| w[1].time_ms - w[0].time_ms).sum();
+        assert!((engine_ms as f64 / 3.6e6 - 2.0).abs() <= 1.0 / 6.0 + 1e-6, "{engine_ms} {:?}", r.points);
+        assert_eq!(r.points.last().unwrap().tws_kt, 12.0);
     }
 
     /// The set of a current is where the water goes. A fair stream along

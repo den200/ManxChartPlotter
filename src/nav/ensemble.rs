@@ -36,7 +36,7 @@ fn url(lats: &[f64], lons: &[f64], hours_ahead: u32) -> String {
          &hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m&wind_speed_unit=kn\
          &timeformat=unixtime&timezone=UTC&cell_selection=sea&forecast_days={days}&models={},{BEST_LOCAL}",
         list(|p| p.0),
-        list(|p| p.1),
+        list(|p| super::grib::normalize_lon(p.1)),
         MODELS.map(|(id, _)| id).join(",")
     )
 }

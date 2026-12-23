@@ -158,7 +158,7 @@ fn url(lats: &[f64], lons: &[f64], hours_ahead: u32) -> String {
          &hourly=sea_level_height_msl&past_days={PAST_DAYS}&forecast_days={days}\
          &timeformat=unixtime&timezone=UTC",
         list(|p| p.0),
-        list(|p| p.1)
+        list(|p| super::grib::normalize_lon(p.1))
     )
 }
 

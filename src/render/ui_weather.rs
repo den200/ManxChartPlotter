@@ -98,6 +98,8 @@ pub struct SheetView {
     pub source: String,
     pub busy: bool,
     pub status: String,
+    /// What the current field has to say, apart from the forecast's own.
+    pub current_status: String,
     pub data: Option<Box<PointForecast>>,
     /// Draw the surface current over the chart as arrows. The wind field's
     /// own switch lives with the field, in [`crate::render::ui::WindView`];
@@ -118,6 +120,7 @@ impl Default for SheetView {
             source: String::new(),
             busy: false,
             status: String::new(),
+            current_status: String::new(),
             data: None,
             current_field: false,
         }
@@ -125,12 +128,15 @@ impl Default for SheetView {
 }
 
 impl SheetView {
-    /// The instant everything is showing, clamped into the forecast.
+    /// The instant everything is showing: the present, or where the cursor
+    /// was parked, held inside the forecast. The present is not held: once
+    /// the forecast has run out it has nothing to say of now, and its last
+    /// hour is not now.
     ///
     /// One function, called by the sheet and by the chart overlay both, so
     /// the two cannot drift apart — which is the whole point of the design.
     pub fn cursor(&self, now_ms: i64) -> i64 {
-        let t = self.cursor_ms.unwrap_or(now_ms);
+        let Some(t) = self.cursor_ms else { return now_ms };
         match self.data.as_ref().and_then(|d| d.span()) {
             Some((a, b)) => t.clamp(a, b),
             None => t,
@@ -319,6 +325,10 @@ fn title(ui: &mut egui::Ui, view: &mut SheetView, field: &crate::render::ui::Win
         if view.data.is_some() && !view.status.is_empty() {
             ui.add(egui::Label::new(RichText::new(&view.status).small().weak()).truncate())
                 .on_hover_text(&view.status);
+        }
+        if !view.current_status.is_empty() {
+            ui.add(egui::Label::new(RichText::new(&view.current_status).small().weak()).truncate())
+                .on_hover_text(&view.current_status);
         }
     }
 }
@@ -549,7 +559,14 @@ fn readout(
                 "Sea level against mean sea level — not a height above chart datum",
             );
         }
-        if !any && !view.busy {
+        let ended = view.data.as_ref().and_then(|d| d.span()).map(|s| s.1).filter(|end| *end < t);
+        if let Some(end) = ended {
+            ui.label(format!(
+                "The forecast ended {} {}. Press Here for a new one.",
+                pointfx::local_day(end),
+                pointfx::local_hhmm(end)
+            ));
+        } else if !any && !view.busy {
             ui.label(RichText::new("-").weak());
         }
     });
@@ -623,7 +640,7 @@ fn lanes(ui: &mut egui::Ui, view: &mut SheetView, now: i64) {
 
     // Night first, under everything: the shading is background, not data.
     let lanes_bottom = block.bottom() - H_AXIS;
-    for (a, z) in night_bands(data) {
+    for (a, z) in crate::nav::sun::nights(crate::geo::LatLon::new(data.lat, data.lon), t0, t1) {
         let (a, z) = (a.max(t0), z.min(t1));
         if z <= a {
             continue;
@@ -874,22 +891,6 @@ fn local_of(ms: i64) -> chrono::DateTime<chrono::Local> {
         .single()
         .unwrap_or_else(chrono::Utc::now)
         .with_timezone(&chrono::Local)
-}
-
-/// The stretches of darkness the forecast knows about.
-fn night_bands(d: &PointForecast) -> Vec<(i64, i64)> {
-    let mut out = Vec::new();
-    if d.sun.is_empty() {
-        return out;
-    }
-    out.push((i64::MIN / 4, d.sun[0].sunrise_ms));
-    for w in d.sun.windows(2) {
-        out.push((w[0].sunset_ms, w[1].sunrise_ms));
-    }
-    if let Some(last) = d.sun.last() {
-        out.push((last.sunset_ms, i64::MAX / 4));
-    }
-    out
 }
 
 /// Round a scale maximum up to something a person would have chosen.
@@ -1553,6 +1554,10 @@ mod tests {
         assert_eq!(v.cursor(0), 10 * HOUR);
         v.cursor_ms = Some(99 * HOUR);
         assert_eq!(v.cursor(0), 20 * HOUR);
+        // The present is the present, even when the forecast has run out.
+        v.cursor_ms = None;
+        assert_eq!(v.cursor(30 * HOUR), 30 * HOUR);
+        assert_eq!(v.data.as_ref().unwrap().at(30 * HOUR).wind_kt, None);
     }
 
     #[test]
@@ -1694,25 +1699,6 @@ mod tests {
         assert_eq!(nice_max(0.8, 1.0), 1.0);
         assert_eq!(nice_max(2.2, 1.0), 2.5);
         assert!(nice_max(43.0, 12.0) >= 43.0);
-    }
-
-    #[test]
-    fn night_is_every_stretch_between_a_sunset_and_the_next_sunrise() {
-        let mut d = PointForecast::default();
-        d.sun = vec![
-            pointfx::SunDay { sunrise_ms: 6 * HOUR, sunset_ms: 20 * HOUR },
-            pointfx::SunDay { sunrise_ms: 30 * HOUR, sunset_ms: 44 * HOUR },
-        ];
-        let bands = night_bands(&d);
-        assert_eq!(bands.len(), 3);
-        assert_eq!(bands[1], (20 * HOUR, 30 * HOUR));
-        assert!(bands[0].1 == 6 * HOUR);
-        assert!(bands[2].0 == 44 * HOUR);
-    }
-
-    #[test]
-    fn a_forecast_without_sun_times_shades_nothing() {
-        assert!(night_bands(&PointForecast::default()).is_empty());
     }
 
     #[test]
