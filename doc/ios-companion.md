@@ -1,6 +1,6 @@
 # The iPhone and iPad companion
 
-A design, not built yet. Written 2026-12-23.
+The design, being built (see Steps). Written 2026-12-23.
 
 **In one line:** Manx on the boat's Raspberry Pi decrypts and prepares the
 chart; the app draws it on its own graphics chip, so it moves like any native
@@ -58,10 +58,32 @@ they are the same to the pixel, and a change in Manx is a change on the iPad.
 egui, wgpu and winit all run on iOS.
 
 ```
- manx-ui      windows, panels, chart drawing     ◄── used by both
+ manx-ui      windows, panels, chart drawing          MPL 2.0, used by both
  Manx         manx-ui + charts, S-52, routing, server       GPL
- iPad app     manx-ui + connection to the Pi     App Store licence
+ the app      manx-ui + connection to the Pi                MPL 2.0
 ```
+
+Inside, Manx becomes two halves: a **Core** (charts, routes, alarms, Signal K,
+logbook, weather, shop) and a **Screen** (camera, drawing, windows). Manx is
+both, `--serve` is the Core alone, the app is the Screen alone. Places on the
+chart travel as latitude and longitude; the Screen projects them, so they move
+with the chart. The app also builds for Linux, which is how it is tested.
+
+Safety, boat, units and chart detail belong to the boat and are shared. The
+palette, the interface size, chart-up, follow and the instrument layout belong
+to each screen.
+
+### On an iPhone
+
+The same windows and buttons, laid out for a narrow screen, in Manx itself:
+
+- The chart has the whole screen. The menu is one button, within reach of the
+  thumb; it opens a sheet from the bottom with every entry of the menu bar,
+  and closes once one is chosen.
+- Always there, never folded away: MOB, a ringing alarm, a lost link.
+- The instruments are one row; a tap opens the rest.
+- Windows are sheets of the full width, one at a time.
+- Nothing under 44 points, nothing under the notch or the home bar.
 
 ### What goes over the wire
 
@@ -69,7 +91,7 @@ One documented WebSocket: JSON for facts, a simple binary format for tiles.
 
 | App → Pi | Pi → app |
 |---|---|
-| the view, and the tiles it lacks | those tiles; symbols and colours once, at the start |
+| the view, and the tiles it lacks | those tiles; symbols, patterns and colours once, at the start |
 | "what is here?" at a position | the same answer as the chart query in Manx |
 | man overboard, silence, anchor | boat, AIS, alarms, twice a second |
 | go to, follow, stop | route, guidance, ETA |
@@ -83,16 +105,16 @@ pressed the button.
   separate works, which is how the FSF's GPL FAQ sees sockets. The format is
   plain: shapes, colours, positions, texts. Manx on the Pi stays GPL, server
   part included.
-- **`manx-ui` under two licences:** whoever owns code may give it out under
-  the GPL and under another licence too. The git history shows no outside
+- **`manx-ui` and the app: MPL 2.0.** The App Store accepts it (Firefox and VLC
+  for iOS use it), it combines with the GPL (its section 3.3), changes to
+  these files stay open, and contributors need sign nothing. Each file says so
+  in its header.
+- **Only what is ours may move there.** The git history shows no outside
   contributors, and the `ui*.rs` files mention OpenCPN only in texts for the
-  user. Nothing taken from OpenCPN may go into `manx-ui`.
-- **To check line by line before the split:** `text_layout.rs` and
-  `s52_styles.rs`, which follow OpenCPN closely. What was taken from it stays on
-  the Pi or is written anew. Symbols and S-52 colours come from the Pi when it
-  connects; they are not part of the app.
-- From then on, outside contributions to `manx-ui` need the contributor's
-  agreement to both licences.
+  user. `text_layout.rs` and `s52_styles.rs` follow OpenCPN closely: they are
+  checked line by line, and what was taken from it stays on the Pi or is
+  written anew. Symbols and S-52 colours come from the Pi when it connects;
+  they are not part of the app.
 - **The protocol document** gets a free licence, so that others may write
   clients.
 - **App Store:** the app must be of use to a reviewer without a boat: a
@@ -126,9 +148,11 @@ misses one is not shipped.
 
 ## Pairing
 
-Manx shows a QR code with its address, the fingerprint of its key and a
-secret. The app scans it once. Without the secret nothing is served, charts
-least of all. A paired device can be removed in Manx.
+Manx shows its address and a code of 12 characters (`manx --serve` prints
+them). They are typed into the app once. Each side proves with the code that
+it knows it and has seen the same key, so nobody in between can pose as the
+Pi. Without that nothing is served, charts least of all. A paired device can
+do everything Manx can, and can be removed in Manx.
 
 ## Which Pi
 
@@ -146,12 +170,15 @@ o-charts' helper is built for ARMv6 (`linuxarm`) and up, so both can decrypt.
 
 ## Steps
 
-1. **Server in Manx,** with a small test client. Measure on the Pi 5 and on a
-   Zero 2 W, with the Danish charts: time until a new screen is full, target
-   under half a second on the Pi 5, and memory.
-2. **Split off `manx-ui`,** with Manx unchanged on the screen (the golden
+1. **Proof on the devices** (`ios/`): Manx's look, touch, the keyboard and a
+   moving test chart on an iPad and an iPhone. Tested from 5 January 2027.
+2. **Core and Screen apart,** Manx unchanged on the screen (the golden
    pictures prove it).
-3. **App, first release:** pairing, chart, boat, AIS, "what is here?", man
-   overboard, alarms, the agreement. Panning and pinching run on the iPad,
-   whatever the Wi-Fi does.
-4. **Routes, then weather,** as the first release proves itself.
+3. **Server in Manx:** the switch, `--serve`, pairing. Measured on the Pi 5
+   with the Danish charts, target under half a second for a new screen, and on
+   a Zero 2 W when there is one.
+4. **`manx-ui` and the app,** as a Linux program: the same picture as Manx.
+5. **Phone layout.**
+6. **The Apple part:** the chart covered in the background, alarm sound, GPS
+   for a man overboard without a link.
+7. **App Store,** with the demo.

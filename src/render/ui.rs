@@ -1502,7 +1502,15 @@ impl Ui {
         fleet: &crate::signalk::Fleet,
     ) -> Vec<UiAction> {
         self.actions.clear();
-        let input = self.state.take_egui_input(window);
+        let mut input = self.state.take_egui_input(window);
+        // The whole surface, which on iOS is more than egui-winit reports.
+        self.ctx.set_zoom_factor(self.display.size.factor());
+        let ppp = egui_winit::pixels_per_point(&self.ctx, window).max(0.01);
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(size[0] as f32, size[1] as f32) / ppp,
+        ));
+        let edges = Edges::of(window, ppp);
         let actions = &mut self.actions;
         let shop = &mut self.shop;
         let charts = &mut self.charts;
@@ -1518,15 +1526,14 @@ impl Ui {
         let free = &mut self.free;
         let safety = &mut self.safety;
         let logbook = &mut self.logbook;
-        // The interface size, kept current: cheap, and it means a change in
-        // the Display window takes hold on the next frame.
-        self.ctx.set_zoom_factor(display.size.factor());
         let mut chart_area = egui::Rect::NOTHING;
         let output = self.ctx.run(input, |ctx| {
+            edges.reserve(ctx);
             super::ui_panels::build(
                 ctx, &state, shop, charts, instruments, routes, weather, plan, search, boat, wind, sheet,
                 display, free, safety, logbook, fleet, actions,
             );
+            edges.paint(ctx);
             // Read inside the pass: afterwards egui no longer knows it.
             chart_area = ctx.available_rect();
         });
@@ -1587,6 +1594,96 @@ impl Ui {
             self.renderer.free_texture(id);
         }
         std::mem::take(&mut self.actions)
+    }
+}
+
+/// What a phone or tablet takes of the screen's edges, in points: the notch,
+/// the clock, the bar at the bottom. The chart goes under them, the
+/// interface does not.
+#[derive(Default, Clone, Copy)]
+struct Edges {
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+}
+
+impl Edges {
+    #[cfg(target_os = "ios")]
+    fn of(window: &winit::window::Window, ppp: f32) -> Self {
+        let (all, clear) = (window.outer_size(), window.inner_size());
+        let (Ok(at), Ok(from)) = (window.inner_position(), window.outer_position()) else {
+            return Self::default();
+        };
+        let left = (at.x - from.x) as f32;
+        let top = (at.y - from.y) as f32;
+        Self {
+            top: top / ppp,
+            left: left / ppp,
+            right: (all.width as f32 - clear.width as f32 - left) / ppp,
+            bottom: (all.height as f32 - clear.height as f32 - top) / ppp,
+        }
+    }
+
+    /// `MANX_EDGES="top,right,bottom,left"`, to see an iPhone's on a desktop.
+    #[cfg(not(target_os = "ios"))]
+    fn of(_: &winit::window::Window, ppp: f32) -> Self {
+        static PIXELS: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
+        let pixels = PIXELS.get_or_init(|| {
+            let text = std::env::var("MANX_EDGES").ok()?;
+            let each: Vec<f32> = text.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            each.try_into().ok()
+        });
+        match pixels {
+            Some([top, right, bottom, left]) => {
+                Self { top: top / ppp, right: right / ppp, bottom: bottom / ppp, left: left / ppp }
+            }
+            None => Self::default(),
+        }
+    }
+
+    /// Keep every panel and window clear of them.
+    fn reserve(self, ctx: &egui::Context) {
+        let bare = || egui::Frame::none();
+        if self.top > 0.5 {
+            egui::TopBottomPanel::top("edge-top")
+                .exact_height(self.top)
+                .show_separator_line(false)
+                .frame(bare())
+                .show(ctx, |_| {});
+        }
+        if self.bottom > 0.5 {
+            egui::TopBottomPanel::bottom("edge-bottom")
+                .exact_height(self.bottom)
+                .show_separator_line(false)
+                .frame(bare())
+                .show(ctx, |_| {});
+        }
+        if self.left > 0.5 {
+            egui::SidePanel::left("edge-left")
+                .exact_width(self.left)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(bare())
+                .show(ctx, |_| {});
+        }
+        if self.right > 0.5 {
+            egui::SidePanel::right("edge-right")
+                .exact_width(self.right)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(bare())
+                .show(ctx, |_| {});
+        }
+    }
+
+    /// The top, painted like the menu bar under it, or the clock would stand
+    /// on the chart. After the boats, which share its layer.
+    fn paint(self, ctx: &egui::Context) {
+        let mut strip = ctx.screen_rect();
+        strip.set_height(self.top);
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(strip, 0.0, super::theme::current().panel);
     }
 }
 

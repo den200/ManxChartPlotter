@@ -1091,10 +1091,20 @@ fn sample_grid_for(
     }
 }
 
+/// The pixels there are to draw on. On iOS a window's inner size is the part
+/// clear of the notch and the home bar, and the chart goes under those.
+fn surface_size(window: &Window) -> winit::dpi::PhysicalSize<u32> {
+    if cfg!(target_os = "ios") {
+        window.outer_size()
+    } else {
+        window.inner_size()
+    }
+}
+
 impl RenderState {
     /// The error says what the machine's graphics would not do.
     pub async fn new(window: Arc<Window>) -> Result<Self, String> {
-        let size = window.inner_size();
+        let size = surface_size(&window);
         let scale_factor = window.scale_factor() as f32;
         let effective_ppmm = 4.0 * scale_factor; // 96 DPI base = 4.0 ppmm
 
@@ -2872,10 +2882,16 @@ impl RenderState {
     /// native window on resume. Everything else — device, tiles, charts —
     /// survives.
     pub fn recreate_surface(&mut self) {
+        // iOS keeps the one it had.
+        if cfg!(target_os = "ios") {
+            self.needs_redraw = true;
+            self.window.request_redraw();
+            return;
+        }
         match self.instance.create_surface(self.window.clone()) {
             Ok(surface) => {
                 self.surface = surface;
-                self.resize(self.window.inner_size());
+                self.resize(surface_size(&self.window));
                 self.needs_redraw = true;
                 self.window.request_redraw();
             }

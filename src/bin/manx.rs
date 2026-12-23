@@ -116,9 +116,26 @@ fn first_run_folder() -> ChartSource {
     match manx::paths::data_dir().map(|d| d.join("charts")) {
         Some(dir) if std::fs::create_dir_all(&dir).is_ok() => {
             println!("No charts yet; opening {}", dir.display());
+            #[cfg(target_os = "ios")]
+            unpack_demo(&dir);
             ChartSource::Directory(dir)
         }
         _ => ChartSource::TestTriangle,
+    }
+}
+
+/// The chart the iOS test build brings along (ios/README.md).
+#[cfg(target_os = "ios")]
+fn unpack_demo(charts: &std::path::Path) {
+    let to = charts.join("demo");
+    let Ok(files) = std::fs::read_dir("demo") else { return };
+    if to.exists() || std::fs::create_dir_all(&to).is_err() {
+        return;
+    }
+    for file in files.flatten() {
+        if let Err(e) = std::fs::copy(file.path(), to.join(file.file_name())) {
+            log::error!("demo chart {}: {e}", file.path().display());
+        }
     }
 }
 
@@ -309,6 +326,9 @@ fn main() {
                 ChartSource::Directory(path)
             }
         }
+        // iOS moves an app's folders with every install, so a remembered
+        // path is worth nothing there.
+        None if cfg!(target_os = "ios") => first_run_folder(),
         None => match RenderState::remembered_chart_folder() {
             Some(dir) => {
                 println!("Opening the remembered chart folder: {}", dir.display());
