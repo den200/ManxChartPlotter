@@ -30,6 +30,7 @@ pub mod grib;
 pub mod isochrone;
 pub mod logbook;
 pub mod orc;
+pub mod places;
 pub mod pointfx;
 pub mod polar;
 pub mod sun;

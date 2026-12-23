@@ -66,6 +66,10 @@ pub enum UiAction {
     /// Plan a passage from the boat (or the planner's start, if one is
     /// set) to this position — "go here", from a tap on the chart.
     PlanTo { lat: f64, lon: f64, sail: bool },
+    /// Look a place up by name.
+    PlaceSearch { query: String },
+    /// Show one of the places found on the chart.
+    PlaceShow { index: usize },
     /// Add this position to the route being drawn, starting one if none is.
     RouteAddPoint { lat: f64, lon: f64 },
     /// Take the forecast for this position.
@@ -630,6 +634,16 @@ pub fn hour_to_leave<Tz: chrono::TimeZone>(now: chrono::DateTime<Tz>, days_on: u
     }
     let morning = (now.date_naive() + chrono::Days::new(days_on)).and_hms_opt(8, 0, 0)?;
     now.timezone().from_local_datetime(&morning).earliest()
+}
+
+/// The Search window: a place by its name.
+#[derive(Default)]
+pub struct SearchView {
+    pub open: bool,
+    pub query: String,
+    pub busy: bool,
+    pub status: String,
+    pub results: Vec<crate::nav::places::Place>,
 }
 
 /// A planner endpoint, projected for drawing: the pin that shows where the
@@ -1209,6 +1223,8 @@ pub struct UiState<'a> {
     /// From the boat to the picked position — metres and degrees true —
     /// while the boat has a fresh fix.
     pub pick_from_boat: Option<(f64, f64)>,
+    /// Its name, when it was looked up by name.
+    pub pick_name: Option<&'a str>,
     /// Which query the bubble answers. Each one gets its own window, so a
     /// new tap opens beside itself rather than where the first one did.
     pub pick_id: u64,
@@ -1272,6 +1288,7 @@ pub struct Ui {
     pub weather: WeatherView,
     /// The menu bar's passage planner.
     pub plan: PlanView,
+    pub search: SearchView,
     /// The boat's specs and polar.
     pub boat: BoatView,
     /// The wind field over the chart.
@@ -1320,6 +1337,7 @@ impl Ui {
             routes: RoutesView::default(),
             weather: crate::render::state::RenderState::load_weather_settings(),
             plan: PlanView::default(),
+            search: SearchView::default(),
             boat: crate::render::state::RenderState::load_boat_settings(),
             wind: WindView::default(),
             sheet: Default::default(),
@@ -1347,7 +1365,7 @@ impl Ui {
     /// *press* is essentially never consumed, because egui decides consumption
     /// from `wants_pointer_input`, which is false the moment a button goes
     /// down and only becomes true once a frame has run with that press. Use
-    /// [`pointer_over_ui`](Self::pointer_over_ui) to gate a press, and
+    /// [`covers`](Self::covers) to gate a press, and
     /// `repaint` to keep the state that answer depends on current.
     pub fn on_window_event(
         &mut self,
@@ -1377,20 +1395,6 @@ impl Ui {
     pub fn set_palette(&mut self, palette: super::theme::Palette) {
         super::theme::set(palette);
         style(&self.ctx);
-    }
-
-    /// Is the pointer over any part of the interface — a panel, a window, a
-    /// widget?
-    ///
-    /// This, not `wants_pointer_input`, is the gate for "should the chart get
-    /// this click". `wants_pointer_input` is false whenever a button is down,
-    /// so that a drag begun on the chart keeps working as it passes over a
-    /// panel — useful, and exactly wrong for deciding whether a *press* was
-    /// meant for the interface. It is why clicking the menu bar also dropped a
-    /// pin on the chart behind it: the bar's background is not a widget, egui
-    /// did not claim the click, and it fell through.
-    pub fn pointer_over_ui(&self) -> bool {
-        self.ctx.pointer_interact_pos().is_some_and(|pos| self.covers_point(pos))
     }
 
     fn covers_point(&self, pos: egui::Pos2) -> bool {
@@ -1442,6 +1446,7 @@ impl Ui {
         let routes = &mut self.routes;
         let weather = &mut self.weather;
         let plan = &mut self.plan;
+        let search = &mut self.search;
         let boat = &mut self.boat;
         let wind = &mut self.wind;
         let sheet = &mut self.sheet;
@@ -1455,7 +1460,7 @@ impl Ui {
         let mut chart_area = egui::Rect::NOTHING;
         let output = self.ctx.run(input, |ctx| {
             super::ui_panels::build(
-                ctx, &state, shop, charts, instruments, routes, weather, plan, boat, wind, sheet,
+                ctx, &state, shop, charts, instruments, routes, weather, plan, search, boat, wind, sheet,
                 display, free, safety, logbook, fleet, actions,
             );
             // Read inside the pass: afterwards egui no longer knows it.

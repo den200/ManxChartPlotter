@@ -2601,7 +2601,12 @@ impl ApplicationHandler for App {
                 if button == MouseButton::Left {
                     let pressed = btn_state == ElementState::Pressed;
                     if pressed {
-                        self.gesture_on_ui = state.ui_pointer_over();
+                        // At the press itself: egui's own pointer is still
+                        // where it was a frame ago.
+                        self.gesture_on_ui = state.ui_covers(
+                            self.last_mouse_pos.x as f32,
+                            self.last_mouse_pos.y as f32,
+                        );
                         self.drag_start = Some(self.last_mouse_pos);
                         self.panning = false;
                         self.waypoint_in_hand = !self.gesture_on_ui

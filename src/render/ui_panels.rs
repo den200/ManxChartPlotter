@@ -21,6 +21,7 @@ pub fn build(
     routes: &mut crate::render::ui::RoutesView,
     weather: &mut crate::render::ui::WeatherView,
     plan: &mut crate::render::ui::PlanView,
+    search: &mut crate::render::ui::SearchView,
     boat: &mut crate::render::ui::BoatView,
     wind: &mut crate::render::ui::WindView,
     sheet: &mut crate::render::ui_weather::SheetView,
@@ -51,6 +52,10 @@ pub fn build(
     }
     super::ui_routes::draw_overlay(ctx, &state.routes);
     draw_plan_pins(ctx, &state.plan_pins);
+    // A place looked up by name, in the colour neither end of a passage has.
+    if let (Some(_), Some(at)) = (state.pick_name, state.pick_anchor) {
+        draw_pin(ctx, at, crate::render::theme::current().blue);
+    }
     super::ui_safety::draw_on_chart(
         ctx,
         &state.track,
@@ -80,6 +85,7 @@ pub fn build(
         instruments,
         routes,
         plan,
+        search,
         boat,
         display,
         sheet,
@@ -116,6 +122,7 @@ pub fn build(
             ctx,
             objects,
             at,
+            state.pick_name,
             state.pick_from_boat,
             state.pick_id,
             routes.editing.is_some(),
@@ -141,6 +148,9 @@ pub fn build(
     }
     if plan.open {
         goto_window(ctx, plan, weather, &boat.name, actions);
+    }
+    if search.open {
+        search_window(ctx, search, actions);
     }
     if routes.open {
         super::ui_routes::window(ctx, routes, weather, actions);
@@ -583,6 +593,7 @@ fn pick_card(
     ctx: &Context,
     objects: &[PickedObject],
     at: [f64; 2],
+    name: Option<&str>,
     from_boat: Option<(f64, f64)>,
     pick_id: u64,
     editing_route: bool,
@@ -598,7 +609,10 @@ fn pick_card(
             ui.add_space(super::ui_routes::MOB_CORNER);
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
-                    let title = lead.map(headline).unwrap_or_else(|| "Nothing charted here".into());
+                    let title = name
+                        .map(str::to_string)
+                        .or_else(|| lead.map(headline))
+                        .unwrap_or_else(|| "Nothing charted here".into());
                     ui.add(egui::Label::new(RichText::new(title).strong()).wrap());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Close").clicked() {
@@ -1026,28 +1040,29 @@ fn north_on_screen(rotation: f32) -> egui::Vec2 {
 /// Drawn whenever a field holds a real position, so what the router will be
 /// given is visible before anyone presses Sail.
 fn draw_plan_pins(ctx: &Context, pins: &[crate::render::ui::PlanPin]) {
-    if pins.is_empty() {
-        return;
-    }
-    let painter = ctx.layer_painter(egui::LayerId::background());
+    let theme = crate::render::theme::current();
     for pin in pins {
-        let tip = egui::pos2(pin.screen[0], pin.screen[1]);
-        let theme = crate::render::theme::current();
-        let color = if pin.is_start { theme.green } else { theme.red };
-        let r = 7.0;
-        let head = egui::pos2(tip.x, tip.y - 14.0);
-        painter.add(egui::Shape::convex_polygon(
-            vec![
-                tip,
-                egui::pos2(head.x - r * 0.55, head.y + r * 0.4),
-                egui::pos2(head.x + r * 0.55, head.y + r * 0.4),
-            ],
-            color,
-            egui::Stroke::NONE,
-        ));
-        painter.circle(head, r, color, egui::Stroke::new(1.5_f32, theme.on_signal));
-        painter.circle_filled(head, 2.5, theme.on_signal);
+        draw_pin(ctx, pin.screen, if pin.is_start { theme.green } else { theme.red });
     }
+}
+
+fn draw_pin(ctx: &Context, at: [f32; 2], color: egui::Color32) {
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let tip = egui::pos2(at[0], at[1]);
+    let r = 7.0;
+    let head = egui::pos2(tip.x, tip.y - 14.0);
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            tip,
+            egui::pos2(head.x - r * 0.55, head.y + r * 0.4),
+            egui::pos2(head.x + r * 0.55, head.y + r * 0.4),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
+    let on_signal = crate::render::theme::current().on_signal;
+    painter.circle(head, r, color, egui::Stroke::new(1.5_f32, on_signal));
+    painter.circle_filled(head, 2.5, on_signal);
 }
 
 /// What the position fields accept, for their hover.
@@ -1070,6 +1085,7 @@ fn menu_bar(
     instruments: &mut crate::render::ui::InstrumentView,
     routes: &crate::render::ui::RoutesView,
     plan: &mut crate::render::ui::PlanView,
+    search: &mut crate::render::ui::SearchView,
     boat: &mut crate::render::ui::BoatView,
     display: &mut crate::render::ui::DisplayView,
     sheet: &crate::render::ui_weather::SheetView,
@@ -1080,6 +1096,13 @@ fn menu_bar(
 ) {
     egui::TopBottomPanel::top("menu").show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(search.open, "Search")
+                .on_hover_text("Find a marina, a harbour or a town by name")
+                .clicked()
+            {
+                search.open = !search.open;
+            }
             if ui
                 .selectable_label(plan.open, "Go to…")
                 .on_hover_text("Plan a passage: where from, where to, sail or motor")
@@ -1260,6 +1283,50 @@ fn goto_window(
     if changed && !weather.busy && weather.planned.is_none() {
         weather.status.clear();
     }
+}
+
+/// The Search window: type a name, pick the place, and the chart goes there
+/// with the same card a tap on it opens — "Sail here", "Motor here".
+fn search_window(ctx: &Context, search: &mut crate::render::ui::SearchView, actions: &mut Vec<UiAction>) {
+    let mut open = search.open;
+    Window::new("Search")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .constrain_to(ctx.available_rect())
+        .default_width(380.0)
+        .show_fitted(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut search.query)
+                        .hint_text("Marina, harbour, town, island…")
+                        .desired_width(260.0),
+                );
+                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let ready = !search.busy && !search.query.trim().is_empty();
+                if (ui.add_enabled(ready, egui::Button::new("Search")).clicked() || entered) && ready {
+                    actions.push(UiAction::PlaceSearch { query: search.query.clone() });
+                }
+            });
+            if search.busy {
+                ui.spinner();
+            }
+            if !search.status.is_empty() {
+                ui.add(egui::Label::new(&search.status).wrap());
+            }
+            ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (index, place) in search.results.iter().enumerate() {
+                    if ui.selectable_label(false, RichText::new(&place.name).strong()).clicked() {
+                        actions.push(UiAction::PlaceShow { index });
+                    }
+                    ui.indent(("place", index), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&place.about).small().weak()).wrap());
+                    });
+                }
+            });
+            ui.label(RichText::new("Places: © OpenStreetMap contributors").small().weak());
+        });
+    search.open = open;
 }
 
 /// When to leave: now, or an hour of today or the three days after. Further

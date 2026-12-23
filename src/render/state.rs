@@ -365,6 +365,8 @@ pub(crate) enum RouteNetEvent {
     /// An ORC certificate search finished.
     OrcResults(Vec<crate::nav::orc::OrcHit>),
     OrcFailed(String),
+    /// A search for a place by name finished.
+    PlacesFound(Result<Vec<crate::nav::places::Place>, String>),
     OrcProgress(String),
     /// A wind field for the overlay arrived.
     WindLoaded(Box<crate::nav::grib::GribForecast>),
@@ -653,6 +655,10 @@ pub struct RenderState {
     /// The world position the bubble is pinned to, so it tracks the object as
     /// the chart pans rather than sitting still on the glass.
     pick_anchor: Option<[f64; 2]>,
+    /// The place looked up by name that the card is about.
+    pick_name: Option<String>,
+    /// The last place planned to by name, and the position it stands for.
+    named_place: Option<(String, String)>,
     /// The route as it was before each edit made on the chart, newest
     /// last: what Undo steps back through.
     /// The interface size in force this frame ([`crate::render::ui::UiSize::factor`]).
@@ -1691,6 +1697,8 @@ impl RenderState {
             replanning: false,
             replanned_at: None,
             pick_anchor: None,
+            pick_name: None,
+            named_place: None,
             ui_zoom: 1.0,
             route_undo: Vec::new(),
             route_drag: None,
@@ -3251,6 +3259,7 @@ impl RenderState {
                     no_charts: self.catalog.as_ref().is_none_or(|c| c.charts.is_empty()),
                     pick_anchor: anchor,
                     pick_geo,
+                    pick_name: self.pick_name.as_deref(),
                     pick_from_boat,
                     pick_id: self.pick_shown,
                     own_ship,
@@ -3556,11 +3565,19 @@ impl RenderState {
                 crate::render::ui::UiAction::PlanTo { lat, lon, sail } => {
                     let to = crate::geo::format_latlon(lat, lon);
                     let from = self.ui.as_ref().map(|u| u.plan.from.clone()).unwrap_or_default();
+                    self.named_place = self.pick_name.clone().map(|name| (to.clone(), name));
                     if let Some(ref mut ui) = self.ui {
                         ui.plan.to = to.clone();
                     }
                     self.dismiss_pick();
                     self.plan_passage(&from, &to, sail);
+                }
+                crate::render::ui::UiAction::PlaceSearch { query } => self.spawn_place_search(query),
+                crate::render::ui::UiAction::PlaceShow { index } => {
+                    let place = self.ui.as_ref().and_then(|u| u.search.results.get(index)).cloned();
+                    if let Some(place) = place {
+                        self.show_place(place);
+                    }
                 }
                 crate::render::ui::UiAction::RouteAddPoint { lat, lon } => {
                     if self.ui.as_ref().and_then(|u| u.routes.editing).is_none() {
@@ -5236,11 +5253,6 @@ impl RenderState {
         }
     }
 
-    /// Is the pointer over the interface rather than the chart?
-    pub fn ui_pointer_over(&self) -> bool {
-        self.ui.as_ref().is_some_and(|u| u.pointer_over_ui())
-    }
-
     /// Is this physical-pixel position covered by the interface? For touch,
     /// where there is no hovering pointer to ask about.
     pub fn ui_covers(&self, x: f32, y: f32) -> bool {
@@ -5332,6 +5344,12 @@ impl RenderState {
         if self.route_edit_append(x, y) {
             return;
         }
+        self.pick_name = None;
+        self.ask_chart(x, y);
+    }
+
+    /// What is charted at a position; the answer opens the card.
+    fn ask_chart(&mut self, x: f64, y: f64) {
         // A fingertip is about 9 mm across; a mouse pointer is exact. Sizing
         // the tolerance in millimetres rather than pixels makes the same tap
         // work on a plotter's touchscreen and on a desktop, at any density.
@@ -5391,6 +5409,7 @@ impl RenderState {
         // Also drops any answer still in flight, or a query the user cancelled
         // would re-open the bubble when it landed.
         self.pick_pending = None;
+        self.pick_name = None;
         if self.pick_anchor.is_some() {
             self.pick_anchor = None;
             self.pick_objects.clear();
@@ -7504,6 +7523,43 @@ impl RenderState {
         (x >= -20.0 && y >= -20.0 && x <= w + 20.0 && y <= h + 20.0).then_some([x, y])
     }
 
+    /// Look a place up by name on a worker thread. A position typed instead
+    /// of a name needs no looking up.
+    fn spawn_place_search(&mut self, query: String) {
+        if let Some(at) = crate::geo::parse_latlon(&query) {
+            let name = crate::geo::format_latlon(at.lat, at.lon);
+            self.show_place(crate::nav::places::Place { name, about: String::new(), at });
+            return;
+        }
+        let Some(ref mut ui) = self.ui else { return };
+        ui.search.busy = true;
+        ui.search.status.clear();
+        ui.search.results.clear();
+        let (lat, lon) =
+            crate::render::projection::Projection::to_wgs84(self.camera.position.x, self.camera.position.y);
+        let tx = self.route_net_sender();
+        std::thread::spawn(move || {
+            let _done = JobGuard(tx.clone());
+            let found = crate::nav::places::search(&query, crate::geo::LatLon::new(lat, lon));
+            let _ = tx.send(RouteNetEvent::PlacesFound(found));
+        });
+    }
+
+    /// Bring the chart to a place, close enough to see the harbour, and open
+    /// the card a tap on it would.
+    fn show_place(&mut self, place: crate::nav::places::Place) {
+        const METRES_PER_PIXEL: f32 = 8.0;
+        let (x, y) = crate::render::projection::Projection::to_mercator(place.at.lat, place.at.lon);
+        self.release_follow();
+        self.camera.position = glam::DVec2::new(x, y);
+        self.camera.zoom = METRES_PER_PIXEL.min(self.camera.max_zoom);
+        if let Some(ref mut ui) = self.ui {
+            ui.search.open = false;
+        }
+        self.pick_name = Some(place.name);
+        self.ask_chart(x, y);
+    }
+
     /// Search ORC certificates on a worker thread; results drain back into
     /// the boat window.
     fn spawn_orc_search(&mut self, query: String, country: String) {
@@ -7596,12 +7652,13 @@ impl RenderState {
         };
         match (start, finish) {
             (Some(a), Some(b)) => {
-                let name = format!(
-                    "{} {} to {}",
-                    if sail { "Sail" } else { "Motor" },
-                    crate::nav::pointfx::place_label(a.lat, a.lon),
-                    crate::nav::pointfx::place_label(b.lat, b.lon),
-                );
+                let verb = if sail { "Sail" } else { "Motor" };
+                let start = crate::nav::pointfx::place_label(a.lat, a.lon);
+                let name = match self.named_place.as_ref().filter(|(at, _)| at == to) {
+                    Some((_, place)) if from.trim().is_empty() => format!("{verb} to {place}"),
+                    Some((_, place)) => format!("{verb} {start} to {place}"),
+                    None => format!("{verb} {start} to {}", crate::nav::pointfx::place_label(b.lat, b.lon)),
+                };
                 if sail {
                     self.spawn_wx_plan(a, b, name, false);
                 } else {
@@ -8138,6 +8195,7 @@ impl RenderState {
                         if let Some(ref mut ui) = self.ui {
                             ui.routes.net_busy = false;
                             ui.wind.busy = false;
+                            ui.search.busy = false;
                             if ui.weather.busy {
                                 ui.weather.busy = false;
                                 ui.weather.status = "the planner stopped unexpectedly".into();
@@ -8169,6 +8227,18 @@ impl RenderState {
                             format!("{} boat(s) found", hits.len())
                         };
                         ui.boat.results = hits;
+                    }
+                }
+                RouteNetEvent::PlacesFound(found) => {
+                    if let Some(ref mut ui) = self.ui {
+                        ui.search.busy = false;
+                        match found {
+                            Ok(places) if places.is_empty() => {
+                                ui.search.status = "Nothing found by that name".into();
+                            }
+                            Ok(places) => ui.search.results = places,
+                            Err(e) => ui.search.status = e,
+                        }
                     }
                 }
                 RouteNetEvent::CableWay(offer) => {
