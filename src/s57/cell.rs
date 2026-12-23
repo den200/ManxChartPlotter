@@ -689,6 +689,30 @@ mod tests {
         }
     }
 
+    /// An update for another edition, or one the cell already holds, changes
+    /// nothing (S-57 Appendix B.1, 5.7: updates apply to one edition, in
+    /// order).
+    #[test]
+    fn an_update_that_is_not_the_next_one_is_left_out() {
+        let mut cell = Cell::parse_base(&fixture("000")).unwrap();
+        let mut other = fixture("001");
+        let edition = format!("US4MA1BD.001\x1f{}\x1f", cell.dataset.edition).into_bytes();
+        let at = other.windows(edition.len()).position(|w| w == edition).expect("name and edition") + 13;
+        other[at] += 1;
+        cell.apply_update(&other).unwrap();
+        assert_eq!((cell.updates_applied, cell.dataset.update), (0, 0));
+
+        for n in ["001", "002"] {
+            cell.apply_update(&fixture(n)).unwrap();
+        }
+        let before: Vec<_> = cell.live_features().map(|f| f.rcid).collect();
+        for n in ["001", "002"] {
+            cell.apply_update(&fixture(n)).unwrap();
+        }
+        assert_eq!((cell.updates_applied, cell.dataset.update), (2, 2));
+        assert_eq!(cell.live_features().map(|f| f.rcid).collect::<Vec<_>>(), before);
+    }
+
     /// S-57 Appendix B.1, "Dataset cancellation": an update whose EDTN is 0
     /// withdraws the cell, which must not go on being shown as current.
     #[test]

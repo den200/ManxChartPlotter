@@ -7053,8 +7053,12 @@ impl RenderState {
     /// is discarded — pressing New route and changing your mind should not
     /// leave "Route 3 · 0 legs" behind to be cleaned up by hand.
     fn finish_route_edit(&mut self) {
+        if let Some(ref mut ui) = self.ui {
+            ui.routes.status.clear();
+        }
         // A mark still held is put down where it is, and saved.
         self.route_drag_end();
+        let mut status = self.ui.as_ref().map(|u| u.routes.status.clone()).unwrap_or_default();
         if let Some(ref mut ui) = self.ui {
             ui.routes.undo = None;
             ui.routes.selected = None;
@@ -7068,7 +7072,6 @@ impl RenderState {
             .as_ref()
             .and_then(|s| s.route(id))
             .is_some_and(|r| r.waypoints.is_empty());
-        let mut status = String::new();
         if empty {
             if self.ui.as_ref().and_then(|u| u.routes.active) == Some(id) {
                 self.deactivate_route();

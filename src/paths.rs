@@ -190,16 +190,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_move_that_fails_keeps_using_the_old_folder() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("locked");
         std::fs::create_dir_all(base.join(OLD)).unwrap();
         std::fs::write(base.join(OLD).join("logbook.json"), "[1]").unwrap();
-        // A base folder nobody may write in: the rename is refused.
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A dead link under the new name: a folder cannot be renamed over it,
+        // whoever asks (a read-only folder does not stop root).
+        std::os::unix::fs::symlink(tmp.path().join("gone"), base.join(APP)).unwrap();
 
         let dir = under(base.clone());
-        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         assert_eq!(dir, base.join(OLD));
         assert_eq!(std::fs::read_to_string(dir.join("logbook.json")).unwrap(), "[1]");
@@ -213,7 +212,7 @@ mod tests {
     /// created, read or written under the user's folders.
     #[test]
     fn a_remembered_path_follows_the_rename() {
-        let Some(config) = dirs::config_dir() else { return };
+        let config = dirs::config_dir().expect("a home folder");
         let rest = format!("routes/no-such-route-{}.gpx", std::process::id());
         assert_eq!(moved(&config.join(OLD).join(&rest)), config.join(APP).join(&rest));
 

@@ -60,7 +60,14 @@ impl Coverage {
     pub fn new(triangles: Vec<[[f64; 2]; 3]>) -> Self {
         let key = |p: [f64; 2]| p.map(|v| (v * 100.0).round() as i64);
         let mut edges = std::collections::HashMap::<_, (u32, [[f64; 2]; 2])>::new();
+        let mut seen = std::collections::HashSet::new();
         for t in &triangles {
+            // The same area stated twice still ends where it ends.
+            let mut corners = t.map(key);
+            corners.sort();
+            if !seen.insert(corners) {
+                continue;
+            }
             for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
                 let (ka, kb) = (key(a), key(b));
                 edges.entry((ka.min(kb), ka.max(kb))).or_insert((0, [a, b])).0 += 1;
@@ -75,9 +82,14 @@ impl Coverage {
         Self { triangles, rim, min, max }
     }
 
+    /// Is `p` inside, or as good as: neighbours whose limits were rounded
+    /// apart leave a slit between them that is nobody's water.
     fn holds(&self, p: [f64; 2]) -> bool {
-        (0..2).all(|i| (self.min[i]..=self.max[i]).contains(&p[i]))
-            && self.triangles.iter().any(|t| point_in_triangle(p, *t))
+        const SLIT_M: f64 = 1.5;
+        (0..2).all(|i| (self.min[i] - SLIT_M..=self.max[i] + SLIT_M).contains(&p[i]))
+            && [[0.0, 0.0], [SLIT_M, 0.0], [-SLIT_M, 0.0], [0.0, SLIT_M], [0.0, -SLIT_M]].iter().any(|d| {
+                self.triangles.iter().any(|t| point_in_triangle([p[0] + d[0], p[1] + d[1]], *t))
+            })
     }
 }
 
@@ -1799,6 +1811,22 @@ mod tests {
     fn block(grid: &mut Grid, x0: f64, y0: f64, x1: f64, y1: f64) {
         grid.stamp_triangle([[x0, y0], [x1, y0], [x1, y1]], true);
         grid.stamp_triangle([[x0, y0], [x1, y1], [x0, y1]], true);
+    }
+
+    /// A leg exactly through the corner where four cells meet touches all
+    /// four: two walls that meet at a corner leave no way between them.
+    #[test]
+    fn a_leg_through_a_corner_touches_both_cells_beside_it() {
+        for (from, to) in [([0.5, 0.5], [1.5, 1.5]), ([1.5, 0.5], [0.5, 1.5])] {
+            for shut in [None, Some((0, 0)), Some((1, 0)), Some((0, 1)), Some((1, 1))] {
+                let mut hit = false;
+                traverse([0.0, 0.0], 1.0, from, to, |x, y| {
+                    hit |= Some((x, y)) == shut;
+                    !hit
+                });
+                assert_eq!(hit, shut.is_some(), "{from:?} to {to:?}, {shut:?} shut");
+            }
+        }
     }
 
     /// The harbour the old router could not leave: a basin with a 150 m

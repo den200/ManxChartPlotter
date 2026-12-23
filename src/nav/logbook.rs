@@ -881,6 +881,9 @@ mod tests {
         // Past the flush interval: another write is tried, and fails.
         assert!(r.offer(sample(later, 57.0002, 10.0, 5.0, 90.0), t0 + Duration::from_secs(720)));
         assert_eq!(r.today.iter().map(|s| s.t).collect::<Vec<_>>(), vec![after, later]);
+        // A clock set back does not send the log backwards.
+        assert!(!r.offer(sample(later - 60, 57.0003, 10.0, 5.0, 90.0), t0 + Duration::from_secs(780)));
+        assert_eq!(r.today.len(), 2);
         assert!(r.trouble.is_some(), "and the crew can be told");
 
         std::fs::remove_file(&blocker).unwrap();

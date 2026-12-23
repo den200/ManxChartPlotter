@@ -339,6 +339,18 @@ mod tests {
         assert_eq!(g.to_name, "c");
     }
 
+    /// The follower never steers by a route it was not started on.
+    #[test]
+    fn another_route_gives_no_guidance() {
+        let (route, set) = north_leg();
+        let mut follow = Following::start(&route, FollowConfig::default()).unwrap();
+        let mut other = route.clone();
+        other.id = uuid::Uuid::new_v4();
+        let at = LatLon::new(56.5, 11.0);
+        assert!(follow.update(&other, &set, at, None, None).is_none());
+        assert!(follow.update(&route, &set, at, None, None).is_some());
+    }
+
     /// A 30 nm leg due east along 56°N. The rhumb line is the parallel
     /// itself; the great circle bulges north of it by d²·tan φ / 8R at the
     /// middle — 55 560² × tan 56° / (8 × 6 371 009) = 90 m. A boat on the

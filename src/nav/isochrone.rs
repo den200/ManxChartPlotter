@@ -859,35 +859,6 @@ fn circle_span(a: [f64; 2], b: [f64; 2], c: [f64; 2], radius: f64) -> Option<(f6
     Some((f1.max(0.0), f2.min(1.0)))
 }
 
-/// M6's DoD in one function: try several departures, keep the best arrival.
-/// A tidal gate that shuts the direct water makes "leave later, arrive
-/// earlier" a real phenomenon, and this is how the engine finds it.
-pub fn best_departure(
-    input: &IsochroneInput<'_>,
-    departures_ms: &[i64],
-) -> Option<(i64, Isoroute)> {
-    let mut best: Option<(i64, Isoroute)> = None;
-    for &depart in departures_ms {
-        let candidate = IsochroneInput {
-            depart_ms: depart,
-            ..*input
-        };
-        match solve(&candidate) {
-            Ok(route) => {
-                if best
-                    .as_ref()
-                    .map(|(_, b)| route.arrival_ms < b.arrival_ms)
-                    .unwrap_or(true)
-                {
-                    best = Some((depart, route));
-                }
-            }
-            Err(_) => continue,
-        }
-    }
-    best
-}
-
 /// The analytic final approach from a node: the cheapest of the straight
 /// heading and (inside a no-go cone) the two-leg VMG wedge — now with the
 /// water's own movement folded in exactly.
@@ -1825,7 +1796,11 @@ mod tests {
         // The scan finds a departure that carries the tide.
         let departures: Vec<i64> = (0..8).map(|h| h * 1_800_000).collect(); // every 30 min
         let (depart, route) =
-            best_departure(&input, &departures).expect("some departure works");
+            departures
+                .iter()
+                .filter_map(|&d| Some((d, solve(&IsochroneInput { depart_ms: d, ..input }).ok()?)))
+                .min_by_key(|(_, r)| r.arrival_ms)
+                .expect("some departure works");
         assert!(
             depart >= 2 * 3_600_000,
             "departure must wait for the window, got {} min",
@@ -3031,39 +3006,6 @@ twa/tws\t6\t20
         // no more than that one.
         let r = run(wind(), START, mark(START, 0.0, 2.0), &config(), 600).expect("a short beat");
         assert_eq!(r.raw_tack_changes, 1);
-    }
-
-    /// Wind that is fresh only for a few minutes: strong from 0.1 h to
-    /// 0.15 h, light either side.
-    struct BriefFreshening;
-
-    impl WindField for BriefFreshening {
-        fn wind(&self, _pos: [f64; 2], t: i64) -> (Bam, f64) {
-            (deg_to_bam(0.0), if (360_000..540_000).contains(&t) { 20.0 } else { 6.0 })
-        }
-    }
-
-    /// best_departure keeps the departure with the earliest *arrival* —
-    /// whichever order the departures come in, and even when leaving later
-    /// is what arrives first.
-    #[test]
-    fn the_best_departure_is_the_earliest_arrival_not_the_first_that_works() {
-        let p = polar();
-        let cfg = config();
-        let input = open_water(&p, &BriefFreshening, &cfg, mark(START, 90.0, 2.5), 300);
-        let departures = [0i64, 360_000, 3_600_000];
-        let arrivals: Vec<i64> = departures
-            .iter()
-            .map(|&d| solve(&IsochroneInput { depart_ms: d, ..input }).expect("a beam reach").arrival_ms)
-            .collect();
-        let (best_i, _) = arrivals.iter().enumerate().min_by_key(|(_, a)| **a).unwrap();
-        assert_eq!(best_i, 1, "fixture: leaving at 0.1 h must arrive first ({arrivals:?})");
-        let (depart, route) = best_departure(&input, &departures).expect("all three sail");
-        assert_eq!(depart, departures[best_i]);
-        assert_eq!(route.arrival_ms, arrivals[best_i]);
-        // The order offered does not matter.
-        let reversed = [3_600_000i64, 360_000, 0];
-        assert_eq!(best_departure(&input, &reversed).unwrap().0, 360_000);
     }
 
 

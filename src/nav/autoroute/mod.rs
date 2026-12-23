@@ -1155,6 +1155,21 @@ mod tests {
             self.area("M_COVR", &[("CATCOV", AttributeValue::Integer(1))], r)
         }
 
+        /// A rock awash.
+        fn rock(mut self, p: [f64; 2]) -> Self {
+            let (x, y) = Projection::to_wgs84(p[0], p[1]);
+            let mut f = feature("UWTROC", &[("VALSOU", AttributeValue::Float(0.0))]);
+            f.feature_type = FeatureType::Point;
+            f.point_geometry = Some(crate::senc::PointGeometry { x, y });
+            self.features.push(f);
+            self
+        }
+
+        fn sounding(mut self, p: [f64; 2], depth: f32) -> Self {
+            self.features.push(soundings(&[(p, depth)]));
+            self
+        }
+
         fn land(self, r: [f64; 4]) -> Self {
             self.area("LNDARE", &[], r)
         }
@@ -1476,6 +1491,20 @@ mod tests {
         shut("one gate", locked_sea(&[(10_000.0, 4)], same), &s);
         shut("a sluice", locked_sea(&[(9_730.0, 6), (10_270.0, 6)], same), &s);
         shut("a wall in the chamber", locked_sea(&lock, |s| s.line("SLCONS", &[], &across(10_000.0))), &s);
+        shut("a rock in the chamber", locked_sea(&lock, |s| s.rock(at(10_000.0, 0.0))), &s);
+        shut("a shallow sounding in the chamber", locked_sea(&lock, |s| s.sounding(at(10_000.0, 0.0), 1.0)), &s);
+        let deep = locked_sea(&lock, |s| s.sounding(at(10_000.0, 0.0), 9.0));
+        assert!(corridor(&[deep.source()], a, b, &s, 0.35).is_ok(), "a deep sounding");
+        // The longest sea locks are 500 m; two gates further apart than 600
+        // are not one chamber.
+        let gates = |first: f64| {
+            let r = |x0, y0, x1, y1| rect(at(x0, y0), at(x1, y1));
+            locked_sea(&[(first, 4), lock[1]], |s| {
+                s.land(r(8_950.0, -30_000.0, 9_500.0, -36.5)).land(r(8_950.0, 36.5, 9_500.0, 30_000.0))
+            })
+        };
+        assert!(corridor(&[gates(9_300.0).source()], a, b, &s, 0.35).is_ok(), "556 m apart");
+        shut("gates 728 m apart", gates(9_000.0), &s);
         shut("a barrage before it", locked_sea(&[lock[0], lock[1], (9_600.0, 2)], same), &s);
         let shallow = [("DRVAL1", AttributeValue::Float(1.0))];
         shut("a shallow chamber", locked_sea(&lock, |s| s.area("DEPARE", &shallow, box_of(9_730.0, 10_270.0))), &s);
@@ -2311,7 +2340,9 @@ mod tests {
         let rock = at(x - 4.0, 0.0);
         let shoal = [("DRVAL1", AttributeValue::Float(1.0))];
         for (west_scale, east_scale) in [(50_000, 50_000), (50_000, 12_000), (12_000, 50_000)] {
+            // Its coverage stated twice, as some charts do.
             let a = Sea::new()
+                .covered(west)
                 .covered(west)
                 .area("OBSTRN", &[], rect([rock[0] - 1.0, rock[1] - 1.0], [rock[0] + 1.0, rock[1] + 1.0]))
                 .scale(west_scale)
@@ -2325,6 +2356,27 @@ mod tests {
                 for d in [-200.0, -30.0, 0.0, 30.0, 200.0] {
                     assert!(!blocked(at(x + d, 1_500.0)), "deep water {d} m from the edge, scales {west_scale} and {east_scale}");
                 }
+            }
+        }
+    }
+
+    /// Two harbour charts whose edges were rounded a metre apart, over an
+    /// overview with a shoal there: the slit is no wall, wherever the cells
+    /// fall.
+    #[test]
+    fn a_slit_between_two_charts_is_no_wall() {
+        let whole = rect(at(-6_000.0, -4_000.0), at(6_000.0, 4_000.0));
+        let shoal = [("DRVAL1", AttributeValue::Float(1.0))];
+        let under = Sea::new().covered(whole).area("DEPARE", &shoal, whole).scale(350_000).chart(whole);
+        for i in 0..40 {
+            let x = i as f64 * safety().grid_res_m / 40.0;
+            let (west, east) = (rect(at(-6_000.0, -4_000.0), at(x, 4_000.0)), rect(at(x + 1.0, -4_000.0), at(6_000.0, 4_000.0)));
+            let a = Sea::new().covered(west).scale(12_000).chart(west);
+            let b = Sea::new().covered(east).scale(12_000).chart(east);
+            let g = build_hazard_grid(&[under.source(), a.source(), b.source()], whole_min(whole), whole_max(whole), &safety(), 1.0);
+            for d in -3..=3 {
+                let (cx, cy) = g.cell_of(at(x + d as f64 * safety().grid_res_m, 1_500.0)).unwrap();
+                assert!(!g.is_blocked(cx, cy), "edge at {x} m, {d} cells from it");
             }
         }
     }

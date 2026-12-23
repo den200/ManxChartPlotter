@@ -414,26 +414,26 @@ fn check_against_models(
     let water = water_of(c, &pts, planned.route.legs.iter().map(motored));
     let mut arrivals: Vec<(i64, &str)> = Vec::new();
     let mut over: Vec<String> = Vec::new();
+    let mut short = 0;
     for (name, wind) in members {
         let Some((_, last)) = wind.valid_span() else { continue };
         // The sea is the same for all of them, and was looked at already.
         match retime(job, wind, &pts, &water, false) {
             // One that ends before the passage does has no say in when it
             // ends, only in the weather until then.
-            Ok(_) if last < planned.arrival.timestamp_millis() => {}
-            Err(WxError::OverLimit { time_ms, .. }) if time_ms > last => {}
+            Ok(_) if last < planned.arrival.timestamp_millis() => short += 1,
+            Err(WxError::OverLimit { time_ms, .. }) if time_ms > last => short += 1,
             Ok(t) => arrivals.push((t, name)),
             Err(e) => over.extend(over_limit(&e).map(|why| format!("{name}: {why}"))),
         }
     }
-    let asked = arrivals.len() + over.len();
     if !over.is_empty() {
         planned.warnings.insert(
             0,
-            format!("{} OF {asked} WEATHER MODELS GO OVER YOUR LIMITS — {}", over.len(), over.join("; ")),
+            format!("{} OF {} WEATHER MODELS GO OVER YOUR LIMITS — {}", over.len(), arrivals.len() + short + over.len(), over.join("; ")),
         );
     }
-    if asked < 2 {
+    if arrivals.len() + over.len() < 2 {
         return;
     }
     let (Some(first), Some(last)) = (arrivals.iter().min(), arrivals.iter().max()) else { return };
@@ -2213,6 +2213,8 @@ mod tests {
         assert_eq!(gusty.agreement, None);
 
         let short = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(12.0, 33.5, 2))]);
+        let rest = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 2)), (gfs, steady(12.0, 33.5, 24))]);
+        assert!(rest.warnings[0].starts_with("1 OF 3 WEATHER MODELS"), "{:?}", rest.warnings);
         assert!(short.warnings[0].starts_with("1 OF 3 WEATHER MODELS GO OVER YOUR LIMITS — GFS: gusts 34 kn"), "{:?}", short.warnings);
     }
 
@@ -2221,6 +2223,16 @@ mod tests {
         // Rounded up: 0.41 m short is half a metre, 0.4 is 0.4.
         assert_eq!(up_to_dm(0.41), 0.5);
         assert_eq!(up_to_dm(0.4), 0.4);
+        // Each names what it is about, and only that.
+        let at = (LatLon::new(55.0, 11.0), 0);
+        let shift = |lower_m, higher_m| Shift { lower_m, lowest_at: at, higher_m, highest_at: at };
+        let low = shallow_warning(&shift(0.41, 0.0));
+        assert!(low.contains("may be 0.5 m lower than charted") && !low.contains("bridges 0"), "{low}");
+        let high = shallow_warning(&shift(0.0, 0.72));
+        assert!(high.contains("bridges 0.8 m lower") && !high.contains("than charted"), "{high}");
+        let note = water_note(&shift(0.41, 0.72), true);
+        assert!(note.contains("0.5 m less water") && note.contains("0.8 m less height") && note.contains("first week"), "{note}");
+        assert!(!water_note(&shift(0.41, 0.0), false).contains("height"));
         // Half a day of sailing at 4 kn for 48 NM, and a day's wait more.
         let (a, b) = (LatLon::new(55.0, 11.0), LatLon::new(55.8, 11.0));
         let sailing = hours_for(a, b, 4.0, 0);

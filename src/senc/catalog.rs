@@ -841,12 +841,14 @@ mod tests {
             let at = update.windows(name.len()).position(|w| w == name).unwrap() + name.len();
             update[at..].iter_mut().take_while(|b| **b != 0x1f).for_each(|b| *b = b'0');
             std::fs::write(dir.path().join(cancelled).join("US4MA1BD.001"), update).unwrap();
+            // Another cell, so that there is a catalogue to look at.
+            std::fs::copy(from.with_file_name("s57-harbour").join("US5BOSBE.000"), dir.path().join("US5BOSBE.000")).unwrap();
             let cache = tempfile::tempdir().unwrap();
             let mut decryptor = CachedDecryptor::s57_only_in(cache.path().to_path_buf());
-            if let Ok(catalog) = ChartCatalog::from_directory(dir.path(), &KeyStore::new(), &mut decryptor) {
-                assert_eq!(catalog.charts.len(), 0);
-                assert_eq!(catalog.withdrawn, ["US4MA1BD"]);
-            }
+            let catalog = ChartCatalog::from_directory(dir.path(), &KeyStore::new(), &mut decryptor).unwrap();
+            let used: Vec<_> = catalog.charts.iter().map(|c| c.path.clone()).collect();
+            assert_eq!(used, [dir.path().join("US5BOSBE.000")]);
+            assert_eq!(catalog.withdrawn, ["US4MA1BD"]);
         }
     }
 

@@ -217,8 +217,11 @@ fn forecasts() {
     });
 }
 
-fn files() {
-    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+fn text(b: Vec<u8>) -> String {
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+fn gpx() {
     let gpx = br#"<?xml version="1.0"?><gpx version="1.1" creator="x"><wpt lat="55.1" lon="12.2"><name>A &amp; B</name></wpt><rte><name>R</name><rtept lat="55.1" lon="12.2"><name>1</name></rtept><rtept lat="55.2" lon="12.4"><time>2026-10-19T06:00:00Z</time></rtept></rte><trk><trkseg><trkpt lat="1" lon="2"/></trkseg></trk></gpx>"#;
     batter("a GPX file", gpx, cases(500), |b| {
         let folder = tempfile::tempdir().unwrap();
@@ -232,6 +235,9 @@ fn files() {
         let (again, problems) = crate::nav::store::RouteStore::open(folder.path().join("routes")).unwrap();
         assert_eq!(again.routes().count(), kept, "routes after a restart ({problems:?})");
     });
+}
+
+fn polar() {
     batter("a polar", crate::nav::wxroute::DEFAULT_POLAR.as_bytes(), cases(300), |b| {
         if let Ok(p) = crate::nav::polar::Polar::parse(&text(b)) {
             for (twa, tws) in [(0.0, 0.0), (45.0, 12.0), (180.0, 99.0), (90.0, 5.5)] {
@@ -242,15 +248,24 @@ fn files() {
             }
         }
     });
+}
+
+fn orc() {
     batter("an ORC list", &fixture("orc-shogun50.json"), cases(300), |b| {
         for hit in crate::nav::orc::parse_and_filter(&text(b), "") {
             let _ = crate::nav::polar::Polar::parse(&hit.pol);
         }
     });
+}
+
+fn key_list() {
     let keys = br#"<keyList><Chart><FileName>OC-45-A</FileName><RInstallKey>AB</RInstallKey></Chart></keyList>"#;
     batter("a key list", keys, cases(300), |b| {
         let _ = crate::decrypt::keys::parse_keylist(&text(b), Path::new("k.xml"));
     });
+}
+
+fn logbook() {
     let samples: Vec<crate::nav::logbook::Sample> = (0..50)
         .map(|i| {
             let mut s = crate::nav::logbook::Sample::new(1_760_000_000 + i * 10);
@@ -353,4 +368,4 @@ macro_rules! each {
         }
     };
 }
-each!(s57_cell s57_update senc forecasts files settings answers boat_data);
+each!(s57_cell s57_update senc forecasts gpx polar orc key_list logbook settings answers boat_data);

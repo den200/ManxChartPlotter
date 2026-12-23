@@ -13,7 +13,7 @@ pub mod symbol_lookup;
 
 pub use reader::{SencReader, SencError};
 pub use records::{RecordType, SencHeader, CellExtent, ObjectClass, s57_code_to_acronym, s57_acronym_to_code};
-pub use geometry::{TriPrim, TriPrimType, AreaGeometry, LineGeometry, EdgeRef, EdgeTable, BBox, BBoxTileRelation};
+pub use geometry::{TriPrim, TriPrimType, AreaGeometry, LineGeometry, EdgeRef, EdgeTable, BBox, BBoxTileRelation, PointGeometry};
 pub mod s57_names;
 pub use features::{s57_attribute_name, AttributeValue, Attributes, Feature, FeatureType, ChartData};
 pub use catalog::{find_s57_cells, find_s57_cells_within, ChartCatalog, ChartInfo, CatalogError};
