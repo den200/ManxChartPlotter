@@ -203,7 +203,13 @@ impl Target {
     /// position carried forward along its course for as long as that
     /// report is old. A 15-knot ship is a mile from a four-minute-old
     /// position, and the closest approach must be reckoned from where she
-    /// is, not from where she was.
+    /// is, not from where she was. The chart draws her there too, so that
+    /// symbol, range and alarm agree. OpenCPN reckons its closest approach
+    /// from the same place, and draws it as a second symbol if asked.
+    ///
+    /// A lost target is not carried: IMO's lost target is "the last valid
+    /// position" (MSC.192(79)), and past [`LOST_AFTER`] a course held that
+    /// long is a guess.
     ///
     /// A target that gives no course or no speed is taken as stopped — an
     /// anchored ship is still something to hit — and one that has not moved
@@ -215,9 +221,19 @@ impl Target {
             (Some(course), Some(speed)) if speed.is_finite() && course.is_finite() => (course, speed.max(0.0)),
             _ => (0.0, 0.0),
         };
-        let age = self.silent_for().min(LOST_AFTER).as_secs_f64();
-        let at = if speed > 0.0 { crate::geo::advance(at, course, speed * age) } else { at };
-        Some(crate::geo::Motion { at, course, speed })
+        let reported = crate::geo::Motion { at, course, speed };
+        if self.is_lost() || crate::geo::still_if_slow(reported).speed == 0.0 {
+            return Some(reported);
+        }
+        let run = speed * self.silent_for().as_secs_f64();
+        Some(crate::geo::Motion { at: crate::geo::advance(at, course, run), ..reported })
+    }
+
+    /// Whether [`motion_now`](Self::motion_now) has moved her from where she
+    /// said she was.
+    pub fn carried(&self) -> bool {
+        let said = self.position().map(|(lat, lon)| crate::geo::LatLon::new(lat, lon));
+        self.motion_now().map(|m| m.at) != said
     }
 
     /// Under way, as opposed to moored, anchored or aground.
@@ -498,6 +514,24 @@ mod tests {
         assert!((run - 1852.0).abs() < 10.0, "{run} m");
         assert!((bearing.to_degrees() - 90.0).abs() < 0.1, "{}", bearing.to_degrees());
         assert!((m.speed - fifteen_kn).abs() < 1e-9);
+    }
+
+    /// Under half a knot is the GPS wandering: a boat at anchor is not
+    /// carried off along it.
+    #[test]
+    fn a_boat_swinging_at_anchor_stays_where_she_is() {
+        let of = |speed: f64| {
+            let mut fleet = Fleet::default();
+            let heard = Instant::now() - Duration::from_secs(180);
+            let values = format!(
+                r#"{POSITION},{{"path":"navigation.courseOverGroundTrue","value":1.0}},{{"path":"navigation.speedOverGround","value":{speed}}}"#
+            );
+            fleet.apply_at(&stamped(Some(SHIP), "2026-07-27T11:00:00Z", &values), heard, here());
+            let carried = fleet.targets().next().unwrap().carried();
+            carried
+        };
+        assert!(!of(0.2));
+        assert!(of(0.3));
     }
 
     /// An anchored ship that reports no course is still there to be hit:

@@ -20,7 +20,7 @@
 use geographiclib_rs::{DirectGeodesic, Geodesic, InverseGeodesic};
 
 /// A position, in the units Signal K and GPS both use.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LatLon {
     pub lat: f64,
     pub lon: f64,

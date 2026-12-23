@@ -34,6 +34,7 @@ pub mod places;
 pub mod pointfx;
 pub mod polar;
 pub mod sun;
+pub mod watch;
 pub mod water;
 pub mod wxroute;
 pub mod model;

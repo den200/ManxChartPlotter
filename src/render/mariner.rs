@@ -134,7 +134,8 @@ pub fn instances(
     }
 
     for target in fleet.targets() {
-        let Some((lat, lon)) = target.position() else {
+        // Where she is by now, not where she was at her last report.
+        let Some(crate::geo::LatLon { lat, lon }) = target.motion_now().map(|m| m.at) else {
             continue;
         };
         let heading = target.heading();
@@ -285,6 +286,37 @@ mod tests {
         );
         // Nothing drifts sideways on a due-north course.
         assert!((out[2].position[0] - out[0].position[0]).abs() < 0.5);
+    }
+
+    /// A 15-knot ship last heard four minutes ago is a mile further on, and
+    /// is drawn there; heard ten minutes ago she is lost, and stays where
+    /// she last said she was (IMO MSC.192(79), "lost AIS target").
+    #[test]
+    fn a_target_is_drawn_where_she_is_by_now() {
+        let drawn = |minutes: u64| {
+            let mut fleet = Fleet::default();
+            let delta = crate::signalk::delta::parse(
+                r#"{"context":"vessels.urn:mrn:imo:mmsi:1","updates":[{"values":[
+                    {"path":"navigation.position","value":{"latitude":56.0,"longitude":11.0}},
+                    {"path":"navigation.courseOverGroundTrue","value":0.0},
+                    {"path":"navigation.speedOverGround","value":7.7166667}]}]}"#,
+            )
+            .unwrap();
+            let heard = std::time::Instant::now() - std::time::Duration::from_secs(60 * minutes);
+            fleet.apply_at(&delta, heard, chrono::Utc::now());
+            instances(&fleet, &symbols(), false, [0.0, 0.0])
+        };
+        // One nautical mile north is one minute of latitude.
+        let mile_on = drawn(4);
+        assert!((mile_on[0].position[1] - world(56.0 + 1.0 / 60.0, 11.0, [0.0, 0.0])[1]).abs() < 40.0);
+        // Her time marks run on from there.
+        let one_minute = mile_on[1].position[1] - mile_on[0].position[1];
+        assert!((one_minute * 56f32.to_radians().cos() - 463.0).abs() < 5.0, "{one_minute}");
+
+        let lost = drawn(10);
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].position, world(56.0, 11.0, [0.0, 0.0]));
+        assert_eq!(lost[0].symbol_id, symbols().sleeping);
     }
 
     #[test]

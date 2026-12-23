@@ -788,10 +788,12 @@ pub struct RenderState {
     chart_turn_at: Option<Instant>,
     /// Raised alarms and when they last sounded.
     alarms: crate::nav::alarms::Alarms,
-    /// Man overboard: where (if there was a fix) and when.
-    mob: Option<(Option<crate::geo::LatLon>, Instant)>,
-    /// The anchor watch: the anchor's position and the circle, metres.
-    anchor_watch: Option<(crate::geo::LatLon, f64)>,
+    /// The man overboard mark and the anchor watch, as kept on disk.
+    watch: crate::nav::watch::Watch,
+    /// When MOB was pressed, if in this run.
+    mob_pressed: Option<Instant>,
+    /// When a watch from before a restart was taken up again.
+    watch_restored: Option<Instant>,
     /// The logbook recorder; today's samples are its track.
     logbook: crate::nav::logbook::Recorder,
     /// The logbook window's rows, read from disk when it opens or changes.
@@ -1794,8 +1796,9 @@ impl RenderState {
             chart_turning: false,
             chart_turn_at: None,
             alarms: Default::default(),
-            mob: None,
-            anchor_watch: None,
+            watch: Default::default(),
+            mob_pressed: None,
+            watch_restored: None,
             logbook: crate::nav::logbook::Recorder::new(crate::nav::logbook::dir()),
             log_state: Default::default(),
             log_samples: Vec::new(),
@@ -3616,19 +3619,22 @@ impl RenderState {
                 crate::render::ui::UiAction::AlarmsSilence => self.alarms.acknowledge(),
                 crate::render::ui::UiAction::MobMark => self.mark_mob(),
                 crate::render::ui::UiAction::MobClear => {
-                    self.mob = None;
+                    self.watch.mob = None;
                     self.alarms.set(crate::nav::alarms::AlarmKey::ManOverboard, None, Instant::now());
+                    self.save_watch();
                     self.needs_redraw = true;
                 }
                 crate::render::ui::UiAction::AnchorDrop => {
                     if let Some((at, true)) = self.own_fix() {
                         let radius = self.ui.as_ref().map_or(40.0, |u| u.safety.anchor_radius_m as f64);
-                        self.anchor_watch = Some((at, radius));
+                        self.watch.anchor = Some(crate::nav::watch::Anchor { at, radius_m: radius });
+                        self.save_watch();
                     }
                 }
                 crate::render::ui::UiAction::AnchorUp => {
-                    self.anchor_watch = None;
+                    self.watch.anchor = None;
                     self.alarms.set(crate::nav::alarms::AlarmKey::Anchor, None, Instant::now());
+                    self.save_watch();
                 }
                 crate::render::ui::UiAction::LogNoteAdd { day, text } => self.log_note(day, text),
                 crate::render::ui::UiAction::LogNoteDelete(note) => {
@@ -5204,6 +5210,10 @@ impl RenderState {
                         .into();
                 }
             }
+            // Not for a capture, which shows the boat of its own run.
+            if std::env::var_os("MANX_SHOT").is_none() {
+                self.restore_watch();
+            }
             // Charts on a stick that is not there: another folder opens, and
             // must not pass for the boat's own.
             if let Some(dir) = Self::saved_chart_folder().filter(|d| !d.is_dir()) {
@@ -6040,23 +6050,64 @@ impl RenderState {
             _ => String::new(),
         };
         let now = Instant::now();
-        self.mob = Some((at, now));
-        let when = chrono::Local::now().format("%H:%M:%S");
+        let clock = chrono::Local::now();
+        let when = clock.format("%H:%M:%S");
+        let message = match at {
+            Some(p) => format!("marked at {when}, {}{old}", crate::geo::format_latlon(p.lat, p.lon)),
+            None => format!("marked at {when} — no position fix"),
+        };
+        self.watch.mob = Some(crate::nav::watch::Mob { at, when: clock.into(), message: message.clone() });
+        self.mob_pressed = Some(now);
         // Marking again is a new man overboard: ring even if the last was
         // silenced.
         self.alarms.set(crate::nav::alarms::AlarmKey::ManOverboard, None, now);
-        self.alarms.set(
-            crate::nav::alarms::AlarmKey::ManOverboard,
-            Some(match at {
-                Some(p) => format!("marked at {when}, {}{old}", crate::geo::format_latlon(p.lat, p.lon)),
-                None => format!("marked at {when} — no position fix"),
-            }),
-            now,
-        );
+        self.alarms.set(crate::nav::alarms::AlarmKey::ManOverboard, Some(message), now);
         if at.is_some() {
             self.set_follow(true);
         }
+        self.save_watch();
         self.needs_redraw = true;
+    }
+
+    /// Keep what is on watch, for the next start.
+    fn save_watch(&mut self) {
+        let Some(path) = crate::nav::watch::path() else { return };
+        if let Err(e) = self.watch.save(&path) {
+            log::warn!("could not save the watch to {}: {e}", path.display());
+            if let Some(ref mut ui) = self.ui {
+                ui.charts.trouble =
+                    format!("The man overboard mark and anchor watch could not be saved for a restart: {e}");
+            }
+        }
+    }
+
+    /// Take up again what was on watch when Manx last ran. A man overboard
+    /// rings anew: nobody can tell whether it was heard.
+    fn restore_watch(&mut self) {
+        let Some(path) = crate::nav::watch::path() else { return };
+        self.watch = match crate::nav::watch::Watch::load(&path) {
+            Ok(watch) => watch,
+            Err(e) => {
+                log::warn!("unreadable watch file {}: {e}", path.display());
+                // Set aside, so that it is said once.
+                let _ = std::fs::rename(&path, path.with_extension("json.unreadable"));
+                if let Some(ref mut ui) = self.ui {
+                    ui.charts.trouble = "The man overboard mark or anchor watch from before could not be read. \
+                                         If the boat is at anchor, set the watch again."
+                        .into();
+                }
+                return;
+            }
+        };
+        let now = Instant::now();
+        self.watch_restored = Some(now);
+        if let Some(ref mob) = self.watch.mob {
+            self.alarms.set(
+                crate::nav::alarms::AlarmKey::ManOverboard,
+                Some(format!("{} — kept from before Manx restarted", mob.message)),
+                now,
+            );
+        }
     }
 
     /// The watch with nothing drawn: Manx is in the background, where an
@@ -6096,7 +6147,8 @@ impl RenderState {
             }
         }
 
-        if let Some((anchor, radius)) = self.anchor_watch {
+        let settling = crate::nav::watch::settling(self.watch_restored, now, fix);
+        if let Some(crate::nav::watch::Anchor { at: anchor, radius_m: radius }) = self.watch.anchor.filter(|_| !settling) {
             self.alarms.set_held(
                 AlarmKey::Anchor,
                 alarms::anchor_check(anchor, radius, fix),
@@ -6185,7 +6237,8 @@ impl RenderState {
             .map(|(k, a)| AlarmLine { title: k.title(), message: a.message.clone(), acknowledged: a.acknowledged })
             .collect();
         let fix = self.own_fix();
-        let mob = self.mob.map(|(at, since)| {
+        let mob = self.watch.mob.as_ref().map(|mob| {
+            let at = mob.at;
             // Only a live fix: a bearing from where the boat was when the
             // GPS dropped out would send the helm the wrong way.
             let live = crate::nav::alarms::live(fix);
@@ -6194,11 +6247,12 @@ impl RenderState {
                 screen: at.map(project),
                 bearing_deg: way.map(|(_, b)| b.to_degrees().rem_euclid(360.0)),
                 distance_m: way.map(|(d, _)| d),
-                elapsed_s: since.elapsed().as_secs(),
+                elapsed_s: crate::nav::watch::in_the_water(mob, self.mob_pressed, chrono::Utc::now())
+                    .map(|t| t.as_secs()),
                 own_screen: live.map(project),
             }
         });
-        let anchor = self.anchor_watch.map(|(at, radius)| {
+        let anchor = self.watch.anchor.map(|crate::nav::watch::Anchor { at, radius_m: radius }| {
             // Mercator metres per ground metre, then physical pixels, then
             // logical points.
             let stretch = 1.0 / at.lat.to_radians().cos();
@@ -6219,7 +6273,7 @@ impl RenderState {
     /// Something on watch needs the clock: a ringing alarm, the MOB timer,
     /// the anchor watch (it must notice the fix going stale).
     pub fn watch_active(&self) -> bool {
-        !self.alarms.is_empty() || self.mob.is_some() || self.anchor_watch.is_some()
+        !self.alarms.is_empty() || self.watch.mob.is_some() || self.watch.anchor.is_some()
     }
 
     pub(crate) fn load_boat_settings() -> crate::render::ui::BoatView {
@@ -6298,10 +6352,9 @@ impl RenderState {
 
         let mut out = Vec::new();
         for target in self.fleet.targets() {
-            let Some((tlat, tlon)) = target.position() else {
+            let Some(there) = target.motion_now().map(|m| m.at) else {
                 continue;
             };
-            let there = LatLon::new(tlat, tlon);
             let distance_m = crate::geo::distance_m(at, there);
             if distance_m > tolerance_m {
                 continue;
@@ -6329,14 +6382,13 @@ impl RenderState {
             }
             // Range and bearing *from us*, which is the first thing anyone
             // wants and the thing a chart cannot show.
-            // From where she is by now, as the alarm reckons it: her report may
-            // be minutes old, and the symbol is where that put her.
+            // From where she is by now, as the symbol and the alarm have it.
             if let (Some(own), Some(ship)) = (own, target.motion_now()) {
                 let (range, bearing) = crate::geo::range_bearing(own.at, ship.at);
                 push("Range", format!("{:.2} NM", to_nm(range)));
                 push("Bearing", crate::geo::format_bearing(bearing.to_degrees()));
 
-                if let Some(c) = cpa(own, ship) {
+                if let Some(c) = cpa(own, ship).filter(|_| !target.is_lost()) {
                     if c.past {
                         push("CPA", "opening — closest approach is behind us".into());
                     } else {
@@ -6348,7 +6400,19 @@ impl RenderState {
             if target.is_lost() {
                 push(
                     "Lost",
-                    format!("no report for {:.0} min", target.silent_for().as_secs_f64() / 60.0),
+                    format!(
+                        "no report for {:.0} min — drawn where she last said she was",
+                        target.silent_for().as_secs_f64() / 60.0
+                    ),
+                );
+            } else {
+                push(
+                    "Last report",
+                    format!(
+                        "{} s ago{}",
+                        target.silent_for().as_secs(),
+                        if target.carried() { " — position estimated since" } else { "" }
+                    ),
                 );
             }
 
@@ -6547,13 +6611,12 @@ impl RenderState {
         self.fleet
             .targets()
             .filter_map(|target| {
-                let (lat, lon) = target.position()?;
-                let (wx, wy) = crate::render::projection::Projection::to_mercator(lat, lon);
+                let theirs = target.motion_now()?;
+                let (wx, wy) = crate::render::projection::Projection::to_mercator(theirs.at.lat, theirs.at.lon);
                 let screen = self.camera.world_to_screen(wx, wy);
 
                 let mut opening = None;
                 let approach = own.and_then(|own| {
-                    let theirs = target.motion_now()?;
                     let c = cpa(crate::geo::still_if_slow(own), crate::geo::still_if_slow(theirs))?;
                     if c.past {
                         opening = Some(crate::geo::distance_m(own.at, theirs.at) as f32);

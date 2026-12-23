@@ -81,7 +81,9 @@ pub struct MobView {
     pub screen: Option<[f32; 2]>,
     pub bearing_deg: Option<f64>,
     pub distance_m: Option<f64>,
-    pub elapsed_s: u64,
+    /// Nothing when the clock cannot say: after a restart, still set earlier
+    /// than the mark.
+    pub elapsed_s: Option<u64>,
     pub own_screen: Option<[f32; 2]>,
 }
 
@@ -286,9 +288,9 @@ pub fn mob_panel(
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).stroke(Stroke::new(2.0_f32, mob_red())).show(ui, |ui| {
-                let (m, s) = (mob.elapsed_s / 60, mob.elapsed_s % 60);
+                let since = mob.elapsed_s.map_or(String::new(), |t| format!("  {:02}:{:02}", t / 60, t % 60));
                 ui.label(
-                    RichText::new(format!("MAN OVERBOARD  {m:02}:{s:02}"))
+                    RichText::new(format!("MAN OVERBOARD{since}"))
                         .strong()
                         .size(18.0)
                         .color(mob_red()),
@@ -430,6 +432,7 @@ pub fn window(
 
             ui.label(RichText::new("Alarms").strong());
             ui.checkbox(&mut safety.sound, "Alarms make a sound");
+            background_note(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Collision: closer than");
                 crate::render::ui::stepper_f32(ui, &mut instruments.cpa_alarm_nm, 0.05, 0.05..=5.0, 2, " NM");
@@ -456,6 +459,13 @@ pub fn window(
     safety.open = open;
     if *safety != before || (instruments.cpa_alarm_nm, instruments.tcpa_alarm_min) != cpa_before {
         actions.push(UiAction::SafetyChanged);
+    }
+}
+
+/// Android closes what is not on its screen when it likes, without a word.
+fn background_note(ui: &mut egui::Ui) {
+    if cfg!(target_os = "android") {
+        ui.label("Keep Manx on the screen: Android may stop it in the background, and its alarms with it.");
     }
 }
 
@@ -489,6 +499,7 @@ pub fn anchor_window(
                 if ui.button("Anchor is up — stop watching").clicked() {
                     actions.push(UiAction::AnchorUp);
                 }
+                background_note(ui);
             }
             None => {
                 ui.label("Watch a circle round where the boat is now, and ring if she leaves it.");
@@ -509,6 +520,7 @@ pub fn anchor_window(
                 if !watch.has_fix {
                     ui.label(RichText::new("Needs a position fix from the boat.").weak());
                 }
+                background_note(ui);
             }
         });
     safety.anchor_open = open;
