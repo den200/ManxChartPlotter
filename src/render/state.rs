@@ -7652,6 +7652,22 @@ impl RenderState {
         }
     }
 
+    /// Another plan is asked for while the card still asks whether to save
+    /// this one: the answer was no.
+    fn drop_unsaved_plan(&mut self) {
+        let Some(plan) = self.ui.as_mut().and_then(|ui| ui.weather.planned.take()) else { return };
+        if self.route_follow.as_ref().map(|f| f.route_id) == Some(plan.route_id) {
+            return;
+        }
+        if let Some(store) = self.route_store.as_mut() {
+            let _ = store.delete_route(plan.route_id);
+        }
+        if let Some(ui) = self.ui.as_mut() {
+            ui.routes.visible.remove(&plan.route_id);
+        }
+        self.refresh_route_rows();
+    }
+
     /// Put one of the plans the card offers in the store and on the chart,
     /// in place of the one there.
     fn show_plan(&mut self, index: usize) {
@@ -7660,7 +7676,11 @@ impl RenderState {
         let (leave, summary) = (plan.leave, plan.summary.clone());
         self.ensure_route_store();
         let planned_id = route.id;
-        let before = self.ui.as_ref().and_then(|ui| ui.weather.planned.as_ref()).map(|p| p.route_id);
+        let suggested = route.name.clone();
+        let asked = self.ui.as_ref().and_then(|ui| ui.weather.planned.as_ref());
+        let before = asked.map(|p| p.route_id);
+        // A name typed for one departure holds for the next one looked at.
+        let name = asked.and_then(|p| p.given_name()).unwrap_or_else(|| suggested.clone());
         let followed = self.route_follow.as_ref().map(|f| f.route_id);
         // Where the plan gives a time of arrival (the weather router's do),
         // say it, and how long it takes.
@@ -7688,7 +7708,7 @@ impl RenderState {
             ui.weather.busy = false;
             ui.weather.status = summary;
             ui.weather.departure = index;
-            ui.weather.planned = Some(crate::render::ui::PlannedView { route_id: planned_id, arrival });
+            ui.weather.planned = Some(crate::render::ui::PlannedView { route_id: planned_id, arrival, name, suggested });
             if let Some(old) = before {
                 ui.routes.visible.remove(&old);
             }
@@ -7721,9 +7741,11 @@ impl RenderState {
         let (safety, assumed) = self.safety_from_boat();
         self.replanning = true;
         self.replanned_at = Some(chrono::Utc::now());
+        if asked {
+            self.drop_unsaved_plan();
+        }
         if let (Some(ui), true) = (self.ui.as_mut(), asked) {
             ui.weather.busy = true;
-            ui.weather.planned = None;
             ui.weather.departures.clear();
             ui.weather.status = "looking for a better way from here…".into();
         }
@@ -7856,9 +7878,9 @@ impl RenderState {
             return;
         };
         let set = self.wx_settings();
+        self.drop_unsaved_plan();
         if let Some(ref mut ui) = self.ui {
             ui.weather.busy = true;
-            ui.weather.planned = None;
             ui.weather.cable_way = None;
             ui.weather.departures.clear();
             ui.weather.status = "starting…".into();
@@ -7934,9 +7956,9 @@ impl RenderState {
             }
             return;
         };
+        self.drop_unsaved_plan();
         if let Some(ref mut ui) = self.ui {
             ui.weather.busy = true;
-            ui.weather.planned = None;
             ui.weather.cable_way = None;
             ui.weather.departures.clear();
             ui.weather.status = "planning…".into();

@@ -685,7 +685,7 @@ fn plan_card(ctx: &Context, weather: &mut crate::render::ui::WeatherView, action
                     if ui.button("Cancel").on_hover_text("Stop planning this passage").clicked() {
                         actions.push(UiAction::PlanCancel);
                     }
-                } else if let Some(planned) = weather.planned.clone() {
+                } else if let Some(planned) = weather.planned.as_mut() {
                     ui.add(egui::Label::new(RichText::new(&weather.status).strong()).wrap());
                     if let Some(arrival) = &planned.arrival {
                         ui.label(arrival);
@@ -708,8 +708,24 @@ fn plan_card(ctx: &Context, weather: &mut crate::render::ui::WeatherView, action
                         });
                     }
                     let route_id = planned.route_id;
+                    let mut save = false;
                     ui.horizontal(|ui| {
-                        if ui.button("Follow").on_hover_text("Steer by this route now").clicked() {
+                        ui.label(RichText::new("Save it as").weak());
+                        let field = ui.add(egui::TextEdit::singleline(&mut planned.name).desired_width(260.0));
+                        save = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        save |= ui
+                            .button("Save")
+                            .on_hover_text("Keep the route under Routes, by this name")
+                            .clicked();
+                    });
+                    let rename = planned.given_name().map(|name| UiAction::RouteRename { route_id, name });
+                    if save {
+                        actions.extend(rename.clone());
+                        actions.push(UiAction::PlanDismiss);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Follow").on_hover_text("Steer by this route now, and save it").clicked() {
+                            actions.extend(rename);
                             actions.push(UiAction::RouteActivate { route_id });
                             actions.push(UiAction::PlanDismiss);
                         }
@@ -722,13 +738,6 @@ fn plan_card(ctx: &Context, weather: &mut crate::render::ui::WeatherView, action
                         }
                         if ui.button("Discard").on_hover_text("Delete this route").clicked() {
                             actions.push(UiAction::RouteDelete { route_id });
-                            actions.push(UiAction::PlanDismiss);
-                        }
-                        if ui
-                            .button("Keep")
-                            .on_hover_text("Keep the route under Routes and close this")
-                            .clicked()
-                        {
                             actions.push(UiAction::PlanDismiss);
                         }
                     });

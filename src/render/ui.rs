@@ -461,6 +461,18 @@ pub struct PlannedView {
     /// "Arrive Tue 16:40 · 4 h 50 min". Weather-routed plans do; the
     /// shortest safe route is a distance and no more.
     pub arrival: Option<String>,
+    /// The name in the card's field, to save the route under.
+    pub name: String,
+    /// The name it was planned under, which the field starts with.
+    pub suggested: String,
+}
+
+impl PlannedView {
+    /// The name the crew gave it, if they gave it one.
+    pub fn given_name(&self) -> Option<String> {
+        let name = self.name.trim();
+        (!name.is_empty() && name != self.suggested).then(|| name.to_string())
+    }
 }
 
 /// "50 min", "4 h 50 min", "2 d 3 h": a passage's length as a crew says it.
@@ -1619,6 +1631,19 @@ mod display_tests {
         assert_eq!(UiSize::Medium.factor(), 1.0);
         let f: Vec<f32> = UiSize::ALL.iter().map(|s| s.factor()).collect();
         assert!(f.windows(2).all(|w| w[0] < w[1]), "{f:?}");
+    }
+
+    #[test]
+    fn a_plan_is_renamed_only_when_the_crew_typed_a_name() {
+        let named = |name: &str| PlannedView {
+            route_id: uuid::Uuid::nil(),
+            arrival: None,
+            name: name.into(),
+            suggested: "Sail 42.34N to 42.03N".into(),
+        };
+        assert_eq!(named("Sail 42.34N to 42.03N").given_name(), None);
+        assert_eq!(named("  ").given_name(), None, "an emptied field keeps the name it had");
+        assert_eq!(named(" Boat show ").given_name().as_deref(), Some("Boat show"));
     }
 
     #[test]

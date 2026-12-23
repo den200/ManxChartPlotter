@@ -426,6 +426,9 @@ pub fn window(
 
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 for row in view.rows.clone() {
+                    let editing = view.editing == Some(row.id);
+                    // The name has a line to itself: beside five buttons
+                    // there was no room to read it.
                     ui.horizontal(|ui| {
                         // Read now, not from the row: the rows are a snapshot
                         // taken when the list last changed, and a tick does not
@@ -448,10 +451,9 @@ pub fn window(
                                 view.visible.remove(&row.id);
                             }
                         }
-                        let editing = view.editing == Some(row.id);
                         if editing {
                             if let Some(name) =
-                                name_field(ui, ("route-name", row.id), &row.name, 150.0)
+                                name_field(ui, ("route-name", row.id), &row.name, 300.0)
                             {
                                 actions.push(UiAction::RouteRename {
                                     route_id: row.id,
@@ -464,8 +466,10 @@ pub fn window(
                             } else {
                                 RichText::new(&row.name)
                             };
-                            ui.label(name);
+                            ui.add(egui::Label::new(name).truncate());
                         }
+                    });
+                    ui.horizontal(|ui| {
                         // Extend, not wrap: a wrapped summary breaks into
                         // fragments that interleave with the buttons of the
                         // right-to-left group beside it.
