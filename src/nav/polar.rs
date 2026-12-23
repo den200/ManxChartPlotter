@@ -64,6 +64,10 @@ impl std::fmt::Display for PolarError {
 
 impl std::error::Error for PolarError {}
 
+/// No polar is faster than this. The record under sail is 65.45 kn
+/// (Vestas Sailrocket 2, 500 m, World Sailing Speed Record Council 2012).
+const FASTEST_KT: f64 = 100.0;
+
 impl Polar {
     /// Parse the standard grid format: first row TWS headers, first column
     /// TWA, cells boat speed in knots. Delimiter — tab, semicolon, comma or
@@ -115,6 +119,11 @@ impl Polar {
                 .zip(tws_cols)
                 .filter_map(|(f, &tws)| number(f).filter(|s| s.is_finite()).map(|s| (tws, s)))
                 .collect();
+            // A lost decimal point: no boat sails like that, and the arrival
+            // it gives would be believed.
+            if let Some((_, fast)) = speeds.iter().find(|(_, s)| *s > FASTEST_KT) {
+                return Err(PolarError::Malformed(format!("{fast} kn is no boat's speed, in {line:?}")));
+            }
             if !speeds.is_empty() {
                 rows.push((twa, speeds));
             }
@@ -471,6 +480,14 @@ twa/tws\t6\t10\t14\t20
             let p = Polar::parse(&text).unwrap();
             assert!((p.speed_kt(90.0, 10.0).unwrap() - 6.0).abs() < 1e-6);
         }
+    }
+
+    /// "5.85" that lost its point.
+    #[test]
+    fn an_impossible_speed_is_refused() {
+        let table = |v: &str| Polar::parse(&format!("TWA\t6\t12\n45\t4.1\t{v}\n90\t5.0\t6.9\n"));
+        assert!(table("5.85").is_ok());
+        assert!(table("585").err().unwrap().to_string().contains("585 kn"));
     }
 
     #[test]
