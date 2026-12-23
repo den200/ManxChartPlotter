@@ -75,7 +75,17 @@ impl Projection {
 
     /// Convert Mercator to WGS84 coordinates
     pub fn to_wgs84(x: f64, y: f64) -> (f64, f64) {
-        (Self::y_to_lat(y), Self::x_to_lon(x))
+        let lon = Self::x_to_lon(x);
+        // Past the date line the chart goes on; the longitude starts over.
+        let lon = if lon.abs() <= 180.0 { lon } else { (lon + 180.0).rem_euclid(360.0) - 180.0 };
+        (Self::y_to_lat(y), lon)
+    }
+
+    /// `x` the nearest way round the world to `to`: from a chart just west of
+    /// the date line, a mark just east of it is beside it, not a world away.
+    pub fn nearest_x(x: f64, to: f64) -> f64 {
+        let round = Self::lon_to_x(360.0);
+        x - ((x - to) / round).round() * round
     }
 
     /// Calculate scale factor at given latitude
@@ -181,6 +191,16 @@ mod tests {
         let (back_lat, back_lon) = Projection::to_wgs84(x, y);
         assert!((back_lat - lat).abs() < 1e-9, "lat {back_lat}");
         assert!((back_lon - lon).abs() < 1e-9, "lon {back_lon}");
+    }
+
+    /// Half a degree past the date line, either way. A mark saved at 180.5 E
+    /// is not a position to GPX, nor to the next start.
+    #[test]
+    fn past_the_date_line_is_the_other_hemisphere() {
+        for (lon, is) in [(180.5, -179.5), (-180.5, 179.5), (180.0, 180.0), (-41.0, -41.0)] {
+            let (_, back) = Projection::to_wgs84(Projection::lon_to_x(lon), 0.0);
+            assert!((back - is).abs() < 1e-9, "{lon}: {back}");
+        }
     }
 
     /// The same Simple Mercator lives in `tiles` (which places chart

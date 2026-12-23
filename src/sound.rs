@@ -62,8 +62,10 @@ mod desktop {
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
 
-    /// The player now sounding, and which of [`players`] it is.
-    static PLAYING: Mutex<Option<(Child, usize)>> = Mutex::new(None);
+    /// The sound lasts under a second.
+    const STUCK: std::time::Duration = std::time::Duration::from_secs(3);
+    /// The player now sounding, which of [`players`] it is, and since when.
+    static PLAYING: Mutex<Option<(Child, usize, std::time::Instant)>> = Mutex::new(None);
     /// The first player to try. Moves on when one starts but fails — an
     /// `aplay` with no ALSA device to play to exits at once, and trying it
     /// again every three seconds would keep the alarm silent for good with
@@ -108,9 +110,16 @@ mod desktop {
         use std::sync::atomic::Ordering;
         let Some(path) = file() else { return };
         let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((child, which)) = playing.as_mut() {
+        if let Some((child, which, started)) = playing.as_mut() {
             match child.try_wait() {
-                Ok(None) => return, // still sounding
+                // Still sounding; or, long after the sound's end, stuck on a
+                // device that is not there. Then the next player's turn.
+                Ok(None) if started.elapsed() < STUCK => return,
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    FIRST.store((*which + 1) % players().len(), Ordering::Relaxed);
+                }
                 // It ran and failed: start with the next one from now on.
                 Ok(Some(status)) if !status.success() => {
                     FIRST.store((*which + 1) % players().len(), Ordering::Relaxed);
@@ -130,7 +139,7 @@ mod desktop {
                 .stderr(Stdio::null())
                 .spawn();
             if let Ok(child) = spawned {
-                *playing = Some((child, which));
+                *playing = Some((child, which, std::time::Instant::now()));
                 return;
             }
         }
@@ -141,14 +150,14 @@ mod desktop {
 
 #[cfg(target_os = "android")]
 mod android {
-    use std::sync::OnceLock;
+    use std::sync::Mutex;
 
     /// `ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD`: a two-tone alert.
     const TONE: i32 = 93;
     /// `AudioManager.STREAM_ALARM`.
     const STREAM_ALARM: i32 = 4;
 
-    static GENERATOR: OnceLock<Option<jni::objects::GlobalRef>> = OnceLock::new();
+    static GENERATOR: Mutex<Option<jni::objects::GlobalRef>> = Mutex::new(None);
 
     pub fn tone() {
         let result = (|| -> jni::errors::Result<()> {
@@ -157,7 +166,10 @@ mod android {
             // ndk-context before android_main runs.
             let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) }?;
             let mut env = vm.attach_current_thread()?;
-            let generator = GENERATOR.get_or_init(|| {
+            // Android refuses one while too many sounds are open: asked for
+            // again at the next alarm, not given up for good.
+            let mut held = GENERATOR.lock().unwrap_or_else(|e| e.into_inner());
+            if held.is_none() {
                 let made = env.with_local_frame(4, |env| {
                     let g = env.new_object(
                         "android/media/ToneGenerator",
@@ -169,9 +181,9 @@ mod android {
                 if env.exception_check().unwrap_or(false) {
                     let _ = env.exception_clear();
                 }
-                made.map_err(|e| log::warn!("alarm sound: no ToneGenerator: {e}")).ok()
-            });
-            let Some(generator) = generator else { return Ok(()) };
+                *held = made.map_err(|e| log::warn!("alarm sound: no ToneGenerator: {e}")).ok();
+            }
+            let Some(generator) = held.as_ref() else { return Ok(()) };
             env.call_method(generator, "startTone", "(II)Z", &[TONE.into(), 500.into()])?;
             if env.exception_check()? {
                 env.exception_clear()?;

@@ -265,6 +265,14 @@ pub struct Cpa {
     pub past: bool,
 }
 
+/// A motion under half a knot is the GPS wandering, or a boat swinging at
+/// anchor: she is stopped. Its course points anywhere, and a closest approach
+/// worked from it is ahead one second and past the next.
+pub fn still_if_slow(m: Motion) -> Motion {
+    const HALF_A_KNOT: f64 = 1852.0 / 3600.0 / 2.0;
+    Motion { speed: if m.speed < HALF_A_KNOT { 0.0 } else { m.speed }, ..m }
+}
+
 /// Closest point of approach between two vessels holding course and speed.
 ///
 /// Worked in a local east/north frame centred on `own`, which is flat enough
@@ -307,6 +315,21 @@ pub fn cpa(own: Motion, other: Motion) -> Option<Cpa> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two boats at anchor 100 m apart, their GPS showing 0.2 kn this way
+    /// and that: nobody is approaching anybody. At 5 kn someone is.
+    #[test]
+    fn boats_at_anchor_do_not_approach() {
+        let north = LatLon::new(56.001, 11.0);
+        let boat = |at, course: f64, knots: f64| Motion { at, course: course.to_radians(), speed: knots * 1852.0 / 3600.0 };
+        let own = LatLon::new(56.0, 11.0);
+        for course in [0.0, 90.0, 180.0] {
+            let (a, b) = (still_if_slow(boat(own, course, 0.2)), still_if_slow(boat(north, 180.0, 0.2)));
+            assert!(cpa(a, b).is_none());
+        }
+        let ship = still_if_slow(boat(north, 180.0, 5.0));
+        assert!(cpa(still_if_slow(boat(own, 90.0, 0.2)), ship).is_some_and(|c| !c.past && c.distance_m < 1.0));
+    }
 
     #[test]
     fn distances_match_known_geodesics() {

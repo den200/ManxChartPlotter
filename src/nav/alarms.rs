@@ -115,6 +115,17 @@ impl Alarms {
         }
     }
 
+    /// Keep the collision alarms already raised, with `why` they cannot be
+    /// brought up to date.
+    pub fn keep_collisions(&mut self, why: &str) {
+        for (key, alarm) in &mut self.active {
+            if let AlarmKey::Collision(_) = key {
+                let name = alarm.message.split(" — ").next().unwrap_or_default();
+                alarm.message = format!("{name} — {why}");
+            }
+        }
+    }
+
     /// Silence everything ringing now. What is raised later still rings.
     pub fn acknowledge(&mut self) {
         for a in self.active.values_mut() {
@@ -219,6 +230,18 @@ pub fn depth_check(depth_m: Option<f64>, limit_m: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Losing the GPS must not take a raised collision alarm off the screen.
+    #[test]
+    fn a_collision_alarm_outlives_the_position() {
+        let mut alarms = Alarms::default();
+        alarms.set_collisions(vec![("a".into(), "NORDLYS — 0.10 NM in 4 min".into())], vec![], Instant::now());
+        alarms.keep_collisions("own position lost");
+        alarms.keep_collisions("own position lost");
+        let (_, alarm) = alarms.iter().next().unwrap();
+        assert_eq!(alarm.message, "NORDLYS — own position lost");
+        assert!(alarms.ringing());
+    }
 
     /// A sounder reading 2.4 / 2.6 m in a swell against a 2.5 m limit is
     /// one shallow patch, not a new alarm at every wave: silenced, it stays

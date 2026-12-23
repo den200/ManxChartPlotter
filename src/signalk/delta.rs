@@ -202,6 +202,8 @@ fn expand(
                 map.get("latitude").and_then(serde_json::Value::as_f64),
                 map.get("longitude").and_then(serde_json::Value::as_f64),
             ) {
+                // A receiver without a fix may send 91°, 181° for "none".
+                (Some(lat), Some(lon)) if lat.abs() > 90.0 || lon.abs() > 180.0 => push(out, Value::Null),
                 (Some(lat), Some(lon)) => push(out, Value::Position { lat, lon }),
                 _ => {
                     for (k, child) in map {
@@ -218,6 +220,15 @@ fn expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AIS and some receivers send 91° N 181° E for "not available"
+    /// (ITU-R M.1371): that is no position, not one off the chart.
+    #[test]
+    fn a_position_that_cannot_be_is_none() {
+        let text = r#"{"updates":[{"values":[{"path":"navigation.position",
+            "value":{"latitude":91.0,"longitude":181.0}}]}]}"#;
+        assert_eq!(parse(text).unwrap().updates[0].value, Value::Null);
+    }
 
     #[test]
     fn a_delta_yields_its_path_value_pairs() {

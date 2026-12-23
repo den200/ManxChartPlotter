@@ -572,6 +572,9 @@ pub struct RenderState {
     pub pattern_renderer: Option<PatternRenderer>,
     /// A chart folder loading on a worker thread.
     chart_load: Option<ChartLoad>,
+    /// Charts changed on disk while a folder was loading: the folder to load
+    /// after it, and whether to keep the view.
+    reload_wanted: Option<(std::path::PathBuf, bool)>,
     /// A chart folder waiting for its o-charts licence agreement to be
     /// accepted, and whether opening it keeps the view.
     eula_waiting: Option<(std::path::PathBuf, bool)>,
@@ -918,6 +921,20 @@ impl SampleGrid {
 fn lod_fade(x: f32) -> f32 {
     let t = ((x - 0.55) / 0.35).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Set when any part of the settings file could not be read, for the user to
+/// be told once there is a window: the draft and the alarm limits are in it.
+static SETTINGS_UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One key of the settings file: its default when it is not there, an error
+/// when it is and cannot be read.
+fn section_of<T: Default + serde::de::DeserializeOwned>(text: &str, key: &str) -> serde_json::Result<T> {
+    let mut all: serde_json::Value = serde_json::from_str(text)?;
+    match all.get_mut(key) {
+        Some(part) => serde_json::from_value(part.take()),
+        None => Ok(T::default()),
+    }
 }
 
 /// The bytes from one `size` to the next in a buffer bound with dynamic
@@ -1682,6 +1699,7 @@ impl RenderState {
             pattern_renderer,
             clear_colour: OCEAN_BACKGROUND,
             chart_load: None,
+            reload_wanted: None,
             eula_waiting: None,
             free_rx,
             free_tx,
@@ -2233,6 +2251,12 @@ impl RenderState {
     /// `keep_view` holds the camera where it is (a reload after an install);
     /// otherwise the view frames the new charts.
     pub fn start_chart_folder_load(&mut self, dir: std::path::PathBuf, keep_view: bool) {
+        // One at a time; the one loading may have read the folder before
+        // what is new was in it.
+        if self.chart_load.is_some() {
+            self.reload_wanted = Some((dir, keep_view));
+            return;
+        }
         // o-charts' conditions: the licence agreement that comes with a
         // chart set is accepted before the charts are used. Until it is,
         // the folder is not opened; accepting comes back here.
@@ -2326,7 +2350,13 @@ impl RenderState {
                 }
                 if let Some(ref mut ui) = self.ui {
                     ui.charts.loading = false;
-                    ui.charts.chosen = dir.display().to_string();
+                    // Reloading what is open is not choosing it: opened
+                    // because the boat's own folder is missing, it must not
+                    // take that folder's place in the settings.
+                    if !keep_view || ui.charts.chosen.is_empty() {
+                        ui.charts.chosen = dir.display().to_string();
+                        ui.charts.trouble.clear();
+                    }
                     ui.charts.status = format!("{found} cells loaded{unread}");
                 }
                 self.refresh_installed();
@@ -2341,6 +2371,9 @@ impl RenderState {
                 }
                 self.chart_folder_failed(&dir, &e);
             }
+        }
+        if let Some((dir, keep_view)) = self.reload_wanted.take() {
+            self.start_chart_folder_load(dir, keep_view);
         }
         self.needs_redraw = true;
     }
@@ -2458,7 +2491,7 @@ impl RenderState {
             }
         }
         // Take the removed cells off the map.
-        if self.chart_root.is_some() && self.chart_load.is_none() {
+        if self.chart_root.is_some() {
             self.start_chart_folder_load(self.free_reload_root(), true);
         }
     }
@@ -2510,9 +2543,7 @@ impl RenderState {
             // Keep the view where it is when adding to charts already on
             // screen; frame the new ones when they are the first.
             let keep_view = self.chart_root.is_some();
-            if self.chart_load.is_none() {
-                self.start_chart_folder_load(self.free_reload_root(), keep_view);
-            }
+            self.start_chart_folder_load(self.free_reload_root(), keep_view);
         }
         self.needs_redraw = true;
     }
@@ -2758,6 +2789,9 @@ impl RenderState {
         // The saved Display choices — palette, safety depth from the draft —
         // now that there is an engine and a worker to give them to.
         self.settings_generation = 0;
+        // The new engine has the day's colours, whatever the last one had.
+        self.palette_name = None;
+        self.pick_pending = None;
         self.apply_display();
         self.pending_tiles.clear();
         self.deferred_tile_results.clear();
@@ -2914,6 +2948,7 @@ impl RenderState {
         self.camera.zoom.to_bits().hash(&mut hasher);
         // Declutter is done on the screen, where a turn moves everything.
         self.camera.rotation.to_bits().hash(&mut hasher);
+        self.camera.tilt.to_bits().hash(&mut hasher);
         hasher.finish()
     }
 
@@ -3284,6 +3319,9 @@ impl RenderState {
         let weather_anchor = self.weather_anchor_screen();
         // Before the UI is taken out to be drawn: it reads the window's state.
         let (log_track, log_notes, logbook) = self.logbook_view();
+        // This frame shows everything asked for until now. What a button
+        // changes from here on is for the next one.
+        self.needs_redraw = false;
         let ui_actions = if let Some(mut ui) = self.ui.take() {
             let anchor = self.pick_anchor.map(|a| {
                 let s = self.camera.world_to_screen(a[0], a[1]);
@@ -3419,6 +3457,8 @@ impl RenderState {
                         }
                     } else {
                         log::info!("signalk: connecting to {stream}");
+                        // Another server may be another boat.
+                        self.fleet.clear();
                         self.signalk
                             .get_or_insert_with(crate::signalk::SignalKService::new)
                             .connect(stream);
@@ -3614,9 +3654,12 @@ impl RenderState {
                         // is gone as if it were still whole.
                         self.logbook = crate::nav::logbook::Recorder::new(crate::nav::logbook::dir());
                     }
-                    crate::nav::logbook::delete_day(self.logbook.dir(), day);
+                    let gone = crate::nav::logbook::delete_day(self.logbook.dir(), day);
                     self.log_samples.clear();
-                    self.log_state.message = Some(format!("Deleted {day}"));
+                    self.log_state.message = Some(match gone {
+                        Ok(()) => format!("Deleted {day}"),
+                        Err(e) => format!("Could not delete {day}: {e}"),
+                    });
                     self.log_dirty = true;
                 }
                 crate::render::ui::UiAction::ChartUpSet { mode } => {
@@ -3846,6 +3889,9 @@ impl RenderState {
                         // store knows which those are.
                         if let Err(e) = store.update_waypoint(wp) {
                             log::warn!("waypoint rename not saved: {e}");
+                            if let Some(ref mut ui) = self.ui {
+                                ui.routes.status = format!("could not save the waypoint: {e}");
+                            }
                         }
                     }
                     self.refresh_route_rows();
@@ -3917,12 +3963,10 @@ impl RenderState {
                     self.needs_redraw = true;
                 }
                 crate::render::ui::UiAction::ChartFolderOpen { path } => {
-                    if self.chart_load.is_none() {
-                        self.start_chart_folder_load(std::path::PathBuf::from(&path), false);
-                    }
+                    self.start_chart_folder_load(std::path::PathBuf::from(&path), false);
                 }
                 crate::render::ui::UiAction::ChartFolderReload => {
-                    if let (None, Some(dir)) = (&self.chart_load, self.chart_root.clone()) {
+                    if let Some(dir) = self.chart_root.clone() {
                         self.start_chart_folder_load(dir, true);
                     }
                 }
@@ -4052,8 +4096,6 @@ impl RenderState {
 
         output.present();
 
-        self.needs_redraw = false;
-
         if let Some(start) = render_start {
             log::info!("profile.render_total: {} ms", start.elapsed().as_millis());
         }
@@ -4102,18 +4144,8 @@ impl RenderState {
         }
     }
 
-    /// How many missing tiles may be handed to the worker in one frame.
-    ///
-    /// The cap existed because a request was a commitment: the worker built the
-    /// whole batch before reporting anything, so over-requesting meant the next
-    /// view waited behind a screenful of tiles it no longer needed. Requests are
-    /// now cancellable per tile and results stream back as they finish, so the
-    /// budget can be the whole screen — the work that matters starts sooner and
-    /// the work that stops mattering is dropped.
-    /// Kept modest because each candidate costs a chart-coverage query against
-    /// the whole catalogue on the main thread before it is requested; raising
-    /// this to a screenful made the frame itself the bottleneck.
-    const MAX_TILES_PER_FRAME: usize = 32;
+    /// How many tiles may be asked for the first time in one frame.
+    const MAX_NEW_TILES_PER_FRAME: usize = 32;
 
     /// Confine the following draws to a tile's area, or release the scissor.
     /// Draw own ship and the AIS traffic, over everything.
@@ -4515,15 +4547,27 @@ impl RenderState {
         let t_missing = profile_enabled().then(Instant::now);
 
         // 3. Find missing tiles not in cache AND not already requested from worker
+        // All of them go into one request, those asked for before included:
+        // a request replaces the last, and asking for the rest alone dropped
+        // the first ones as often as it added others.
         let mut missing = Vec::new();
+        let mut new = 0;
         let now = Instant::now();
         for tile_id in &self.visible_tiles_cache {
             let key = TileCacheKey::new(*tile_id, self.style_hash);
             if !self.tile_cache.contains(&key)
                 && !self.tile_cache.is_known_empty(&key)
                 && !self.tile_cache.failed_recently(&key, now)
-                && !self.pending_tiles.contains(tile_id)
             {
+                if self.pending_tiles.contains(tile_id) {
+                    missing.push(*tile_id);
+                    continue;
+                }
+                // Each asks the whole catalogue what covers it, here on the
+                // main thread; the rest wait for the next frame.
+                if new >= Self::MAX_NEW_TILES_PER_FRAME {
+                    continue;
+                }
                 // Quick pre-filter: skip tiles with no scale-appropriate charts.
                 // Must match the builder's selection (charts_for_tile_scaled).
                 if let Some(ref catalog) = self.catalog {
@@ -4539,9 +4583,7 @@ impl RenderState {
                     }
                 }
                 missing.push(*tile_id);
-                if missing.len() >= Self::MAX_TILES_PER_FRAME {
-                    break;
-                }
+                new += 1;
             }
         }
 
@@ -4554,7 +4596,7 @@ impl RenderState {
         }
 
         // 4. Send missing tiles to background worker
-        if !missing.is_empty() {
+        if new > 0 {
             if let Some(ref worker) = self.tile_worker {
                 let view_params = crate::tiles::worker::ViewParams {
                     meters_per_pixel: self.camera.zoom,
@@ -5136,6 +5178,18 @@ impl RenderState {
             {
                 ui.charts.chosen = dir.display().to_string();
             }
+            if SETTINGS_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(ref mut ui) = self.ui {
+                    ui.charts.trouble = "Some settings could not be read and are back at their defaults. \
+                                         Check the boat's draft and the alarms."
+                        .into();
+                }
+            }
+            // Charts on a stick that is not there: another folder opens, and
+            // must not pass for the boat's own.
+            if let Some(dir) = Self::saved_chart_folder().filter(|d| !d.is_dir()) {
+                self.chart_folder_failed(&dir, "the folder is not there");
+            }
             // `MANX_ROUTE_NEW="lat,lon;lat,lon;…"` builds a route by the
             // same path a tap takes, so the editor can be captured without
             // a pointer.
@@ -5538,6 +5592,24 @@ impl RenderState {
         Some(crate::paths::config_dir()?.join("settings.json"))
     }
 
+    /// One part of the settings file, or its defaults.
+    fn settings_section<T: Default + serde::de::DeserializeOwned>(key: &str) -> T {
+        let Some(path) = Self::settings_path() else { return T::default() };
+        let Ok(text) = std::fs::read_to_string(&path) else { return T::default() };
+        section_of(&text, key).unwrap_or_else(|e| {
+            log::warn!("ignoring unreadable {key} settings at {}: {e}", path.display());
+            Self::keep_unreadable_settings(&path);
+            T::default()
+        })
+    }
+
+    /// Settings that could not be read are about to be saved over with
+    /// defaults. A copy stays beside them.
+    fn keep_unreadable_settings(path: &std::path::Path) {
+        let _ = std::fs::copy(path, path.with_extension("json.unreadable"));
+        SETTINGS_UNREADABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn save_settings(&self) {
         let (Some(ui), Some(path)) = (self.ui.as_ref(), Self::settings_path()) else {
             return;
@@ -5599,26 +5671,14 @@ impl RenderState {
                 // A settings file from an older build should cost the user
                 // their layout, not their session.
                 log::warn!("ignoring unreadable settings at {}: {e}", path.display());
+                Self::keep_unreadable_settings(&path);
                 None
             }
         }
     }
 
     pub(crate) fn load_weather_settings() -> crate::render::ui::WeatherView {
-        let Some(path) = Self::settings_path() else {
-            return Default::default();
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Default::default();
-        };
-        #[derive(serde::Deserialize)]
-        struct Persisted {
-            #[serde(default)]
-            weather: crate::render::ui::WeatherView,
-        }
-        let mut weather = serde_json::from_str::<Persisted>(&text)
-            .map(|p| p.weather)
-            .unwrap_or_default();
+        let mut weather: crate::render::ui::WeatherView = Self::settings_section("weather");
         // A polar chosen before the rename moved with the rest of Manx's
         // files. The router already followed it there; the Boat window went
         // on naming a folder that no longer exists.
@@ -5632,20 +5692,7 @@ impl RenderState {
     }
 
     pub(crate) fn load_display_settings() -> crate::render::ui::DisplayView {
-        let Some(path) = Self::settings_path() else {
-            return Default::default();
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Default::default();
-        };
-        #[derive(serde::Deserialize)]
-        struct Persisted {
-            #[serde(default)]
-            display: crate::render::ui::DisplayView,
-        }
-        let mut display = serde_json::from_str::<Persisted>(&text)
-            .map(|p| p.display)
-            .unwrap_or_default();
+        let mut display: crate::render::ui::DisplayView = Self::settings_section("display");
         // The angle a twist left is not kept, so neither is the mode.
         if display.chart_up == crate::render::ui::ChartUp::Free {
             display.chart_up = crate::render::ui::ChartUp::North;
@@ -5687,20 +5734,7 @@ impl RenderState {
     }
 
     pub(crate) fn load_logbook_settings() -> crate::render::ui_logbook::LogView {
-        let Some(path) = Self::settings_path() else {
-            return Default::default();
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Default::default();
-        };
-        #[derive(serde::Deserialize)]
-        struct Persisted {
-            #[serde(default)]
-            logbook: crate::render::ui_logbook::LogView,
-        }
-        serde_json::from_str::<Persisted>(&text)
-            .map(|p| p.logbook)
-            .unwrap_or_default()
+        Self::settings_section("logbook")
     }
 
     /// The boat now, as one logbook sample: whatever it sends fresh.
@@ -5928,20 +5962,7 @@ impl RenderState {
     }
 
     pub(crate) fn load_safety_settings() -> crate::render::ui_safety::SafetyView {
-        let Some(path) = Self::settings_path() else {
-            return Default::default();
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Default::default();
-        };
-        #[derive(serde::Deserialize)]
-        struct Persisted {
-            #[serde(default)]
-            safety: crate::render::ui_safety::SafetyView,
-        }
-        serde_json::from_str::<Persisted>(&text)
-            .map(|p| p.safety)
-            .unwrap_or_default()
+        Self::settings_section("safety")
     }
 
     /// The boat's position and whether it is fresh.
@@ -5997,6 +6018,13 @@ impl RenderState {
         self.needs_redraw = true;
     }
 
+    /// The watch with nothing drawn: Manx is in the background, where an
+    /// anchor that drags must be heard all the same.
+    pub fn keep_watch(&mut self) {
+        self.poll_signalk();
+        self.update_watch();
+    }
+
     /// The watch, once a frame: decide every alarm from the boat's state,
     /// sound the ones ringing, and record the track.
     fn update_watch(&mut self) {
@@ -6050,19 +6078,28 @@ impl RenderState {
         let (dangerous, others): (Vec<_>, Vec<_>) = self
             .ais_targets()
             .into_iter()
-            .filter(|t| !t.lost && cpa.held_by(t.cpa))
+            .filter(|t| !t.lost && cpa.held_by(t.cpa, t.opening))
             .partition(|t| cpa.triggered_by(t.cpa));
         let say = |targets: Vec<crate::render::ui_ais::AisTarget>| {
             targets
                 .into_iter()
             .map(|t| {
-                let (d, s) = t.cpa.unwrap_or_default();
                 let name = t.label.clone().unwrap_or_else(|| "unnamed vessel".into());
-                (t.id, format!("{name} — {:.2} NM in {:.0} min", d / 1852.0, s / 60.0))
+                let how_near = match t.cpa {
+                    Some((d, s)) => format!("{:.2} NM in {:.0} min", d / 1852.0, s / 60.0),
+                    None => format!("{:.2} NM off, going clear", t.opening.unwrap_or_default() / 1852.0),
+                };
+                (t.id, format!("{name} — {how_near}"))
             })
             .collect()
         };
-        self.alarms.set_collisions(say(dangerous), say(others), now);
+        if self.own_motion().is_none() && self.fleet.own.position().is_some() {
+            // The GPS has dropped out: nothing can be said of an approach,
+            // least of all that a ship already closing is no danger.
+            self.alarms.keep_collisions("own position lost, closest approach unknown");
+        } else {
+            self.alarms.set_collisions(say(dangerous), say(others), now);
+        }
 
         if sound && self.alarms.due(now) {
             crate::sound::alarm();
@@ -6140,20 +6177,7 @@ impl RenderState {
     }
 
     pub(crate) fn load_boat_settings() -> crate::render::ui::BoatView {
-        let Some(path) = Self::settings_path() else {
-            return Default::default();
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Default::default();
-        };
-        #[derive(serde::Deserialize)]
-        struct Persisted {
-            #[serde(default)]
-            boat: crate::render::ui::BoatView,
-        }
-        serde_json::from_str::<Persisted>(&text)
-            .map(|p| p.boat)
-            .unwrap_or_default()
+        Self::settings_section("boat")
     }
 
     /// Project the boat onto the screen for the overlay.
@@ -6481,9 +6505,15 @@ impl RenderState {
                 let (wx, wy) = crate::render::projection::Projection::to_mercator(lat, lon);
                 let screen = self.camera.world_to_screen(wx, wy);
 
+                let mut opening = None;
                 let approach = own.and_then(|own| {
-                    let c = cpa(own, target.motion_now()?)?;
-                    (!c.past).then_some((c.distance_m as f32, c.seconds as f32))
+                    let theirs = target.motion_now()?;
+                    let c = cpa(crate::geo::still_if_slow(own), crate::geo::still_if_slow(theirs))?;
+                    if c.past {
+                        opening = Some(crate::geo::distance_m(own.at, theirs.at) as f32);
+                        return None;
+                    }
+                    Some((c.distance_m as f32, c.seconds as f32))
                 });
 
                 Some(crate::render::ui_ais::AisTarget {
@@ -6496,6 +6526,7 @@ impl RenderState {
                     under_way: target.under_way(),
                     lost: target.is_lost(),
                     cpa: approach,
+                    opening,
                 })
             })
             .collect()
@@ -6505,14 +6536,19 @@ impl RenderState {
     fn poll_signalk(&mut self) {
         let Some(ref sk) = self.signalk else { return };
         let events = sk.poll();
+        self.fleet.notice_sleep(Instant::now(), chrono::Utc::now());
         if events.is_empty() {
             return;
         }
         for event in events {
             match event {
                 crate::signalk::service::Event::Status(s) => {
-                    if s.is_connected() {
-                        self.fleet.reconnected();
+                    match s {
+                        crate::signalk::service::Status::Connected(_) => self.fleet.reconnected(),
+                        // What was under way when Disconnect was pressed
+                        // arrived after the readings were cleared.
+                        crate::signalk::service::Status::Disconnected => self.fleet.clear(),
+                        _ => {}
                     }
                     if let Some(ref mut ui) = self.ui {
                         ui.instruments.connected = s.is_connected();
@@ -6940,8 +6976,8 @@ impl RenderState {
             if let Some(ref mut ui) = self.ui {
                 ui.routes.status = format!("could not save the route: {e}");
             }
+            // The route in use has changed all the same: go on below.
             log::warn!("route edit not saved: {e}");
-            return;
         }
 
         if let Some(target) = steering_to {
@@ -8571,9 +8607,7 @@ impl RenderState {
         if reload_after_install {
             self.refresh_installed();
             if let Some(dir) = self.chart_root.clone() {
-                if self.chart_load.is_none() {
-                    self.start_chart_folder_load(dir, true);
-                }
+                self.start_chart_folder_load(dir, true);
             }
         }
     }
@@ -8701,7 +8735,7 @@ impl RenderState {
             || self
                 .ui
                 .as_ref()
-                .map(|u| u.weather.busy || u.boat.busy)
+                .map(|u| u.weather.busy || u.boat.busy || u.shop.busy)
                 .unwrap_or(false)
     }
 
@@ -8928,6 +8962,17 @@ fn chart_folder_in_settings(text: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod chart_folder_tests {
     use super::chart_folder_in_settings;
+
+    /// A part that cannot be read is an error, so that it is kept and said,
+    /// not taken for one that was never saved.
+    #[test]
+    fn an_unreadable_part_of_the_settings_is_not_an_absent_one() {
+        use super::section_of;
+        assert_eq!(section_of::<u32>(r#"{"a": 7}"#, "a").unwrap(), 7);
+        assert_eq!(section_of::<u32>(r#"{"a": 7}"#, "b").unwrap(), 0);
+        assert!(section_of::<u32>(r#"{"a": "seven"}"#, "a").is_err());
+        assert!(section_of::<u32>(r#"{"a": 7"#, "a").is_err());
+    }
 
     /// On every alignment a device may ask for, slots neither overlap nor
     /// start off it.

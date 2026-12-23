@@ -2355,6 +2355,17 @@ impl ApplicationHandler for App {
             }
         }
 
+        if self.suspended {
+            if let Some(state) = self.state.as_mut().filter(|s| s.watch_active() || s.signalk_live()) {
+                state.keep_watch();
+                let next = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            return;
+        }
+
         if let Some(ref state) = self.state {
             if state.needs_redraw() {
                 // Immediate redraw for user interaction

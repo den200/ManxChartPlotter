@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use super::delta::Delta;
-use super::state::Vessel;
+use super::state::{Vessel, STALE_AFTER};
 
 /// How old a value was when it arrived, from the server's timestamps.
 ///
@@ -251,6 +251,8 @@ pub struct Fleet {
     /// What the server calls our vessel, learned from its greeting.
     self_context: Option<String>,
     clock: ServerClock,
+    /// When `notice_sleep` last looked.
+    awake: Option<(Instant, DateTime<Utc>)>,
 }
 
 impl Fleet {
@@ -270,6 +272,23 @@ impl Fleet {
         self.self_context.as_deref()
     }
 
+    /// Notice that the computer slept. Its monotonic clock, which ages every
+    /// reading, stood still meanwhile; the wall clock did not. Without this a
+    /// laptop opened in the morning shows last night's position as live. The
+    /// wall clock being set ahead looks the same, and costs one reading.
+    pub fn notice_sleep(&mut self, now: Instant, now_utc: DateTime<Utc>) {
+        if let Some((then, then_utc)) = self.awake.replace((now, now_utc)) {
+            let steady = now.duration_since(then);
+            let slept = (now_utc - then_utc).to_std().unwrap_or_default().saturating_sub(steady);
+            if slept > STALE_AFTER {
+                self.own.age_all(slept);
+                for target in self.targets.values_mut() {
+                    target.vessel.age_all(slept);
+                }
+            }
+        }
+    }
+
     /// Route a delta to whichever vessel it is about.
     pub fn apply(&mut self, delta: &Delta) {
         self.apply_at(delta, Instant::now(), Utc::now());
@@ -285,7 +304,10 @@ impl Fleet {
             .iter()
             .map(|u| match u.sent {
                 Some(sent) => {
-                    let (late, by) = self.clock.late(u.source.as_deref().unwrap_or(""), sent, now_utc, now);
+                    // By path as well: the server stamps what it only
+                    // remembers under the same source as what is live.
+                    let source = format!("{} {}", u.source.as_deref().unwrap_or(""), u.path);
+                    let (late, by) = self.clock.late(&source, sent, now_utc, now);
                     older += by;
                     late
                 }
@@ -407,6 +429,20 @@ mod tests {
         );
         let age = fleet.own.get("navigation.headingTrue").unwrap().age();
         assert!(age >= Duration::from_secs(600) && age < Duration::from_secs(601), "{age:?}");
+    }
+
+    /// The lid shut for eight hours: the monotonic clock moved a second, the
+    /// wall clock all night. Nothing held is live any more.
+    #[test]
+    fn what_was_held_through_a_sleep_is_old() {
+        let mut fleet = Fleet::default();
+        let now = Instant::now();
+        fleet.notice_sleep(now, here());
+        fleet.apply_at(&delta_for(None, POSITION), now, here());
+        fleet.notice_sleep(now + Duration::from_secs(1), here() + chrono::TimeDelta::seconds(1));
+        assert!(!fleet.own.get("navigation.position").unwrap().is_stale());
+        fleet.notice_sleep(now + Duration::from_secs(2), here() + chrono::TimeDelta::hours(8));
+        assert!(fleet.own.get("navigation.position").unwrap().is_stale());
     }
 
     /// A value with no timestamp is aged from its arrival, as before.

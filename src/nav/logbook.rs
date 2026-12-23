@@ -369,9 +369,14 @@ pub fn day_bytes(dir: &Path, day: NaiveDate) -> u64 {
         .sum()
 }
 
-pub fn delete_day(dir: &Path, day: NaiveDate) {
-    let _ = std::fs::remove_file(log_path(dir, day));
-    let _ = std::fs::remove_file(notes_path(dir, day));
+pub fn delete_day(dir: &Path, day: NaiveDate) -> std::io::Result<()> {
+    for path in [log_path(dir, day), notes_path(dir, day)] {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 // ---- notes -----------------------------------------------------------------
@@ -397,7 +402,8 @@ impl Note {
 /// A day's notes, in time order. One JSON object a line, so a note is an
 /// append and a damaged line loses only itself.
 pub fn read_notes(dir: &Path, day: NaiveDate) -> Vec<Note> {
-    let text = std::fs::read_to_string(notes_path(dir, day)).unwrap_or_default();
+    let bytes = std::fs::read(notes_path(dir, day)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
     let mut notes: Vec<Note> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     notes.sort_by_key(|n| n.t);
     notes
@@ -411,7 +417,8 @@ pub fn add_note(dir: &Path, note: &Note) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(notes_path(dir, day_of(note.t)))?;
-    writeln!(f, "{line}")?;
+    // On a line of its own, whatever a power cut left before it.
+    writeln!(f, "\n{line}")?;
     f.sync_data()
 }
 
@@ -919,6 +926,22 @@ mod tests {
         assert_eq!(sum.max_tws, Some(19.5));
         assert_eq!(sum.max_aws, None, "no wind instrument, no maximum");
         assert_eq!(sum.avg_sog(), Some(0.0), "she never moved over ground");
+    }
+
+    /// A note cut short by a power cut, in the middle of a letter, loses
+    /// itself: not the notes before it, nor the next one written.
+    #[test]
+    fn a_note_cut_short_costs_only_itself() {
+        let dir = scratch("cut-note");
+        let note = |t, text: &str| Note { t, lat: None, lon: None, text: text.into() };
+        let (first, last) = (note(1_790_000_000, "Tea"), note(1_790_000_600, "Reefed"));
+        add_note(&dir, &first).unwrap();
+        let path = notes_path(&dir, day_of(first.t));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend(b"{\"t\":1790000300,\"text\":\"L\xc3");
+        std::fs::write(&path, bytes).unwrap();
+        add_note(&dir, &last).unwrap();
+        assert_eq!(read_notes(&dir, day_of(first.t)), vec![first, last]);
     }
 
     #[test]

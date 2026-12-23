@@ -74,6 +74,23 @@ pub struct RouteStore {
     pub waypoints: WaypointSet,
     loose: Vec<Uuid>,
     routes: Vec<StoredRoute>,
+    /// The files that could not be read. Nothing is written over them.
+    unread: BTreeSet<PathBuf>,
+}
+
+/// Whether two marks are one to anybody who knows only names and places.
+fn same_mark(a: &Waypoint, b: &Waypoint) -> bool {
+    a.name == b.name
+        && (a.position.lat - b.position.lat).abs() < 1e-7
+        && (a.position.lon - b.position.lon).abs() < 1e-7
+}
+
+/// A document not in the store's own shape: one route a file, and the loose
+/// waypoints in theirs.
+fn is_foreign(doc: &gpx::GpxDocument, path: &Path) -> bool {
+    doc.routes.len() > 1
+        || (!doc.routes.is_empty() && !doc.loose.is_empty())
+        || (!doc.loose.is_empty() && path.file_name().is_none_or(|n| n != WAYPOINTS_FILE))
 }
 
 impl RouteStore {
@@ -95,6 +112,7 @@ impl RouteStore {
             waypoints: WaypointSet::default(),
             loose: Vec::new(),
             routes: Vec::new(),
+            unread: BTreeSet::new(),
         };
         let mut problems = Vec::new();
 
@@ -105,34 +123,39 @@ impl RouteStore {
             .collect();
         paths.sort();
 
+        let mut docs = Vec::new();
         for path in paths {
-            let text = match std::fs::read_to_string(&path) {
-                Ok(t) => t,
+            let read = std::fs::read_to_string(&path)
+                .map_err(StoreError::Io)
+                .and_then(|text| gpx::parse(&text).map_err(|e| StoreError::Gpx(path.clone(), e)));
+            match read {
+                Ok(doc) => docs.push((doc, path)),
                 Err(e) => {
-                    problems.push(StoreError::Io(e));
-                    continue;
+                    problems.push(e);
+                    store.unread.insert(path);
                 }
-            };
-            let doc = match gpx::parse(&text) {
-                Ok(d) => d,
-                Err(e) => {
-                    problems.push(StoreError::Gpx(path.clone(), e));
-                    continue;
-                }
-            };
+            }
+        }
+        // The user's own files before any dropped in from elsewhere, and all
+        // of them before one is written: re-homing a dropped file saves the
+        // loose waypoints, and those not read yet would be gone. The
+        // waypoints' own file has the last word on them, so it goes first.
+        docs.sort_by_key(|(doc, path)| (is_foreign(doc, path), path.file_name().is_none_or(|n| n != WAYPOINTS_FILE)));
+        for (doc, path) in docs {
             store.absorb(doc, &path, &mut problems);
         }
         Ok((store, problems))
     }
 
     fn absorb(&mut self, doc: gpx::GpxDocument, path: &Path, problems: &mut Vec<StoreError>) {
-        let is_waypoints_file = path.file_name().is_some_and(|n| n == WAYPOINTS_FILE);
-        let foreign_shape = doc.routes.len() > 1
-            || (!doc.routes.is_empty() && !doc.loose.is_empty())
-            || (!doc.loose.is_empty() && !is_waypoints_file);
+        let foreign_shape = is_foreign(&doc, path);
 
+        // As with the routes below, the first read is kept: an older copy of
+        // a route must not move the marks of the one in use.
         for wp in doc.waypoints.iter() {
-            self.waypoints.insert(wp.clone());
+            if self.waypoints.get(wp.id).is_none() {
+                self.waypoints.insert(wp.clone());
+            }
         }
         for id in &doc.loose {
             if !self.loose.contains(id) {
@@ -244,28 +267,23 @@ impl RouteStore {
     pub fn merge_fetched(
         &mut self,
         mut route: Route,
-        mut wps: Vec<Waypoint>,
+        wps: Vec<Waypoint>,
     ) -> Result<Option<String>, StoreError> {
-        type Mark<'a> = (crate::geo::LatLon, &'a str);
         let mut kept = None;
         if let Some(local) = self.route(route.id) {
-            let fetched: Vec<Mark> = route
+            let fetched: Vec<&Waypoint> = route
                 .waypoints
                 .iter()
                 .filter_map(|id| wps.iter().find(|w| w.id == *id))
-                .map(|w| (w.position, w.name.as_str()))
                 .collect();
-            let mine: Vec<Mark> = local
+            let mine: Vec<&Waypoint> = local
                 .waypoints
                 .iter()
                 .filter_map(|id| self.waypoints.get(*id))
-                .map(|w| (w.position, w.name.as_str()))
                 .collect();
             let same = local.name == route.name
                 && mine.len() == fetched.len()
-                && mine.iter().zip(&fetched).all(|((a, an), (b, bn))| {
-                    (a.lat - b.lat).abs() < 1e-7 && (a.lon - b.lon).abs() < 1e-7 && an == bn
-                });
+                && mine.iter().zip(&fetched).all(|(a, b)| same_mark(a, b));
             if same {
                 return Ok(None);
             }
@@ -279,19 +297,23 @@ impl RouteStore {
                 .map(|r| r.id)
                 .unwrap_or_else(Uuid::new_v4);
             route.name = copy;
-            // Its marks come back under the local marks' ids; inserted as
-            // they are they would move the kept route's waypoints.
-            for wp in wps.iter_mut() {
-                let fresh = Uuid::new_v4();
-                for id in route.waypoints.iter_mut() {
-                    if *id == wp.id {
+        }
+        for mut wp in wps {
+            // A mark known here and unchanged stays as it is, symbol and
+            // all. One that differs comes under a new id: under its own it
+            // would move the mark in every route that uses it here. A copy
+            // beside our own route shares no marks with it.
+            match self.waypoints.get(wp.id) {
+                Some(mine) if kept.is_none() && same_mark(mine, &wp) => continue,
+                Some(_) => {
+                    let fresh = Uuid::new_v4();
+                    for id in route.waypoints.iter_mut().filter(|id| **id == wp.id) {
                         *id = fresh;
                     }
+                    wp.id = fresh;
                 }
-                wp.id = fresh;
+                None => {}
             }
-        }
-        for wp in wps {
             self.waypoints.insert(wp);
         }
         self.upsert_route(route)?;
@@ -455,6 +477,14 @@ impl RouteStore {
     fn save_loose(&self) -> Result<(), StoreError> {
         let path = self.dir.join(WAYPOINTS_FILE);
         let wps: Vec<&Waypoint> = self.loose_waypoints().collect();
+        if self.unread.contains(&path) && path.exists() {
+            let aside = path.with_extension("gpx.unreadable");
+            // Never over one set aside before.
+            if aside.exists() {
+                return Err(std::io::Error::other(format!("{} is in the way", aside.display())).into());
+            }
+            std::fs::rename(&path, &aside)?;
+        }
         if wps.is_empty() {
             match std::fs::remove_file(&path) {
                 Ok(()) => return Ok(()),
@@ -473,7 +503,7 @@ impl RouteStore {
         let short = &route.id.simple().to_string()[..8];
         let name = format!("route-{}-{short}.gpx", slug(&route.name));
         let candidate = self.dir.join(name);
-        if !taken.contains(candidate.as_path()) {
+        if !taken.contains(candidate.as_path()) && !self.unread.contains(&candidate) {
             return candidate;
         }
         // Same name and same id-prefix twice is vanishing rare; fall back to
@@ -540,6 +570,72 @@ mod tests {
                 .push(store.waypoints.insert(Waypoint::new(name, lat, lon)));
         }
         route
+    }
+
+    /// A file dropped in from elsewhere is re-homed at start, which writes
+    /// the waypoints' file: what was in it must be there still, and one that
+    /// cannot be read must be kept as it is.
+    #[test]
+    fn a_dropped_file_costs_no_waypoints() {
+        let foreign = r#"<gpx version="1.1" creator="x"><wpt lat="56.1" lon="11.1"><name>Theirs</name></wpt></gpx>"#;
+        for broken in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(WAYPOINTS_FILE);
+            let (mut store, _) = RouteStore::open(dir.path()).unwrap();
+            store.upsert_waypoint(Waypoint::new("Mine", 56.0, 11.0)).unwrap();
+            if broken {
+                std::fs::write(&file, "<gpx><wpt lat=").unwrap();
+            }
+            std::fs::write(dir.path().join("a-dropped.gpx"), foreign).unwrap();
+            RouteStore::open(dir.path()).unwrap();
+            let (store, _) = RouteStore::open(dir.path()).unwrap();
+            let mut names: Vec<_> = store.loose_waypoints().map(|w| w.name.as_str()).collect();
+            names.sort();
+            if broken {
+                assert_eq!(names, ["Theirs"]);
+                let kept = std::fs::read_to_string(file.with_extension("gpx.unreadable")).unwrap();
+                assert_eq!(kept, "<gpx><wpt lat=");
+            } else {
+                assert_eq!(names, ["Mine", "Theirs"]);
+            }
+        }
+    }
+
+    /// An old copy of a route, dropped in beside it, does not move its marks.
+    #[test]
+    fn an_old_copy_of_a_route_moves_no_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = RouteStore::open(dir.path()).unwrap();
+        let route = kattegat_route(&mut store);
+        let (id, first) = (route.id, route.waypoints[0]);
+        store.upsert_route(route).unwrap();
+        std::fs::write(dir.path().join("zz-old.gpx"), store.route_gpx(id).unwrap()).unwrap();
+        let mut moved = store.waypoints.get(first).unwrap().clone();
+        moved.position.lat = 56.5;
+        store.update_waypoint(moved).unwrap();
+
+        let (store, problems) = RouteStore::open(dir.path()).unwrap();
+        assert_eq!(problems.len(), 1);
+        assert_eq!(store.waypoints.get(first).unwrap().position.lat, 56.5);
+    }
+
+    /// A route new to us that shares a mark with one of ours: ours stays
+    /// where it is.
+    #[test]
+    fn a_fetched_route_moves_no_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = RouteStore::open(dir.path()).unwrap();
+        let route = kattegat_route(&mut store);
+        let (id, first) = (route.id, route.waypoints[0]);
+        store.upsert_route(route).unwrap();
+        let (mut theirs, mut wps) = as_the_server_returns_it(&store, id);
+        theirs.id = Uuid::new_v4();
+        wps[0].position.lat = 57.0;
+        let new = theirs.id;
+        assert_eq!(store.merge_fetched(theirs, wps).unwrap(), None);
+        assert_eq!(store.waypoints.get(first).unwrap().position.lat, 56.4162345);
+        let theirs = store.route(new).unwrap().waypoints[0];
+        assert_eq!(store.waypoints.get(theirs).unwrap().position.lat, 57.0);
     }
 
     /// What Signal K hands back for a route: its id and name, and marks

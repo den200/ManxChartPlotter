@@ -229,6 +229,7 @@ impl Camera {
 
     /// Convert world coordinates to screen coordinates
     pub fn world_to_screen(&self, world_x: f64, world_y: f64) -> Vec2 {
+        let world_x = crate::render::projection::Projection::nearest_x(world_x, self.position.x);
         if self.tilt <= 0.0 {
             let half_w = self.viewport_width as f64 / 2.0;
             let half_h = self.viewport_height as f64 / 2.0;
@@ -440,6 +441,18 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Fiji side by side: from 179.9 E, a mark at 179.9 W is 0.2° to the
+    /// right, and one at 179.7 E as far to the left.
+    #[test]
+    fn a_mark_across_the_date_line_is_beside_it() {
+        use crate::render::projection::Projection;
+        let cam = Camera::new(Projection::lon_to_x(179.9), 0.0, 100.0, 800.0, 600.0);
+        let at = |lon| cam.world_to_screen(Projection::lon_to_x(lon), 0.0).x as f64 - 400.0;
+        let expected = Projection::lon_to_x(0.2) / 100.0;
+        assert!((at(-179.9) - expected).abs() < 0.1, "{}", at(-179.9));
+        assert!((at(179.7) + expected).abs() < 0.1, "{}", at(179.7));
+    }
 
     /// Mercator stretches the ground by 1/cos(latitude). At 10 Mercator
     /// metres a pixel: 10 m of ground at the equator, 5 m at 60°N. So six

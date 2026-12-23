@@ -96,6 +96,7 @@ fn ais_symbol(
 /// which at close zoom is several pixels of boat jumping about in her berth.
 fn world(lat: f64, lon: f64, origin: [f64; 2]) -> [f32; 2] {
     let (x, y) = crate::render::projection::Projection::to_mercator(lat, lon);
+    let x = crate::render::projection::Projection::nearest_x(x, origin[0]);
     [(x - origin[0]) as f32, (y - origin[1]) as f32]
 }
 

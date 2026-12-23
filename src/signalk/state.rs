@@ -84,6 +84,13 @@ impl Vessel {
 
     /// Every timestamped reading turns out to be this much older than was
     /// thought when it arrived.
+    /// Everything held is older than it was taken for: the computer slept.
+    pub fn age_all(&mut self, by: Duration) {
+        for reading in self.readings.values_mut() {
+            reading.late += by;
+        }
+    }
+
     pub fn age_stamped(&mut self, by: Duration) {
         for reading in self.readings.values_mut().filter(|r| r.stamped) {
             reading.late += by;

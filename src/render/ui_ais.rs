@@ -37,6 +37,8 @@ pub struct AisTarget {
     pub lost: bool,
     /// Closest approach, when it could be computed: metres and seconds.
     pub cpa: Option<(f32, f32)>,
+    /// How far off it is, metres, once the closest approach is past.
+    pub opening: Option<f32>,
 }
 
 /// How near, and how soon, before a target is called dangerous. Set by the
@@ -58,9 +60,12 @@ impl CpaAlarm {
 
 impl CpaAlarm {
     /// Outside the limits, but not by enough to clear an alarm already
-    /// raised: within a fifth of them.
-    pub fn held_by(&self, cpa: Option<(f32, f32)>) -> bool {
+    /// raised: within a fifth of them, or past the closest point (`opening`)
+    /// but still nearer than the limit. Two boats swinging at anchor pass
+    /// and approach by turns, and each turn rang as a new alarm.
+    pub fn held_by(&self, cpa: Option<(f32, f32)>, opening: Option<f32>) -> bool {
         CpaAlarm { distance_m: self.distance_m * 1.2, seconds: self.seconds * 1.2 }.triggered_by(cpa)
+            || opening.is_some_and(|range_m| range_m < self.distance_m)
     }
 }
 
@@ -191,6 +196,7 @@ mod tests {
             under_way: true,
             lost: false,
             cpa: None,
+            opening: None,
         }
     }
 
