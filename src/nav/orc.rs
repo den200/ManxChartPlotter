@@ -121,10 +121,7 @@ fn fetch_country(agent: &ureq::Agent, country: &str, cache_dir: &Path) -> Result
     // The server prepends a UTF-8 BOM; serde_json refuses it.
     let text = text.trim_start_matches('\u{feff}').to_string();
     is_rms_list(&text)?;
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, &text).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    let _ = crate::paths::write_whole(&path, text.as_bytes());
     Ok(text)
 }
 

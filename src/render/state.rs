@@ -666,6 +666,8 @@ pub struct RenderState {
     /// The names on the charts, once the search has been opened, and the
     /// flag that stops their being read.
     place_names: crate::nav::places::PlaceNames,
+    /// Charts of this folder that could not be read.
+    unread: std::collections::BTreeSet<String>,
     place_stop: Arc<std::sync::atomic::AtomicBool>,
     /// The last place planned to by name, and the position it stands for.
     named_place: Option<(String, String)>,
@@ -1055,7 +1057,8 @@ fn sample_grid_for(
 }
 
 impl RenderState {
-    pub async fn new(window: Arc<Window>) -> Self {
+    /// The error says what the machine's graphics would not do.
+    pub async fn new(window: Arc<Window>) -> Result<Self, String> {
         let size = window.inner_size();
         let scale_factor = window.scale_factor() as f32;
         let effective_ppmm = 4.0 * scale_factor; // 96 DPI base = 4.0 ppmm
@@ -1066,7 +1069,7 @@ impl RenderState {
             ..Default::default()
         });
 
-        let surface = instance.create_surface(window.clone()).expect("Failed to create surface");
+        let surface = instance.create_surface(window.clone()).map_err(|e| format!("no drawing surface: {e}"))?;
 
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -1075,7 +1078,7 @@ impl RenderState {
                 force_fallback_adapter: false,
             })
             .await
-            .expect("Failed to find adapter");
+            .ok_or("no graphics driver that Manx can use")?;
 
         let adapter_info = adapter.get_info();
         super::set_msaa_samples(super::choose_msaa_samples(&adapter_info));
@@ -1101,7 +1104,7 @@ impl RenderState {
                 None,
             )
             .await
-            .expect("Failed to create device");
+            .map_err(|e| format!("the graphics driver refused: {e}"))?;
 
         let surface_caps = surface.get_capabilities(&adapter);
         // Prefer a NON-sRGB (UNORM) surface. S-52 palette colors (from
@@ -1637,7 +1640,7 @@ impl RenderState {
             }
         };
 
-        Self {
+        Ok(Self {
             // MANX_DUMP_DRAW=<path> records what the draw pass issued.
             draw_log: std::env::var("MANX_DUMP_DRAW")
                 .ok()
@@ -1709,6 +1712,7 @@ impl RenderState {
             pick_anchor: None,
             pick_name: None,
             place_names: Default::default(),
+            unread: Default::default(),
             place_stop: Default::default(),
             named_place: None,
             ui_zoom: 1.0,
@@ -1771,7 +1775,7 @@ impl RenderState {
             cached_visible_line_styles_key: 0,
             last_line_uniforms_key: 0,
             pending_capture: None,
-        }
+        })
     }
 
     /// Load chart data and create vertex buffers
@@ -2247,6 +2251,35 @@ impl RenderState {
         self.needs_redraw = true;
     }
 
+    /// Charts that could not be read: said over the chart, each of them once.
+    fn note_unread(&mut self, names: Vec<String>) {
+        let known = self.unread.len();
+        self.unread.extend(names);
+        if self.unread.len() == known {
+            return;
+        }
+        if let Some(ref mut ui) = self.ui {
+            let names: Vec<&str> = self.unread.iter().map(String::as_str).collect();
+            let more = match names.len().saturating_sub(5) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            ui.charts.trouble = format!(
+                "Charts that could not be read: {}{more}. Dangers only they show are missing here.",
+                names[..names.len().min(5)].join(", ")
+            );
+        }
+        self.needs_redraw = true;
+    }
+
+    /// The chart folder itself could not be opened: a stick not plugged in.
+    pub fn chart_folder_failed(&mut self, dir: &std::path::Path, why: &str) {
+        if let Some(ref mut ui) = self.ui {
+            ui.charts.trouble = format!("The charts in {} could not be opened: {why}", dir.display());
+        }
+        self.needs_redraw = true;
+    }
+
     /// Take a finished chart load, if one has arrived.
     fn poll_chart_load(&mut self) {
         // A folder waiting for its licence agreement: keep the question on
@@ -2269,10 +2302,13 @@ impl RenderState {
         match result {
             Ok((catalog, keys, decryptor)) => {
                 let found = catalog.charts.len();
-                let unread = match catalog.unreadable.as_slice() {
+                let mut unread = match catalog.unreadable.as_slice() {
                     [] => String::new(),
                     bad => format!(" — {} could not be read: {}", bad.len(), bad.join(", ")),
                 };
+                if !catalog.withdrawn.is_empty() {
+                    unread += &format!(" — withdrawn by their producer: {}", catalog.withdrawn.join(", "));
+                }
                 log::info!("chart folder {}: {found} cells", dir.display());
                 let view = keep_view.then(|| self.camera.clone());
                 self.set_chart_root(dir.clone());
@@ -2293,8 +2329,9 @@ impl RenderState {
             Err(e) => {
                 if let Some(ref mut ui) = self.ui {
                     ui.charts.loading = false;
-                    ui.charts.status = e;
+                    ui.charts.status = e.clone();
                 }
+                self.chart_folder_failed(&dir, &e);
             }
         }
         self.needs_redraw = true;
@@ -2773,6 +2810,8 @@ impl RenderState {
             }
         }
 
+        self.unread.clear();
+        self.note_unread(catalog_arc.unreadable.clone());
         self.catalog = Some(catalog_arc);
         self.forget_place_names();
         self.keys = Some(keys_arc);
@@ -3874,6 +3913,11 @@ impl RenderState {
                         self.start_chart_folder_load(std::path::PathBuf::from(&path), false);
                     }
                 }
+                crate::render::ui::UiAction::ChartFolderReload => {
+                    if let (None, Some(dir)) = (&self.chart_load, self.chart_root.clone()) {
+                        self.start_chart_folder_load(dir, true);
+                    }
+                }
                 crate::render::ui::UiAction::WeatherSheetToggle => {
                     let (showing, empty) = match self.ui.as_mut() {
                         Some(u) => {
@@ -4266,6 +4310,9 @@ impl RenderState {
         if !self.deferred_tile_results.is_empty() {
             self.needs_redraw = true;
         }
+
+        let unread = self.tile_worker.as_ref().map(|w| w.poll_unread()).unwrap_or_default();
+        self.note_unread(unread);
 
         // 2. Poll worker for completed tile packets and upload to GPU (capped)
         if let Some(ref worker) = self.tile_worker {
@@ -5519,10 +5566,7 @@ impl RenderState {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        // Written aside and renamed into place: power on a boat goes when it
-        // goes, and a settings file cut off mid-write would lose everything.
-        let tmp = path.with_extension("json.tmp");
-        if let Err(e) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)) {
+        if let Err(e) = crate::paths::write_whole(&path, json.as_bytes()) {
             // Not fatal: the session works, it just will not be remembered.
             log::warn!("could not save settings to {}: {e}", path.display());
         }
@@ -7654,7 +7698,7 @@ impl RenderState {
         }
         let slug = crate::nav::orc::slug(&hit.class);
         let path = dir.join(format!("{slug}.pol"));
-        if let Err(e) = std::fs::write(&path, &hit.pol) {
+        if let Err(e) = crate::paths::write_whole(&path, hit.pol.as_bytes()) {
             ui.boat.status = format!("could not write the polar: {e}");
             return;
         }

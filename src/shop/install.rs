@@ -170,7 +170,7 @@ fn unpack(
         }
         let mut bytes = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut bytes)?;
-        std::fs::write(&path, &bytes)?;
+        crate::paths::write_whole(&path, &bytes)?;
         if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("oesu") || e.eq_ignore_ascii_case("oernc"))
@@ -183,7 +183,7 @@ fn unpack(
     // that is not the ChartList, so the name only has to differ from that.
     let set_dir = staging.join(set_name);
     std::fs::create_dir_all(&set_dir)?;
-    std::fs::write(set_dir.join(format!("{set_name}.XML")), keys_xml)?;
+    crate::paths::write_whole(&set_dir.join(format!("{set_name}.XML")), keys_xml.as_ref())?;
     Ok(cells)
 }
 

@@ -303,10 +303,10 @@ fn main() {
     let source = match args.get(1) {
         Some(p) => {
             let path = PathBuf::from(p);
-            if path.is_dir() {
-                ChartSource::Directory(path)
-            } else {
+            if path.is_file() {
                 ChartSource::SingleFile(path)
+            } else {
+                ChartSource::Directory(path)
             }
         }
         None => match RenderState::remembered_chart_folder() {
@@ -1968,6 +1968,9 @@ fn scan_charts_mode(dir_path: &str) {
 struct App {
     source: ChartSource,
     state: Option<RenderState>,
+    /// The window of a start that found no graphics to use, kept open to
+    /// say so in its title.
+    dead_window: Option<Arc<Window>>,
     // For single file mode
     chart_data: Option<ChartData>,
     // For directory mode (Arc for sharing with RenderState)
@@ -2054,6 +2057,7 @@ impl App {
         Self {
             source,
             state: None,
+            dead_window: None,
             chart_data: None,
             keys: Arc::new(KeyStore::new()),
             last_mouse_pos: PhysicalPosition::new(0.0, 0.0),
@@ -2127,6 +2131,7 @@ impl App {
         let mut decryptor = CachedDecryptor::open("license");
 
         // Build catalog (needs mutable decryptor for header parsing)
+        let mut failed = None;
         let catalog = match ChartCatalog::from_chart_folder(&dir, &self.keys, &mut decryptor) {
             Ok(c) => {
                 println!("{}", c.summary());
@@ -2143,6 +2148,7 @@ impl App {
             // read. Still a working plotter, on the world map.
             Err(e) => {
                 eprintln!("Failed to build catalog: {}", e);
+                failed = Some(e.to_string());
                 ChartCatalog::new()
             }
         };
@@ -2153,6 +2159,9 @@ impl App {
             // the catalogue picks it up the same way.
             state.set_chart_root(dir.clone());
             state.load_catalog(catalog, Arc::clone(&self.keys), decryptor);
+            if let Some(why) = failed {
+                state.chart_folder_failed(&dir, &why);
+            }
         }
     }
 
@@ -2406,7 +2415,7 @@ impl ApplicationHandler for App {
                 state.recreate_surface();
             }
         }
-        if self.state.is_none() {
+        if self.state.is_none() && self.dead_window.is_none() {
             let title = match &self.source {
                 ChartSource::TestTriangle => "Manx - Test Triangle (pass chart path to render)",
                 ChartSource::SingleFile(_) => "Manx - Chart Viewer",
@@ -2424,11 +2433,27 @@ impl ApplicationHandler for App {
                 None => attrs.with_inner_size(winit::dpi::LogicalSize::new(1024, 768)),
             };
 
-            let window = Arc::new(
-                event_loop.create_window(attrs).expect("Failed to create window"),
-            );
+            let window = match event_loop.create_window(attrs) {
+                Ok(w) => Arc::new(w),
+                Err(e) => {
+                    eprintln!("Manx cannot open a window: {e}");
+                    log::error!("cannot open a window: {e}");
+                    event_loop.exit();
+                    return;
+                }
+            };
 
-            let mut state = pollster::block_on(RenderState::new(window));
+            let mut state = match pollster::block_on(RenderState::new(window.clone())) {
+                Ok(s) => s,
+                Err(e) => {
+                    // Nothing can be drawn, so the title bar has to say it.
+                    eprintln!("Manx cannot start: {e}");
+                    log::error!("cannot start: {e}");
+                    window.set_title(&format!("Manx cannot start: {e}"));
+                    self.dead_window = Some(window);
+                    return;
+                }
+            };
             state.init_ui();
             self.state = Some(state);
 
@@ -2438,6 +2463,9 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.dead_window.is_some() && matches!(event, WindowEvent::CloseRequested) {
+            event_loop.exit();
+        }
         let Some(state) = &mut self.state else { return };
 
         // The UI sees every event first. When it takes one — a click on a

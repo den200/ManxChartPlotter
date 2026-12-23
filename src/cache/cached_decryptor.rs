@@ -119,8 +119,11 @@ impl CachedDecryptor {
                 }
             }
         }
-        let cell = crate::s57::cell::Cell::open(path).map_err(|e| e.to_string())?;
-        let bytes = crate::s57::senc_encode::encode(&cell);
+        let bytes = crate::guard::caught(stem, || {
+            crate::s57::cell::Cell::open(path)
+                .map(|cell| crate::s57::senc_encode::encode(&cell))
+                .map_err(|e| e.to_string())
+        })??;
         if self.cache_enabled {
             if let Err(e) = self.cache.write_cache(&key, &bytes) {
                 log::warn!("Failed to cache {stem}: {e}");

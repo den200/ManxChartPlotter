@@ -178,6 +178,7 @@ pub fn build(
     if state.no_charts {
         no_charts(ctx, shop);
     }
+    chart_trouble(ctx, charts, actions);
     // Last, over the chart area the panels have left: what a chart tap will
     // do right now, and the way back to following the boat.
     tap_mode_chip(ctx, plan, routes, actions);
@@ -478,6 +479,34 @@ fn no_charts(ctx: &Context, shop: &mut ShopView) {
                     ui.label("Download free NOAA charts, charts you bought at o-charts, or open a folder.");
                     if ui.button("Get charts").clicked() {
                         shop.open = true;
+                    }
+                });
+            });
+        });
+}
+
+/// Charts that could not be read: what is on the screen is without them, and
+/// looks no different for it. It stays until it has been answered.
+fn chart_trouble(ctx: &Context, charts: &mut crate::render::ui::ChartFolderView, actions: &mut Vec<UiAction>) {
+    if charts.trouble.is_empty() || charts.loading {
+        return;
+    }
+    let area = ctx.available_rect();
+    egui::Area::new(egui::Id::new("chart-trouble"))
+        .fixed_pos(egui::pos2(area.center().x, area.top() + 10.0))
+        .pivot(Align2::CENTER_TOP)
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width((area.width() - 40.0).min(420.0));
+                ui.add(egui::Label::new(RichText::new(&charts.trouble).strong()).wrap());
+                ui.horizontal(|ui| {
+                    if ui.button("Try again").clicked() {
+                        actions.push(UiAction::ChartFolderReload);
+                        charts.trouble.clear();
+                    }
+                    if ui.button("OK").clicked() {
+                        charts.trouble.clear();
                     }
                 });
             });

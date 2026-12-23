@@ -427,9 +427,7 @@ pub fn delete_note(dir: &Path, note: &Note) -> std::io::Result<()> {
     if kept.is_empty() {
         return std::fs::remove_file(path).or(Ok(()));
     }
-    let tmp = path.with_extension("notes.tmp");
-    std::fs::write(&tmp, kept.join("\n") + "\n")?;
-    std::fs::rename(tmp, path)
+    crate::paths::write_whole(&path, (kept.join("\n") + "\n").as_bytes())
 }
 
 // ---- summary ---------------------------------------------------------------

@@ -720,10 +720,7 @@ fn fetch_cached(
     }
     // Cache after validation, atomically — a truncated cache file would
     // otherwise poison every later fetch of this step.
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = crate::paths::write_whole(path, &bytes);
     Ok(bytes)
 }
 

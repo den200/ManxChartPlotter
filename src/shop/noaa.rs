@@ -228,9 +228,9 @@ pub fn install(
         downloaded: chrono::Local::now().format("%Y-%m-%d").to_string(),
         last_modified,
     };
-    let _ = std::fs::write(
-        staging.join(MARKER),
-        serde_json::to_string_pretty(&record).unwrap_or_default(),
+    let _ = crate::paths::write_whole(
+        &staging.join(MARKER),
+        serde_json::to_string_pretty(&record).unwrap_or_default().as_bytes(),
     );
 
     // Swap it in.
@@ -378,7 +378,9 @@ fn unpack(zip_path: &Path, dest: &Path) -> Result<(), String> {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let mut f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut f).map_err(|e| format!("unpacking {}: {e}", out.display()))?;
+        std::io::copy(&mut entry, &mut f)
+            .and_then(|_| f.sync_data())
+            .map_err(|e| format!("unpacking {}: {e}", out.display()))?;
     }
     Ok(())
 }

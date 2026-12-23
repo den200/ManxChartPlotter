@@ -79,7 +79,7 @@ pub(super) fn fetch_kept<T>(
         .read_to_string()
         .map_err(|e| e.to_string())?;
     let answer = read(&text)?;
-    let _ = std::fs::create_dir_all(cache_dir).and_then(|_| std::fs::write(&kept, &text));
+    let _ = std::fs::create_dir_all(cache_dir).and_then(|_| crate::paths::write_whole(&kept, text.as_bytes()));
     Ok(answer)
 }
 

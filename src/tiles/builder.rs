@@ -148,6 +148,8 @@ pub enum BuildError {
     NoKey(String),
     /// An S-57 cell that could not be read or converted.
     S57(String),
+    /// The cell got the better of the code reading it.
+    Panicked(String),
 }
 
 impl std::fmt::Display for BuildError {
@@ -155,6 +157,7 @@ impl std::fmt::Display for BuildError {
         match self {
             BuildError::Decrypt(e) => write!(f, "Decrypt error: {}", e),
             BuildError::Parse(e) => write!(f, "Parse error: {:?}", e),
+            BuildError::Panicked(e) => write!(f, "{}", e),
             BuildError::NoKey(name) => write!(f, "No key for chart: {}", name),
             BuildError::S57(e) => write!(f, "S-57: {}", e),
         }
@@ -601,7 +604,13 @@ impl TileBuilder<'_> {
     }
 }
 
-fn chart_debug_name(info: &ChartInfo) -> String {
+fn parse_chart(senc: Vec<u8>) -> Result<ChartData, BuildError> {
+    crate::guard::caught("reading the chart", || ChartData::parse(senc))
+        .map_err(BuildError::Panicked)?
+        .map_err(BuildError::Parse)
+}
+
+pub(crate) fn chart_debug_name(info: &ChartInfo) -> String {
     if !info.name.is_empty() {
         info.name.clone()
     } else {
@@ -1594,7 +1603,7 @@ impl<'a> TileBuilder<'a> {
         if crate::s57::basemap::is_basemap(&info.path) {
             let bytes = crate::s57::basemap::senc().to_vec();
             let senc_bytes = bytes.len();
-            let chart = Arc::new(ChartData::parse(bytes).map_err(BuildError::Parse)?);
+            let chart = Arc::new(parse_chart(bytes)?);
             *slot = Some(CachedChart { chart: Arc::clone(&chart), senc_bytes });
             return Ok(chart);
         }
@@ -1608,7 +1617,7 @@ impl<'a> TileBuilder<'a> {
                 .s57_senc(&info.path)
                 .map_err(BuildError::S57)?;
             let senc_bytes = bytes.len();
-            let chart = Arc::new(ChartData::parse(bytes).map_err(BuildError::Parse)?);
+            let chart = Arc::new(parse_chart(bytes)?);
             *slot = Some(CachedChart { chart: Arc::clone(&chart), senc_bytes });
             return Ok(chart);
         }
@@ -1635,7 +1644,7 @@ impl<'a> TileBuilder<'a> {
             .map_err(BuildError::Decrypt)?;
 
         let size = senc_bytes.len();
-        let chart = Arc::new(ChartData::parse(senc_bytes).map_err(BuildError::Parse)?);
+        let chart = Arc::new(parse_chart(senc_bytes)?);
         *slot = Some(CachedChart { chart: Arc::clone(&chart), senc_bytes: size });
         Ok(chart)
     }

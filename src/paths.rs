@@ -8,6 +8,30 @@
 
 use std::path::{Path, PathBuf};
 
+/// Write a whole file or none of it.
+///
+/// Written aside, brought to the disk, and only then given its name: a
+/// boat's power goes without warning, and a rename alone can reach the disk
+/// before the contents do, leaving an empty file where the old one was.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // Two threads can be writing the same file, so the name is unique.
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp{}-{}", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)));
+    let tmp = path.with_file_name(name);
+    let written = std::fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_data()
+    });
+    let done = written.and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
 /// The folder name under each base directory.
 pub const APP: &str = "manx";
 /// The name the folders had before.
@@ -77,6 +101,28 @@ fn moved_under(path: &Path, base: PathBuf) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A save that cannot finish leaves the old file as it was, and nothing
+    /// of its own behind.
+    #[test]
+    fn a_file_is_replaced_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("route.gpx");
+        write_whole(&file, b"first").unwrap();
+        write_whole(&file, b"second").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+
+        // A folder stands where the file should go: the rename fails.
+        let taken = dir.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("inside"), "x").unwrap();
+        assert!(write_whole(&taken, b"new").is_err());
+        assert!(taken.join("inside").exists());
+        let mut left: Vec<_> =
+            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["route.gpx", "taken"]);
+    }
 
     /// A chart folder remembered inside the old data folder, read before
     /// anything has moved that folder: the folder moves there and then,

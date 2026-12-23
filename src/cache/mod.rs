@@ -16,9 +16,8 @@ mod cached_decryptor;
 pub use cached_decryptor::CachedDecryptor;
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What every cached file's name starts with: a converted free S-57 cell.
 pub const FREE_PREFIX: &str = "s57_";
@@ -95,20 +94,7 @@ impl SencCache {
 
     /// Write SENC data to cache
     pub fn write_cache(&self, chart_name: &str, data: &[u8]) -> io::Result<()> {
-        // Written aside and renamed into place: several cells are converted
-        // in parallel, and a reader must never see half a file.
-        let path = self.cache_path(chart_name);
-        // Two threads can be converting the same cell, so the name is unique.
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_extension(format!("senc.tmp{}-{serial}", std::process::id()));
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(data)?;
-        // On the disk before it gets its name: a boat's power goes without
-        // warning, and the name could otherwise outlive the contents.
-        file.sync_data()?;
-        drop(file);
-        fs::rename(&tmp, &path)
+        crate::paths::write_whole(&self.cache_path(chart_name), data)
     }
 
     /// Delete the cached files whose name (without `.senc`) `stale` picks.

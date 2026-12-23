@@ -28,6 +28,7 @@ pub mod cache;
 pub mod decrypt;
 pub mod export;
 pub mod geo;
+pub mod guard;
 pub mod nav;
 pub mod paths;
 pub mod pick;

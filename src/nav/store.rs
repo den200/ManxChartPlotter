@@ -487,9 +487,7 @@ impl RouteStore {
 /// file whole rather than a truncated one. Routes are the user's passage
 /// planning; half a file is worse than an old file.
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("gpx.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    crate::paths::write_whole(path, bytes)
 }
 
 /// A filesystem-safe rendering of a route name.

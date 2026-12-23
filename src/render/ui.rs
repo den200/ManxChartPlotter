@@ -181,6 +181,8 @@ pub enum UiAction {
     },
     /// Load this folder of charts, replacing whatever is showing.
     ChartFolderOpen { path: String },
+    /// Read the same folder again, the view left where it is.
+    ChartFolderReload,
     /// Show or hide the weather sheet along the bottom of the chart.
     WeatherSheetToggle,
     /// Take the whole forecast for what is on screen now: the point forecast
@@ -276,6 +278,10 @@ pub struct ChartFolderView {
     pub cells_partial: bool,
     #[serde(skip)]
     pub status: String,
+    /// Charts that should be there and are not, for the notice over the
+    /// chart. Empty once it has been read.
+    #[serde(skip)]
+    pub trouble: String,
     /// A folder is being loaded in the background.
     #[serde(skip)]
     pub loading: bool,
