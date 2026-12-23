@@ -6,6 +6,8 @@
 //! projected and alarms already decided (see `RenderState::update_watch`).
 
 use crate::render::ui::ShowWindow as _;
+use crate::geo::LatLon;
+use crate::render::chart_view::ChartView;
 use egui::{Align2, Color32, Context, FontId, Pos2, RichText, Stroke, Vec2};
 
 use super::ui::UiAction;
@@ -74,32 +76,26 @@ pub struct AlarmLine {
     pub acknowledged: bool,
 }
 
-/// The man overboard mark, projected.
+/// The man overboard mark.
 #[derive(Debug, Clone)]
 pub struct MobView {
-    /// On screen, logical points; `None` when marked without a fix.
-    pub screen: Option<[f32; 2]>,
+    /// `None` when marked without a fix.
+    pub at: Option<LatLon>,
     pub bearing_deg: Option<f64>,
     pub distance_m: Option<f64>,
     /// Nothing when the clock cannot say: after a restart, still set earlier
     /// than the mark.
     pub elapsed_s: Option<u64>,
-    pub own_screen: Option<[f32; 2]>,
+    /// The boat, while its fix is live.
+    pub own: Option<LatLon>,
 }
 
-/// The anchor watch, projected.
+/// The anchor watch.
 #[derive(Debug, Clone)]
 pub struct AnchorView {
-    pub screen: [f32; 2],
-    pub radius_px: f32,
+    pub at: LatLon,
     pub radius_m: f32,
     pub distance_m: Option<f64>,
-}
-
-/// A track on the screen, logical points.
-#[derive(Debug, Clone, Default)]
-pub struct TrackView {
-    pub screen: Vec<[f32; 2]>,
 }
 
 /// The one-time notice. Nothing else can be used until it is accepted.
@@ -311,7 +307,7 @@ pub fn mob_panel(
                             .size(18.0),
                         );
                     }
-                    _ if mob.screen.is_none() => {
+                    _ if mob.at.is_none() => {
                         ui.label("Marked without a position fix — steer by the spotter.");
                     }
                     _ => {
@@ -341,43 +337,42 @@ pub fn mob_panel(
 /// interface, over the chart.
 pub fn draw_on_chart(
     ctx: &Context,
-    track: &TrackView,
-    log_track: &TrackView,
-    log_notes: &[([f32; 2], String)],
+    chart: &ChartView,
+    track: &[LatLon],
+    log_track: &[LatLon],
+    log_notes: &[(LatLon, String)],
     anchor: Option<&AnchorView>,
     mob: Option<&MobView>,
 ) {
     let painter = ctx.layer_painter(egui::LayerId::background());
     let theme = crate::render::theme::current();
     let log_colour = theme.magenta;
-    if log_track.screen.len() >= 2 {
-        let pts: Vec<Pos2> = log_track.screen.iter().map(|p| Pos2::new(p[0], p[1])).collect();
+    if log_track.len() >= 2 {
+        let pts: Vec<Pos2> = log_track.iter().map(|p| chart.at(*p)).collect();
         painter.add(egui::Shape::line(pts, Stroke::new(2.5_f32, log_colour)));
     }
     for (p, text) in log_notes {
-        let at = Pos2::new(p[0], p[1]);
+        let at = chart.at(*p);
         painter.circle(at, 5.0, log_colour, Stroke::new(1.5_f32, theme.on_signal));
         let short: String = text.chars().take(28).collect();
         let short = if short.len() < text.len() { format!("{short}…") } else { short };
         painter.text(at + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, short, FontId::proportional(12.0), log_colour);
     }
-    if track.screen.len() >= 2 {
-        let pts: Vec<Pos2> = track.screen.iter().map(|p| Pos2::new(p[0], p[1])).collect();
+    if track.len() >= 2 {
+        let pts: Vec<Pos2> = track.iter().map(|p| chart.at(*p)).collect();
         painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, theme.dim(Color32::from_rgb(200, 70, 0)))));
     }
     if let Some(a) = anchor {
-        let c = Pos2::new(a.screen[0], a.screen[1]);
+        let c = chart.at(a.at);
         let outside = a.distance_m.is_some_and(|d| d > a.radius_m as f64);
         let colour = if outside { mob_red() } else { theme.blue };
-        painter.circle_stroke(c, a.radius_px.max(6.0), Stroke::new(2.0_f32, colour));
+        painter.circle_stroke(c, chart.points(a.radius_m as f64, a.at.lat).max(6.0), Stroke::new(2.0_f32, colour));
         painter.circle_filled(c, 4.0, colour);
         painter.text(c + Vec2::new(0.0, 7.0), Align2::CENTER_TOP, "anchor", FontId::proportional(11.0), colour);
     }
     if let Some(m) = mob {
-        if let Some(s) = m.screen {
-            let at = Pos2::new(s[0], s[1]);
-            if let Some(o) = m.own_screen {
-                let from = Pos2::new(o[0], o[1]);
+        if let Some(at) = m.at.map(|p| chart.at(p)) {
+            if let Some(from) = m.own.map(|p| chart.at(p)) {
                 let screen = ctx.screen_rect();
                 if let Some(part) = super::ui_routes::dashes_on_screen(screen, from, at, 16.0) {
                     let stroke = Stroke::new(2.5_f32, mob_red());

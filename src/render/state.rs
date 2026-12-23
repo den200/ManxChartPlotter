@@ -3304,25 +3304,18 @@ impl RenderState {
         // the chart is finished with the frame.
         self.ui_zoom = self.views.display.size.factor();
         let routes_display = self.routes_display();
-        let plan_pins = self.plan_pins();
         let wind_barbs = self.wind_barbs();
         let current_arrows = self.current_arrows();
         let wind_fill = self.wind_fill();
         // Either layer drawing something means the field reaches the view.
         let fill_drawn = wind_fill.kt.iter().filter(|k| k.is_some()).count();
         self.refresh_wind_coverage(wind_barbs.len() + fill_drawn);
-        let weather_anchor = self.weather_anchor_screen();
         let (log_track, log_notes, logbook) = self.logbook_view();
         // This frame shows everything asked for until now. What a button
         // changes from here on is for the next one.
         self.needs_redraw = false;
         let mut ui = self.ui.take();
         let ui_actions = if let Some(ui) = ui.as_mut() {
-            let anchor = self.pick_anchor.map(|a| {
-                let s = self.camera.world_to_screen(a[0], a[1]);
-                let ppp = self.points_scale();
-                [s.x / ppp, s.y / ppp]
-            });
             let pick_geo = self.pick_anchor.map(|a| {
                 let (lat, lon) = crate::render::projection::Projection::to_wgs84(a[0], a[1]);
                 [lat, lon]
@@ -3334,10 +3327,6 @@ impl RenderState {
             });
             let own_ship = self.own_ship_view();
             let ais = self.ais_targets();
-            // Ground metres per point at the middle of the view: the
-            // traffic's vectors are distances over the ground too.
-            let view_lat = crate::render::projection::Projection::y_to_lat(self.camera.position.y);
-            let mpp = self.camera.ground_metres_per_pixel(view_lat) * self.points_scale();
             let (alarms, mob, anchor_view, track_view) = self.watch_views();
             let depth_m = self.depth_under_boat();
             let actions = ui.run(
@@ -3350,21 +3339,17 @@ impl RenderState {
                 crate::render::ui::UiState {
                     picked: self.pick_anchor.map(|_| self.pick_objects.as_slice()),
                     no_charts: self.catalog.as_ref().is_none_or(|c| c.charts.is_empty()),
-                    pick_anchor: anchor,
+                    view: self.chart_view(),
                     pick_geo,
                     pick_name: self.pick_name.as_deref(),
                     pick_from_boat,
                     pick_id: self.pick_shown,
                     own_ship,
                     ais,
-                    mpp,
-                    chart_rotation: self.camera.rotation as f32,
                     routes: routes_display,
-                    plan_pins,
                     wind: wind_barbs,
                     wind_fill,
                     current: current_arrows,
-                    weather_anchor,
                     alarms,
                     mob,
                     anchor: anchor_view,
@@ -5417,22 +5402,6 @@ impl RenderState {
 
     /// The planner's endpoints, projected for the pins. Same discipline as
     /// [`routes_display`](Self::routes_display): runs before the frame takes
-    fn plan_pins(&self) -> Vec<crate::render::ui::PlanPin> {
-        let ui = &self.views;
-        let ppp = self.points_scale();
-        let mut pins = Vec::new();
-        for (text, is_start) in [(&ui.plan.from, true), (&ui.plan.to, false)] {
-            let Some(p) = crate::geo::parse_latlon(text) else { continue };
-            let (wx, wy) = crate::render::projection::Projection::to_mercator(p.lat, p.lon);
-            let s = self.camera.world_to_screen(wx, wy);
-            pins.push(crate::render::ui::PlanPin {
-                screen: [s.x / ppp, s.y / ppp],
-                is_start,
-            });
-        }
-        pins
-    }
-
     /// Is a query still with the worker?
     pub fn pick_in_flight(&self) -> bool {
         self.pick_pending.is_some()
@@ -5805,8 +5774,8 @@ impl RenderState {
     fn logbook_view(
         &mut self,
     ) -> (
-        crate::render::ui_safety::TrackView,
-        Vec<([f32; 2], String)>,
+        Vec<crate::geo::LatLon>,
+        Vec<(crate::geo::LatLon, String)>,
         crate::render::ui_logbook::LogbookState,
     ) {
         use crate::nav::logbook;
@@ -5861,18 +5830,9 @@ impl RenderState {
         }
         self.log_state.has_fix = self.own_fix().is_some_and(|(_, f)| f);
 
-        let ppp = self.points_scale();
-        let project = |p: crate::geo::LatLon| {
-            let (x, y) = crate::render::projection::Projection::to_mercator(p.lat, p.lon);
-            let s = self.camera.world_to_screen(x, y);
-            [s.x / ppp, s.y / ppp]
-        };
         let shown = view.show_on_chart && view.selected.is_some();
         let track = if shown {
-            crate::render::ui_safety::TrackView {
-                screen: self.log_samples.iter().filter_map(|s| s.position()).map(project).collect(),
-                ..Default::default()
-            }
+            self.log_samples.iter().filter_map(|s| s.position()).collect()
         } else {
             Default::default()
         };
@@ -5881,7 +5841,7 @@ impl RenderState {
                 .detail
                 .as_ref()
                 .map(|d| {
-                    d.notes.iter().filter_map(|n| Some((project(n.position()?), n.text.clone()))).collect()
+                    d.notes.iter().filter_map(|n| Some((n.position()?, n.text.clone()))).collect()
                 })
                 .unwrap_or_default()
         } else {
@@ -6096,15 +6056,9 @@ impl RenderState {
         Vec<crate::render::ui_safety::AlarmLine>,
         Option<crate::render::ui_safety::MobView>,
         Option<crate::render::ui_safety::AnchorView>,
-        crate::render::ui_safety::TrackView,
+        Vec<crate::geo::LatLon>,
     ) {
-        use crate::render::ui_safety::{AlarmLine, AnchorView, MobView, TrackView};
-        let ppp = self.points_scale();
-        let project = |p: crate::geo::LatLon| {
-            let (x, y) = crate::render::projection::Projection::to_mercator(p.lat, p.lon);
-            let s = self.camera.world_to_screen(x, y);
-            [s.x / ppp, s.y / ppp]
-        };
+        use crate::render::ui_safety::{AlarmLine, AnchorView, MobView};
         let alarms = self
             .alarms
             .iter()
@@ -6118,29 +6072,22 @@ impl RenderState {
             let live = crate::nav::alarms::live(fix);
             let way = crate::nav::alarms::way_back(at, fix);
             MobView {
-                screen: at.map(project),
+                at,
                 bearing_deg: way.map(|(_, b)| b.to_degrees().rem_euclid(360.0)),
                 distance_m: way.map(|(d, _)| d),
                 elapsed_s: crate::nav::watch::in_the_water(mob, self.mob_pressed, chrono::Utc::now())
                     .map(|t| t.as_secs()),
-                own_screen: live.map(project),
+                own: live,
             }
         });
         let anchor = self.watch.anchor.map(|crate::nav::watch::Anchor { at, radius_m: radius }| {
-            // Mercator metres per ground metre, then physical pixels, then
-            // logical points.
-            let stretch = 1.0 / at.lat.to_radians().cos();
             AnchorView {
-                screen: project(at),
-                radius_px: (radius * stretch / self.camera.zoom as f64 / ppp as f64) as f32,
+                at,
                 radius_m: radius as f32,
                 distance_m: fix.filter(|(_, fresh)| *fresh).map(|(p, _)| crate::geo::distance_m(at, p)),
             }
         });
-        let track = TrackView {
-            screen: self.logbook.today.iter().filter_map(|s| s.position()).map(project).collect(),
-            ..Default::default()
-        };
+        let track = self.logbook.today.iter().filter_map(|s| s.position()).collect();
         (alarms, mob, anchor, track)
     }
 
@@ -6169,17 +6116,14 @@ impl RenderState {
         Self::settings_section("boat")
     }
 
-    /// Project the boat onto the screen for the overlay.
-    ///
-    /// The renderer does this rather than the UI because the camera lives
-    /// here, and because the UI should not learn about Mercator to draw a
-    /// triangle.
+    /// How the chart is being looked at, for whatever is drawn over it.
+    fn chart_view(&self) -> crate::render::chart_view::ChartView {
+        crate::render::chart_view::ChartView { camera: self.camera.clone(), ppp: self.points_scale() }
+    }
+
+    /// The boat as the overlay draws it.
     fn own_ship_view(&self) -> Option<crate::render::ui_ownship::OwnShip> {
         let (lat, lon) = self.fleet.own.position()?;
-        let (wx, wy) = crate::render::projection::Projection::to_mercator(lat, lon);
-        let screen = self.camera.world_to_screen(wx, wy);
-        let ppp = self.points_scale();
-        let turn = self.camera.rotation;
 
         // The fix, not the heading, decides staleness: a boat that has lost
         // its GPS must not keep drawing itself somewhere plausible.
@@ -6191,23 +6135,17 @@ impl RenderState {
             .unwrap_or(true);
 
         Some(crate::render::ui_ownship::OwnShip {
-            screen: [screen.x / ppp, screen.y / ppp],
-            // The overlay draws from screen-up, which is not north once the
-            // chart is turned.
-            heading: self.fleet.own.heading_live().map(|h| (h - turn) as f32),
+            at: crate::geo::LatLon::new(lat, lon),
+            heading: self.fleet.own.heading_live(),
             cog: self
                 .fleet
                 .own
-                .live("navigation.courseOverGroundTrue")
-                .map(|c| (c - turn) as f32),
+                .live("navigation.courseOverGroundTrue"),
             sog: self
                 .fleet
                 .own
                 .live("navigation.speedOverGround")
                 .map(|s| s as f32),
-            // Metres *on the ground* per logical point, so the course vector
-            // is a real distance whatever the latitude and pixel density.
-            mpp: self.camera.ground_metres_per_pixel(lat) * ppp,
             stale,
         })
     }
@@ -6371,19 +6309,14 @@ impl RenderState {
         }
     }
 
-    /// Project the visible routes for the chart overlay.
+    /// The visible routes, for the chart overlay.
     fn routes_display(&self) -> Vec<crate::render::ui_routes::RouteDisplay> {
         let Some(store) = self.route_store.as_ref() else {
             return Vec::new();
         };
         let ui = &self.views;
-        let ppp = self.points_scale();
         let active = ui.routes.active;
         let active_leg = self.route_follow.as_ref().map(|f| f.leg);
-        // Metres per logical point and the latitude stretch, for the arrival
-        // circle's on-screen radius.
-        let mpp = (self.camera.zoom * ppp) as f64;
-
         store
             .routes()
             .filter(|r| {
@@ -6406,11 +6339,6 @@ impl RenderState {
                     .enumerate()
                     .filter_map(|(i, id)| {
                         let wp = store.waypoints.get(*id)?;
-                        let (x, y) = crate::render::projection::Projection::to_mercator(
-                            wp.position.lat,
-                            wp.position.lon,
-                        );
-                        let s = self.camera.world_to_screen(x, y);
                         // The plan's ETA lives on the leg ENDING here.
                         let eta = (i > 0)
                             .then(|| r.legs.get(i - 1))
@@ -6422,16 +6350,13 @@ impl RenderState {
                                 // barbs and 14:00 on the sheet.
                                 p.eta.with_timezone(&chrono::Local).format("%H:%M").to_string()
                             });
-                        let arrival_radius_px = (to_wp == Some(*id)).then(|| {
-                            let k = 1.0 / wp.position.lat.to_radians().cos();
-                            let radius_nm = wp.arrival_radius_nm.unwrap_or(0.1);
-                            ((radius_nm * crate::geo::METRES_PER_NM * k) / mpp) as f32
-                        });
+                        let arrival_radius_m = (to_wp == Some(*id))
+                            .then(|| wp.arrival_radius_nm.unwrap_or(0.1) * crate::geo::METRES_PER_NM);
                         Some(crate::render::ui_routes::RoutePointDisplay {
-                            screen: [s.x / ppp as f32, s.y / ppp as f32],
+                            at: wp.position,
                             name: wp.name.clone(),
                             eta,
-                            arrival_radius_px,
+                            arrival_radius_m,
                         })
                     })
                     .collect();
@@ -6448,7 +6373,7 @@ impl RenderState {
             .collect()
     }
 
-    /// Project the AIS traffic onto the screen, with its closest approaches.
+    /// The AIS traffic, with its closest approaches.
     ///
     /// CPA is computed geodesically rather than in the Mercator plane: at 56°
     /// north a Mercator northing is stretched by nearly a factor of two, so a
@@ -6487,17 +6412,12 @@ impl RenderState {
     fn ais_targets(&self) -> Vec<crate::render::ui_ais::AisTarget> {
         use crate::geo::cpa;
 
-        let ppp = self.points_scale();
         let own = self.own_motion();
-        let turn = self.camera.rotation;
 
         self.fleet
             .targets()
             .filter_map(|target| {
                 let theirs = target.motion_now()?;
-                let (wx, wy) = crate::render::projection::Projection::to_mercator(theirs.at.lat, theirs.at.lon);
-                let screen = self.camera.world_to_screen(wx, wy);
-
                 let mut opening = None;
                 let approach = own.and_then(|own| {
                     let c = cpa(crate::geo::still_if_slow(own), crate::geo::still_if_slow(theirs))?;
@@ -6510,9 +6430,9 @@ impl RenderState {
 
                 Some(crate::render::ui_ais::AisTarget {
                     id: target.context.clone(),
-                    screen: [screen.x / ppp, screen.y / ppp],
-                    heading: target.heading().map(|h| (h - turn) as f32),
-                    cog: target.course().map(|c| (c - turn) as f32),
+                    at: theirs.at,
+                    heading: target.heading(),
+                    cog: target.course(),
                     sog: target.speed().map(|s| s as f32),
                     label: target.label().map(str::to_string),
                     under_way: target.under_way(),
@@ -7548,23 +7468,6 @@ impl RenderState {
     /// Where the sheet's point forecast was taken, in logical points.
     /// `None` when there is none, or when it has panned off the screen —
     /// a marker clamped to the edge would claim the forecast was taken there.
-    fn weather_anchor_screen(&self) -> Option<[f32; 2]> {
-        let ui = &self.views;
-        if !ui.sheet.show {
-            return None;
-        }
-        let [lat, lon] = ui.sheet.anchor?;
-        let (mx, my) = crate::render::projection::Projection::to_mercator(lat, lon);
-        let s = self.camera.world_to_screen(mx, my);
-        let ppp = self.points_scale();
-        let (x, y) = (s.x / ppp, s.y / ppp);
-        let (w, h) = (
-            self.config.width as f32 / ppp,
-            self.config.height as f32 / ppp,
-        );
-        (x >= -20.0 && y >= -20.0 && x <= w + 20.0 && y <= h + 20.0).then_some([x, y])
-    }
-
     /// Read the names off the charts on a worker thread, for the search.
     fn spawn_place_names(&mut self) {
         self.forget_place_names();

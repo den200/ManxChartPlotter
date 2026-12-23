@@ -710,14 +710,6 @@ pub struct SearchView {
     pub results: Vec<PlaceRow>,
 }
 
-/// A planner endpoint, projected for drawing: the pin that shows where the
-/// typed (or tapped) position actually is.
-pub struct PlanPin {
-    /// Logical points, same space as the route overlay.
-    pub screen: [f32; 2],
-    pub is_start: bool,
-}
-
 /// The routes window and the state of following.
 #[derive(Default)]
 pub struct RoutesView {
@@ -1280,8 +1272,8 @@ pub struct UiState<'a> {
     /// No chart is loaded: the chart area says so and offers the way to
     /// get some.
     pub no_charts: bool,
-    /// Where the picked position currently is on screen, in *logical* points.
-    pub pick_anchor: Option<[f32; 2]>,
+    /// How the chart is being looked at.
+    pub view: super::chart_view::ChartView,
     /// The picked position itself: latitude, longitude.
     pub pick_geo: Option<[f64; 2]>,
     /// From the boat to the picked position — metres and degrees true —
@@ -1292,38 +1284,29 @@ pub struct UiState<'a> {
     /// Which query the bubble answers. Each one gets its own window, so a
     /// new tap opens beside itself rather than where the first one did.
     pub pick_id: u64,
-    /// The boat, already projected — the renderer owns the camera, not the UI.
+    /// The boat.
     pub own_ship: Option<super::ui_ownship::OwnShip>,
     /// The AIS traffic, likewise, with its closest approaches already worked
     /// out on the ellipsoid.
     pub ais: Vec<super::ui_ais::AisTarget>,
-    /// Metres per logical point, so a course vector is a real distance.
-    pub mpp: f32,
-    /// The bearing at the top of the screen, radians; 0 when north-up.
-    pub chart_rotation: f32,
-    /// Visible routes, projected for the overlay.
+    /// Visible routes.
     pub routes: Vec<super::ui_routes::RouteDisplay>,
-    /// The planner's endpoints, projected, for the pins.
-    pub plan_pins: Vec<PlanPin>,
     /// The wind field, projected onto the screen grid.
     pub wind: Vec<super::ui_wind::WindBarb>,
     /// The wind as a colour wash, under everything.
     pub wind_fill: super::ui_wind::WindFill,
     /// The surface current, likewise.
     pub current: Vec<super::ui_weather::CurrentArrow>,
-    /// Where the sheet's point forecast was taken, projected. `None` when
-    /// there is none, or when it has panned off the screen.
-    pub weather_anchor: Option<[f32; 2]>,
     /// Raised alarms, man overboard first.
     pub alarms: Vec<super::ui_safety::AlarmLine>,
     pub mob: Option<super::ui_safety::MobView>,
     pub anchor: Option<super::ui_safety::AnchorView>,
     /// Today's track, as the logbook records it.
-    pub track: super::ui_safety::TrackView,
+    pub track: Vec<crate::geo::LatLon>,
     /// The logbook day open in its window, when it is shown on the chart,
     /// and its notes that have a position.
-    pub log_track: super::ui_safety::TrackView,
-    pub log_notes: Vec<([f32; 2], String)>,
+    pub log_track: Vec<crate::geo::LatLon>,
+    pub log_notes: Vec<(crate::geo::LatLon, String)>,
     /// Depth under the boat now, if the sounder is heard.
     pub depth_m: Option<f64>,
     /// The logbook window's rows, when it is open.

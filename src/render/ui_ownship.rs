@@ -16,21 +16,20 @@
 //!   entirely upstream: a boat sitting confidently on a chart while the GPS is
 //!   dead is the worst thing a plotter can draw.
 
-use egui::{Context, FontId, Pos2, Stroke, Vec2};
+use crate::geo::LatLon;
+use crate::render::chart_view::ChartView;
+use egui::{Context, FontId, Stroke, Vec2};
 
-/// Everything the overlay needs, resolved by the renderer which owns the camera.
+/// Everything the overlay needs to know of the boat.
 #[derive(Debug, Clone, Copy)]
 pub struct OwnShip {
-    /// Where the boat is on screen, in logical points.
-    pub screen: [f32; 2],
-    /// Heading, radians clockwise from screen-up (north, when north-up).
-    pub heading: Option<f32>,
-    /// Course over ground, same convention.
-    pub cog: Option<f32>,
+    pub at: LatLon,
+    /// Heading, radians true.
+    pub heading: Option<f64>,
+    /// Course over ground, radians true.
+    pub cog: Option<f64>,
     /// Speed over ground in m/s, for the length of the course vector.
     pub sog: Option<f32>,
-    /// Metres per logical point, to scale the vector in real distance.
-    pub mpp: f32,
     /// The fix has not been refreshed lately.
     pub stale: bool,
 }
@@ -40,8 +39,12 @@ const VECTOR_MINUTES: f32 = 6.0;
 /// The marker's half-length in points.
 const HULL: f32 = 13.0;
 
-pub fn draw(ctx: &Context, ship: &OwnShip) {
-    let pos = Pos2::new(ship.screen[0], ship.screen[1]);
+pub fn draw(ctx: &Context, chart: &ChartView, ship: &OwnShip) {
+    let pos = chart.at(ship.at);
+    // On the ground at the boat, so the course vector is a real distance
+    // whatever the latitude and pixel density.
+    let mpp = chart.metres_per_point(ship.at.lat);
+    let (heading, cog) = (ship.heading.map(|h| chart.bearing(h)), ship.cog.map(|c| chart.bearing(c)));
     // Off-screen by more than its own size: nothing to draw, and the vector
     // would otherwise be painted across the whole display from a phantom.
     let screen = ctx.screen_rect().expand(HULL * 4.0);
@@ -57,10 +60,10 @@ pub fn draw(ctx: &Context, ship: &OwnShip) {
     let line = if ship.stale { theme.ink_dim } else { theme.ink };
 
     // Course vector first, so the hull sits on top of it.
-    if let (Some(cog), Some(sog)) = (ship.cog, ship.sog) {
-        if sog > 0.2 && ship.mpp > 0.0 {
+    if let (Some(cog), Some(sog)) = (cog, ship.sog) {
+        if sog > 0.2 && mpp > 0.0 {
             let metres = sog * VECTOR_MINUTES * 60.0;
-            let length = metres / ship.mpp;
+            let length = metres / mpp;
             if length > HULL {
                 let end = pos + unit(cog) * length;
                 painter.line_segment(
@@ -89,7 +92,7 @@ pub fn draw(ctx: &Context, ship: &OwnShip) {
     // pipeline. What is left here is the heading line — a line of arbitrary
     // length, which the presentation library has no symbol for — and the
     // words that go with a dead fix.
-    if let Some(b) = ship.heading.or(ship.cog) {
+    if let Some(b) = heading.or(cog) {
         painter.line_segment(
             [pos + unit(b) * HULL, pos + unit(b) * (HULL * 3.5)],
             Stroke::new(1.5_f32, line),

@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::ui::{RoutesView, UiAction};
 use crate::nav::Guidance;
 
-/// A route projected for the chart overlay: screen points, the active leg,
+/// A route for the chart overlay: its points, the active leg,
 /// and whatever the plan knows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteDisplay {
@@ -31,13 +31,12 @@ pub struct RouteDisplay {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutePointDisplay {
-    /// Logical points.
-    pub screen: [f32; 2],
+    pub at: crate::geo::LatLon,
     pub name: String,
     /// "14:32" from the weather plan, when there is one.
     pub eta: Option<String>,
-    /// The arrival circle in points, drawn on the active waypoint.
-    pub arrival_radius_px: Option<f32>,
+    /// The arrival circle, drawn on the active waypoint.
+    pub arrival_radius_m: Option<f64>,
 }
 
 /// S-52's own mariner colours, read from the DAY_BRIGHT palette:
@@ -109,7 +108,7 @@ pub(super) fn dashes_on_screen(
     Some([at(from), at(to)])
 }
 
-pub fn draw_overlay(ctx: &Context, routes: &[RouteDisplay]) {
+pub fn draw_overlay(ctx: &Context, chart: &crate::render::chart_view::ChartView, routes: &[RouteDisplay]) {
     if routes.is_empty() {
         return;
     }
@@ -120,9 +119,9 @@ pub fn draw_overlay(ctx: &Context, routes: &[RouteDisplay]) {
         // S-52's colour, brought down to the palette as the chart's own
         // PLRTE is (Night's table has it at 66,19,11).
         let colour = crate::render::theme::current().dim(if route.is_active { APLRT } else { PLRTE });
-        for (i, w) in route.points.windows(2).enumerate() {
-            let a = egui::pos2(w[0].screen[0], w[0].screen[1]);
-            let b = egui::pos2(w[1].screen[0], w[1].screen[1]);
+        let at: Vec<egui::Pos2> = route.points.iter().map(|p| chart.at(p.at)).collect();
+        for (i, w) in at.windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
             if !leg_may_show(screen, a, b) {
                 continue;
             }
@@ -140,8 +139,7 @@ pub fn draw_overlay(ctx: &Context, routes: &[RouteDisplay]) {
                 }
             }
         }
-        for (i, p) in route.points.iter().enumerate() {
-            let pos = egui::pos2(p.screen[0], p.screen[1]);
+        for (i, (p, pos)) in route.points.iter().zip(at).enumerate() {
             if !screen.contains(pos) {
                 continue;
             }
@@ -161,7 +159,7 @@ pub fn draw_overlay(ctx: &Context, routes: &[RouteDisplay]) {
                     egui::Stroke::new(1.8_f32, colour),
                 );
             }
-            if let Some(r) = p.arrival_radius_px {
+            if let Some(r) = p.arrival_radius_m.map(|m| chart.points(m, p.at.lat)) {
                 painter.add(egui::Shape::dashed_line(
                     &circle_points(pos, r),
                     egui::Stroke::new(1.0_f32, colour),

@@ -17,19 +17,20 @@
 //!   soon. This is the only emphasis on the layer, so it means one thing, and
 //!   it adds to the S-52 symbol rather than replacing it.
 
-use egui::{Align2, Context, FontId, Pos2, Stroke, Vec2};
+use crate::geo::LatLon;
+use crate::render::chart_view::ChartView;
+use egui::{Align2, Context, FontId, Stroke, Vec2};
 
-/// One target, resolved by the renderer which owns the camera.
+/// One target.
 #[derive(Debug, Clone)]
 pub struct AisTarget {
     /// Its Signal K context: which vessel, for the collision alarm.
     pub id: String,
-    pub screen: [f32; 2],
-    /// Hull orientation, radians clockwise from screen-up (north, when
-    /// north-up).
-    pub heading: Option<f32>,
-    /// Course over ground, for the vector.
-    pub cog: Option<f32>,
+    pub at: LatLon,
+    /// Hull orientation, radians true.
+    pub heading: Option<f64>,
+    /// Course over ground, radians true, for the vector.
+    pub cog: Option<f64>,
     /// Speed over ground, m/s.
     pub sog: Option<f32>,
     pub label: Option<String>,
@@ -76,10 +77,13 @@ const SIZE: f32 = 9.0;
 /// How far ahead the course vector reaches.
 const VECTOR_MINUTES: f32 = 6.0;
 
-pub fn draw(ctx: &Context, targets: &[AisTarget], mpp: f32, alarm: CpaAlarm) {
+pub fn draw(ctx: &Context, chart: &ChartView, targets: &[AisTarget], alarm: CpaAlarm) {
     if targets.is_empty() {
         return;
     }
+    // Ground metres at the middle of the view: the vectors are distances
+    // over the ground too.
+    let mpp = chart.metres_per_point_here();
     let painter = ctx.layer_painter(egui::LayerId::background());
     let screen = ctx.screen_rect().expand(SIZE * 4.0);
     // The palette's own ink: near-black by day, and no brighter than the
@@ -88,7 +92,7 @@ pub fn draw(ctx: &Context, targets: &[AisTarget], mpp: f32, alarm: CpaAlarm) {
     let ink = theme.ink;
 
     for target in targets {
-        let pos = Pos2::new(target.screen[0], target.screen[1]);
+        let pos = chart.at(target.at);
         if !screen.contains(pos) {
             continue;
         }
@@ -108,7 +112,7 @@ pub fn draw(ctx: &Context, targets: &[AisTarget], mpp: f32, alarm: CpaAlarm) {
         // pipeline; only the line between them is left here, because the
         // presentation library has no symbol for a line of arbitrary length.
         if target.under_way && !target.lost {
-            if let (Some(cog), Some(sog)) = (target.cog, target.sog) {
+            if let (Some(cog), Some(sog)) = (target.cog.map(|c| chart.bearing(c)), target.sog) {
                 if sog > 0.2 && mpp > 0.0 {
                     let length = sog * VECTOR_MINUTES * 60.0 / mpp;
                     if length > SIZE {
@@ -188,7 +192,7 @@ mod tests {
     fn target() -> AisTarget {
         AisTarget {
             id: String::new(),
-            screen: [100.0, 100.0],
+            at: LatLon::new(56.0, 10.0),
             heading: Some(0.0),
             cog: Some(0.0),
             sog: Some(5.0),

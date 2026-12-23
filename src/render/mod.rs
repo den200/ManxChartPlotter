@@ -51,6 +51,7 @@ pub fn choose_msaa_samples(info: &wgpu::AdapterInfo) -> u32 {
 }
 
 mod camera;
+pub mod chart_view;
 pub mod ui;
 mod ui_instruments;
 pub mod mariner;

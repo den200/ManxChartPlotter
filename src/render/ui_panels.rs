@@ -6,6 +6,7 @@
 use crate::render::ui::ShowWindow as _;
 use egui::{Align2, Context, RichText, ScrollArea, Window};
 
+use crate::geo::LatLon;
 use super::ui::{ShopView, UiAction, UiState};
 use crate::shop::protocol::choose_download;
 use crate::pick::PickedObject;
@@ -46,21 +47,33 @@ pub fn build(
     //
     // Within the chart, bottom to top: weather, the plan, then the vessels.
     // The boat sails over her plan, not beneath it.
+    let chart = &state.view;
+    let pick_anchor: Option<[f32; 2]> = state.pick_geo.map(|[lat, lon]| chart.at(LatLon::new(lat, lon)).into());
     // The wash goes down first: it is background even to the barbs.
     super::ui_wind::draw_fill(ctx, &state.wind_fill);
     super::ui_wind::draw(ctx, &state.wind);
     super::ui_weather::draw_current_field(ctx, &state.current);
-    if let Some(at) = state.weather_anchor {
-        super::ui_weather::draw_anchor(ctx, at, !sheet.busy && sheet.data.is_some());
+    if let Some([lat, lon]) = sheet.anchor.filter(|_| sheet.show) {
+        let at = chart.at(LatLon::new(lat, lon));
+        if ctx.screen_rect().expand(20.0).contains(at) {
+            super::ui_weather::draw_anchor(ctx, at.into(), !sheet.busy && sheet.data.is_some());
+        }
     }
-    super::ui_routes::draw_overlay(ctx, &state.routes);
-    draw_plan_pins(ctx, &state.plan_pins);
+    super::ui_routes::draw_overlay(ctx, chart, &state.routes);
+    // The planner's two ends as typed or tapped.
+    let theme = crate::render::theme::current();
+    for (text, colour) in [(&plan.from, theme.green), (&plan.to, theme.red)] {
+        if let Some(p) = crate::geo::parse_latlon(text) {
+            draw_pin(ctx, chart.at(p).into(), colour);
+        }
+    }
     // A place looked up by name, in the colour neither end of a passage has.
-    if let (Some(_), Some(at)) = (state.pick_name, state.pick_anchor) {
+    if let (Some(_), Some(at)) = (state.pick_name, pick_anchor) {
         draw_pin(ctx, at, crate::render::theme::current().blue);
     }
     super::ui_safety::draw_on_chart(
         ctx,
+        chart,
         &state.track,
         &state.log_track,
         &state.log_notes,
@@ -70,8 +83,8 @@ pub fn build(
     if instruments.show_ais {
         super::ui_ais::draw(
             ctx,
+            chart,
             &state.ais,
-            state.mpp,
             super::ui_ais::CpaAlarm {
                 distance_m: instruments.cpa_alarm_nm * 1852.0,
                 seconds: instruments.tcpa_alarm_min * 60.0,
@@ -79,7 +92,7 @@ pub fn build(
         );
     }
     if let Some(ref ship) = state.own_ship {
-        super::ui_ownship::draw(ctx, ship);
+        super::ui_ownship::draw(ctx, chart, ship);
     }
 
     menu_bar(
@@ -140,7 +153,7 @@ pub fn build(
     if let Some(objects) = state.picked {
         // The whole list, with every attribute, only when asked for.
         if pick_more_open(ctx, state.pick_id) {
-            object_query(ctx, objects, state.pick_anchor, state.pick_id, actions);
+            object_query(ctx, objects, pick_anchor, state.pick_id, actions);
         }
     }
     if shop.open {
@@ -185,12 +198,12 @@ pub fn build(
     // Last, over the chart area the panels have left: what a chart tap will
     // do right now, and the way back to following the boat.
     tap_mode_chip(ctx, plan, routes, actions);
-    scale_bar(ctx, state.mpp);
+    scale_bar(ctx, chart.metres_per_point_here());
     chart_buttons(
         ctx,
         instruments,
         display.chart_up,
-        state.chart_rotation,
+        chart.camera.rotation as f32,
         state.own_ship.is_some(),
         actions,
     );
@@ -1071,13 +1084,6 @@ fn north_on_screen(rotation: f32) -> egui::Vec2 {
 /// point is the position — green for the start, red for the destination.
 /// Drawn whenever a field holds a real position, so what the router will be
 /// given is visible before anyone presses Sail.
-fn draw_plan_pins(ctx: &Context, pins: &[crate::render::ui::PlanPin]) {
-    let theme = crate::render::theme::current();
-    for pin in pins {
-        draw_pin(ctx, pin.screen, if pin.is_start { theme.green } else { theme.red });
-    }
-}
-
 fn draw_pin(ctx: &Context, at: [f32; 2], color: egui::Color32) {
     let painter = ctx.layer_painter(egui::LayerId::background());
     let tip = egui::pos2(at[0], at[1]);
