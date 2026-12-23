@@ -2,14 +2,15 @@
 
 A design, not built yet. Written 2026-12-23.
 
-**In one line:** Manx on the boat's Raspberry Pi decrypts and draws; the app
-shows the pictures and sends back what the finger did.
+**In one line:** Manx on the boat's Raspberry Pi decrypts and prepares the
+chart; the app draws it on its own graphics chip, so it moves like any native
+app.
 
 ```
  boat's Pi (GPL)                                iPhone / iPad (not GPL)
- oexserverd ─► Manx: charts, S-52, routing,     app: shows the picture, draws
-               alarms, logbook, Signal K        boat, AIS and route over it,
-                    │                           buttons, alarms sound
+ oexserverd ─► Manx: charts, S-52, routing,     app: draws chart tiles, boat,
+               alarms, logbook, Signal K        AIS and route; buttons, alarms
+                    │
                     └── "Share with iPad" ◄── Wi-Fi, TLS WebSocket ──►┘
 ```
 
@@ -18,34 +19,49 @@ shows the pictures and sends back what the finger did.
 | Way | Verdict |
 |---|---|
 | Port Manx to iOS | No: `oexserverd` does not exist for iOS, and the GPL and the App Store do not mix |
-| Send chart data, draw on the iPad | No: decrypted charts would leave the Pi, and S-52 drawing would have to be written again without OpenCPN's code |
-| Send map tiles (AvNav's way) | Works, but names are cut at tile edges and lie on their side when the chart is turned |
-| **Send one picture per view** | **Chosen**: Manx's own drawing, exactly, with names upright. Its capture code already does most of it |
+| VNC, video of the Pi's screen | No: every movement waits for the Wi-Fi |
+| A picture per view, or picture tiles | No: blurred after every pinch until the next picture comes |
+| **Ready-to-draw tiles, drawn on the iPad** | **Chosen**: only new detail waits for the Wi-Fi, moving never does |
 
-The picture is half as large again as the screen, so a pan has something to
-show at once; pinching scales the old picture until the new one arrives.
-While the boat is followed a new picture is needed only every few minutes.
-Boat, AIS, route and man overboard are drawn by the app and move freely.
+Manx already works this way inside: a worker cuts the chart into tiles of
+triangles, lines, symbol positions and texts, with the S-52 decisions made
+(`TilePacket`), and the graphics chip only draws them. The Pi sends those
+tiles. The app keeps the ones round the view in memory, and asks for the
+neighbours and the next zoom before they are wanted. Night colours, turning
+the chart and pinching need nothing from the Pi.
+
+Measured on one core of a PC, NOAA charts of Boston, a full iPad Pro screen
+(2732 × 2048) never seen before:
+
+| View | Tiles | Sent, packed | Built in | Server memory |
+|---|---|---|---|---|
+| Harbour, 2.5 m/pixel | 120 | 555 KB | 0.33 s | 56 MB |
+| Bay, 8 m/pixel | 70 | 377 KB | 0.18 s | 63 MB |
+| Coast, 40 m/pixel | 130 | 388 KB | 0.20 s | 65 MB |
+
+One tile takes about 2 ms, so a screen starts to fill at once. A pan needs
+only its edge.
 
 ## The two programs
 
 **On the Pi: Manx itself**, with a switch "Share with iPad". No separate
-server: the charts are already open there. `manx --serve` does the same on a Pi
-without a screen. Each view is drawn off screen, by the same renderer, one
-at a time. Nothing new to install: `tungstenite` serves WebSockets as well as
-it calls them, and `rustls` is already in. Only making the Pi's own key needs a
-small new library (`rcgen`), to be approved then.
+server: the charts are already open there. `manx --serve` does the same on a
+Pi without a screen or a graphics chip. `tungstenite` serves WebSockets as
+well as it calls them, and `rustls` is already in. Only making the Pi's own
+key needs a small new library (`rcgen`), to be approved then.
 
-**On the iPad: a small Swift app**, written from nothing. It has no Manx or
-OpenCPN code, symbols or fonts in it: a new repository, its own licence.
+**On the iPad: a Swift app** with its own small drawing engine in Metal,
+Apple's graphics language, written from nothing. It has no Manx or OpenCPN
+code in it: a new repository, its own licence. The S-52 symbols and colours
+come from the Pi when it connects; they are not part of the app.
 
 ### What goes over the wire
 
-One documented WebSocket: JSON for facts, JPEG for pictures.
+One documented WebSocket: JSON for facts, a simple binary format for tiles.
 
 | App → Pi | Pi → app |
 |---|---|
-| view: centre, scale, rotation, size, palette, number | picture: its number and the exact view it shows |
+| the view, and the tiles it lacks | those tiles; symbols and colours once, at the start |
 | "what is here?" at a position | the same answer as the chart query in Manx |
 | man overboard, silence, anchor | boat, AIS, alarms, twice a second |
 | go to, follow, stop | route, guidance, ETA |
@@ -56,12 +72,14 @@ pressed the button.
 ## Licence
 
 - **GPL:** two programs that talk over a documented network protocol are
-  separate works, which is how the FSF's GPL FAQ sees sockets. That holds as long as
-  the app has no GPL code in it and the messages stay plain facts and
-  pictures. Manx on the Pi stays GPL, and so does its server part.
-- **The protocol document** gets a free licence, so that others may write clients.
-- **App Store:** the app must be of use to a reviewer without a boat: a built-in demo with
-  a NOAA picture (public domain) and a recorded trip.
+  separate works, which is how the FSF's GPL FAQ sees sockets. That holds as
+  long as the app has no GPL code in it and the format is plain and
+  documented: shapes, colours, positions, texts. Manx on the Pi stays GPL,
+  and so does its server part.
+- **The protocol document** gets a free licence, so that others may write
+  clients.
+- **App Store:** the app must be of use to a reviewer without a boat: a
+  built-in demo with a NOAA chart (public domain) and a recorded trip.
 
 ## o-charts' conditions
 
@@ -71,57 +89,50 @@ misses one is not shipped.
 
 | Condition | How it is kept |
 |---|---|
-| No unencrypted chart or rendering remains anywhere | Pictures in memory only, on both sides; no disk cache; TLS on the Wi-Fi. iOS photographs every app that goes to the background, onto disk: the app covers the chart first |
-| Agreement always on hand | Manx sends its text; the app has it in its menu and shows it before the first licensed picture |
+| No unencrypted chart or rendering remains anywhere | Tiles in memory only, on both sides, dropped when the session ends; no disk cache; TLS on the Wi-Fi. iOS photographs every app that goes to the background, onto disk: the app covers the chart first |
+| Agreement always on hand | Manx sends its text; the app has it in its menu and shows it before the first licensed tile |
+| Users know the charts are not official | The app says so with the agreement, as Manx does |
 | Number of installs respected | The charts and their keys are installed once, on the Pi. The iPad holds neither |
 | No web service for third parties | Local network only, paired devices only, a small fixed number |
-| Users know the charts are not official | The app says so with the agreement, as Manx does |
-| Programs "derived from OpenCPN" | Manx is, and it alone opens and draws the charts. The app only shows its pictures |
+| Programs "derived from OpenCPN" | Manx is, and it alone opens, decrypts and interprets the charts. The app draws what Manx has prepared |
 
 ## Safety
 
 - **Lost link:** after 5 s the boat turns grey and the app says "NO LINK" and
-  for how long. An old position never passes for a live one.
-- **Alarms ring on the Pi too.** iOS puts an app in the background to sleep, so
-  the iPad rings only while the app is on its screen, and says so. It is a second
-  screen, never the only watch.
-- **Man overboard** is confirmed on the iPad only once the Pi has it. Without a link the
-  app marks the iPad's own GPS position and says that it did.
+  for how long. An old position never passes for a live one. The chart in
+  memory stays usable.
+- **Alarms ring on the Pi too.** iOS puts an app in the background to sleep,
+  so the iPad rings only while the app is on its screen, and says so. It is a
+  second screen, never the only watch.
+- **Man overboard** is confirmed on the iPad only once the Pi has it. Without
+  a link the app marks the iPad's own GPS position and says that it did.
 
 ## Pairing
 
-Manx shows a QR code with its address, the fingerprint of its key and a secret.
-The app scans it once. Without the secret nothing is served, charts least of
-all. A paired device can be removed in Manx.
+Manx shows a QR code with its address, the fingerprint of its key and a
+secret. The app scans it once. Without the secret nothing is served, charts
+least of all. A paired device can be removed in Manx.
 
 ## Which Pi
 
 | Board | Manx on its own screen | Server for the app |
 |---|---|---|
-| Pi Zero, Zero W | No | No |
-| Pi Zero 2 W | No | No |
-| Pi 4, 2 GB or more | Not tested | Probably; to be measured |
+| Pi Zero, Zero W | No | No: one slow core |
+| Pi Zero 2 W | No | Perhaps, slowly; to be measured |
+| Pi 4 | Not tested | Expected to be fine; to be measured |
 | **Pi 5** | **Yes, tested** | **Yes, the target** |
 
-Both Zeros have 512 MB and a VideoCore IV graphics chip, which has neither Vulkan nor
-OpenGL ES 3, and `wgpu` needs one of them. Drawing on the processor instead
-was measured on one core of a PC (Boston harbour, one 1400 × 1100 view): 383 MB and 21 s of
-processor time from start to finished picture. A Zero's core is many times
-slower, and its memory would be full. AvNav, which draws on the processor
-by design, suggests a Pi 3B+ with 1 GB for its server.
-
-o-charts' helper is not the obstacle: it is built for ARMv6 (`linuxarm`), so
-even the first Zero could decrypt. A Zero can still be the boat's **Signal K
-server**, with Manx on a Pi 5 or a tablet.
+Drawing on a Pi needs Vulkan or OpenGL ES 3, which the Zeros' graphics chip
+does not have. The server does not draw, so that does not rule them out as a
+server, and its memory fits in a Zero 2 W's 512 MB. What is left is speed.
+o-charts' helper is built for ARMv6 (`linuxarm`) and up, so both can decrypt.
 
 ## Steps
 
-1. **Try the idea at no cost:** Raspberry Pi OS has VNC built in. Manx on
-   the Pi, any VNC app on the iPad. Same interface, one shared screen.
-   Free NOAA charts only: VNC apps may keep a picture of the last screen on disk.
-2. **Server in Manx,** with a bare test page. Measure on the Pi 5, with
-   an iPad's 2732 × 2048 pixels: time to a new picture, target under half a second.
-   If it is missed, tiles or smaller pictures; decide then.
-3. **App, first release:** pairing, chart, boat, AIS, "what is here?", man
-   overboard, alarms, the agreement.
-4. **Routes, then weather,** as the first release proves itself.
+1. **Server in Manx,** with a small test client. Measure on the Pi 5, with
+   the Danish charts: time until a new screen is full, target under half a
+   second.
+2. **App, first release:** pairing, chart, boat, AIS, "what is here?", man
+   overboard, alarms, the agreement. Panning and pinching at the iPad's own
+   60 or 120 frames a second, whatever the Wi-Fi does.
+3. **Routes, then weather,** as the first release proves itself.
