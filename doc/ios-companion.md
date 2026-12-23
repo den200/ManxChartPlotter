@@ -45,15 +45,23 @@ only its edge.
 ## The two programs
 
 **On the Pi: Manx itself**, with a switch "Share with iPad". No separate
-server: the charts are already open there. `manx --serve` does the same on a
-Pi without a screen or a graphics chip. `tungstenite` serves WebSockets as
-well as it calls them, and `rustls` is already in. Only making the Pi's own
-key needs a small new library (`rcgen`), to be approved then.
+server app: the charts are already open there. The same program started as
+`manx --serve` opens no window and never touches the graphics chip; that is the
+server-only version for a Pi Zero 2 W. One program, one update, one
+place for bugs. `tungstenite` serves WebSockets as well as it calls them, and
+`rustls` is already in. Only making the Pi's own key needs a small new
+library (`rcgen`), to be approved then.
 
-**On the iPad: a Swift app** with its own small drawing engine in Metal,
-Apple's graphics language, written from nothing. It has no Manx or OpenCPN
-code in it: a new repository, its own licence. The S-52 symbols and colours
-come from the Pi when it connects; they are not part of the app.
+**On the iPad: Manx's own screen**, not a copy of it. Windows, buttons,
+instruments and colours are drawn by the same source files (`ui*.rs`), so
+they are the same to the pixel, and a change in Manx is a change on the iPad.
+egui, wgpu and winit all run on iOS.
+
+```
+ manx-ui      windows, panels, chart drawing     ◄── used by both
+ Manx         manx-ui + charts, S-52, routing, server       GPL
+ iPad app     manx-ui + connection to the Pi     App Store licence
+```
 
 ### What goes over the wire
 
@@ -72,10 +80,19 @@ pressed the button.
 ## Licence
 
 - **GPL:** two programs that talk over a documented network protocol are
-  separate works, which is how the FSF's GPL FAQ sees sockets. That holds as
-  long as the app has no GPL code in it and the format is plain and
-  documented: shapes, colours, positions, texts. Manx on the Pi stays GPL,
-  and so does its server part.
+  separate works, which is how the FSF's GPL FAQ sees sockets. The format is
+  plain: shapes, colours, positions, texts. Manx on the Pi stays GPL, server
+  part included.
+- **`manx-ui` under two licences:** whoever owns code may give it out under
+  the GPL and under another licence too. The git history shows no outside
+  contributors, and the `ui*.rs` files mention OpenCPN only in texts for the
+  user. Nothing taken from OpenCPN may go into `manx-ui`.
+- **To check line by line before the split:** `text_layout.rs` and
+  `s52_styles.rs`, which follow OpenCPN closely. What was taken from it stays on
+  the Pi or is written anew. Symbols and S-52 colours come from the Pi when it
+  connects; they are not part of the app.
+- From then on, outside contributions to `manx-ui` need the contributor's
+  agreement to both licences.
 - **The protocol document** gets a free licence, so that others may write
   clients.
 - **App Store:** the app must be of use to a reviewer without a boat: a
@@ -118,7 +135,7 @@ least of all. A paired device can be removed in Manx.
 | Board | Manx on its own screen | Server for the app |
 |---|---|---|
 | Pi Zero, Zero W | No | No: one slow core |
-| Pi Zero 2 W | No | Perhaps, slowly; to be measured |
+| Pi Zero 2 W | No | The goal; to be measured |
 | Pi 4 | Not tested | Expected to be fine; to be measured |
 | **Pi 5** | **Yes, tested** | **Yes, the target** |
 
@@ -129,10 +146,12 @@ o-charts' helper is built for ARMv6 (`linuxarm`) and up, so both can decrypt.
 
 ## Steps
 
-1. **Server in Manx,** with a small test client. Measure on the Pi 5, with
-   the Danish charts: time until a new screen is full, target under half a
-   second.
-2. **App, first release:** pairing, chart, boat, AIS, "what is here?", man
-   overboard, alarms, the agreement. Panning and pinching at the iPad's own
-   60 or 120 frames a second, whatever the Wi-Fi does.
-3. **Routes, then weather,** as the first release proves itself.
+1. **Server in Manx,** with a small test client. Measure on the Pi 5 and on a
+   Zero 2 W, with the Danish charts: time until a new screen is full, target
+   under half a second on the Pi 5, and memory.
+2. **Split off `manx-ui`,** with Manx unchanged on the screen (the golden
+   pictures prove it).
+3. **App, first release:** pairing, chart, boat, AIS, "what is here?", man
+   overboard, alarms, the agreement. Panning and pinching run on the iPad,
+   whatever the Wi-Fi does.
+4. **Routes, then weather,** as the first release proves itself.
