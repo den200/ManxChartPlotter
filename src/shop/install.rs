@@ -190,8 +190,11 @@ fn unpack(
 /// Move everything under `from` to the same place under `to`, replacing
 /// files already there and leaving the others alone.
 fn move_in(from: &Path, to: &Path) -> Result<(), InstallError> {
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
+    let mut entries = std::fs::read_dir(from)?.collect::<Result<Vec<_>, _>>()?;
+    // ChartList.XML names the edition installed. Last, so that a move that
+    // is interrupted leaves the old edition named and the update on offer.
+    entries.sort_by_key(|e| e.file_name().eq_ignore_ascii_case("ChartList.XML"));
+    for entry in entries {
         let dest = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             std::fs::create_dir_all(&dest)?;

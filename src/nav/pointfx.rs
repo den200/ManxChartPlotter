@@ -320,7 +320,7 @@ impl PointForecast {
     /// model's id — `wind_speed_10m_gfs_seamless`, `sunrise_gfs_seamless`.
     /// A model with no wind anywhere in the answer did not answer, and is not
     /// counted.
-    fn from_air_json(text: &str, lat: f64, lon: f64, now_ms: i64) -> FetchResult {
+    pub(crate) fn from_air_json(text: &str, lat: f64, lon: f64, now_ms: i64) -> FetchResult {
         let root: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("forecast answer unreadable: {e}"))?;
         if let Some(reason) = root.get("reason").and_then(|r| r.as_str()) {
@@ -460,7 +460,7 @@ impl PointForecast {
     /// practice, and relying on that agreement is exactly the sort of thing
     /// that shifts a tide curve by an hour the day one of them changes its
     /// horizon.
-    fn absorb_sea_json(&mut self, text: &str) -> Result<(), String> {
+    pub(crate) fn absorb_sea_json(&mut self, text: &str) -> Result<(), String> {
         let root: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("marine answer unreadable: {e}"))?;
         if let Some(reason) = root.get("reason").and_then(|r| r.as_str()) {
@@ -847,12 +847,12 @@ fn local(time_ms: i64) -> DateTime<chrono::Local> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const HOUR: i64 = 3_600_000;
 
-    fn air_json() -> String {
+    pub(crate) fn air_json() -> String {
         // Two hours from one model, unixtime seconds, in exactly the shape
         // Open-Meteo returns when asked for several: every key suffixed,
         // and a model that has nothing here sending nulls.
@@ -871,7 +871,7 @@ mod tests {
     /// Five models over two hours. In the first they agree but for one
     /// outlier; in the second they are all over the place. UKMO has run out
     /// by the second hour, as the far end of its horizon does.
-    fn models_json() -> String {
+    pub(crate) fn models_json() -> String {
         r#"{"hourly":{"time":[0,3600],
             "wind_speed_10m_ecmwf_ifs025":[12.0,10.0],
             "wind_direction_10m_ecmwf_ifs025":[355.0,90.0],

@@ -99,7 +99,7 @@ impl Ensemble {
         Ok(e)
     }
 
-    fn from_json(text: &str, lats: &[f64], lons: &[f64], now_ms: i64) -> Result<Self, String> {
+    pub(crate) fn from_json(text: &str, lats: &[f64], lons: &[f64], now_ms: i64) -> Result<Self, String> {
         let root: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("forecast answer unreadable: {e}"))?;
         if let Some(reason) = root.get("reason").and_then(|r| r.as_str()) {

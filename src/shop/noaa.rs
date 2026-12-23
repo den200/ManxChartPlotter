@@ -243,6 +243,25 @@ pub fn install(
     Ok(record)
 }
 
+/// Put back packages that were set aside when the power went between the two
+/// renames of [`swap_in`].
+pub fn recover(root: &Path) {
+    let base = root.join("noaa");
+    for entry in std::fs::read_dir(&base).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(code) = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(".old")) else {
+            continue;
+        };
+        let dest = base.join(code);
+        if !dest.exists() {
+            match std::fs::rename(entry.path(), &dest) {
+                Ok(()) => log::info!("free charts: {code} put back after an interrupted update"),
+                Err(e) => log::warn!("free charts: could not put {code} back: {e}"),
+            }
+        }
+    }
+}
+
 /// Put `new` where `dest` is. What was there is kept aside until that has
 /// worked, and put back if it does not: a failed update must not leave the
 /// boat with no charts at all.
@@ -530,6 +549,19 @@ mod tests {
         let empty_lib = dir.path().join("empty-library");
         adopt(&bare, &empty_lib);
         assert!(!empty_lib.exists());
+    }
+
+    #[test]
+    fn a_package_set_aside_when_the_power_went_is_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("noaa");
+        std::fs::create_dir_all(base.join(".MA.old/cells")).unwrap();
+        // RI was updated in full; only its old copy was not yet deleted.
+        std::fs::create_dir_all(base.join(".RI.old")).unwrap();
+        std::fs::create_dir_all(base.join("RI/new")).unwrap();
+        recover(dir.path());
+        assert!(base.join("MA/cells").is_dir());
+        assert!(base.join("RI/new").is_dir());
     }
 
     #[test]

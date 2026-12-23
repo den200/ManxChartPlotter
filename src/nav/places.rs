@@ -141,7 +141,7 @@ pub fn read_charts(
     Ok(())
 }
 
-fn names_on(chart: &ChartData, info: &ChartInfo) -> Vec<Place> {
+pub(crate) fn names_on(chart: &ChartData, info: &ChartInfo) -> Vec<Place> {
     chart.features.iter().filter_map(|f| place(f, chart, info)).collect()
 }
 

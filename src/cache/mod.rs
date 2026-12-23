@@ -11,7 +11,7 @@
 //! the cache removes whatever they left ([`SencCache::purge_licensed`]).
 //! Cache location: ~/.cache/manx/senc/
 
-mod cached_decryptor;
+pub(crate) mod cached_decryptor;
 
 pub use cached_decryptor::CachedDecryptor;
 

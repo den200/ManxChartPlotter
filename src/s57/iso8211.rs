@@ -250,6 +250,7 @@ impl Module {
             if p >= d.len() {
                 break;
             }
+            let from = p;
             let mut row = Vec::with_capacity(defn.formats.len());
             for f in &defn.formats {
                 let (v, used) = read_subfield(&d[p..], *f, ucs2)?;
@@ -259,6 +260,9 @@ impl Module {
             rows.push(row);
             if !defn.repeating {
                 break;
+            }
+            if p == from {
+                return bad(format!("field {} repeats without taking any bytes", field.tag));
             }
         }
         Ok(rows)
@@ -285,7 +289,9 @@ fn parse_defn(tag: &str, data: &[u8]) -> Result<FieldDefn> {
     let labels_raw = String::from_utf8_lossy(parts.get(1).copied().unwrap_or(&[])).into_owned();
     let formats_raw = String::from_utf8_lossy(parts.get(2).copied().unwrap_or(&[])).into_owned();
 
-    let repeating = labels_raw.starts_with('*');
+    // Some producers leave the `*` off the edge list; read as one row, every
+    // line and area would keep its first edge only. OpenCPN does the same.
+    let repeating = labels_raw.starts_with('*') || tag == "FSPT";
     let labels: Vec<String> = labels_raw
         .trim_start_matches('*')
         .split('!')
@@ -315,6 +321,18 @@ fn parse_defn(tag: &str, data: &[u8]) -> Result<FieldDefn> {
 
 /// Expand a format control string such as `(b11,b14,2b11,3A,2A(8),R(4))`.
 pub fn parse_formats(s: &str) -> Result<Vec<Format>> {
+    parse_formats_at(s, 0)
+}
+
+/// S-57 nests its formats at most once and has at most a few dozen; a
+/// damaged file can ask for any number of both.
+const DEEPEST: usize = 8;
+const MOST_FORMATS: usize = 1000;
+
+fn parse_formats_at(s: &str, depth: usize) -> Result<Vec<Format>> {
+    if depth > DEEPEST {
+        return bad(format!("format {s:?} is nested too deep"));
+    }
     let s = s.trim();
     let inner = s
         .strip_prefix('(')
@@ -322,7 +340,7 @@ pub fn parse_formats(s: &str) -> Result<Vec<Format>> {
         .unwrap_or(s);
     let mut out = Vec::new();
     for item in split_top(inner) {
-        expand(item.trim(), &mut out)?;
+        expand(item.trim(), depth, &mut out)?;
     }
     Ok(out)
 }
@@ -348,19 +366,26 @@ fn split_top(s: &str) -> Vec<&str> {
     out
 }
 
-fn expand(item: &str, out: &mut Vec<Format>) -> Result<()> {
+fn expand(item: &str, depth: usize, out: &mut Vec<Format>) -> Result<()> {
     if item.is_empty() {
         return Ok(());
     }
     let digits_end = item.find(|c: char| !c.is_ascii_digit()).unwrap_or(item.len());
     let count: usize = if digits_end == 0 { 1 } else { item[..digits_end].parse().unwrap_or(1) };
+    let too_many = |n: usize| out.len().saturating_add(count.saturating_mul(n)) > MOST_FORMATS;
     let body = &item[digits_end..];
     if body.starts_with('(') {
-        let inner = parse_formats(body)?;
+        let inner = parse_formats_at(body, depth + 1)?;
+        if too_many(inner.len()) {
+            return bad(format!("format {item:?} repeats too often"));
+        }
         for _ in 0..count {
             out.extend(inner.iter().copied());
         }
         return Ok(());
+    }
+    if too_many(1) {
+        return bad(format!("format {item:?} repeats too often"));
     }
     let one = parse_one(body)?;
     for _ in 0..count {
@@ -508,6 +533,27 @@ mod tests {
         let h = parse_formats("(B(40),3b11)").unwrap();
         assert_eq!(h[0], Format::B(40));
         assert_eq!(parse_formats("(2(b11,b12))").unwrap().len(), 4);
+    }
+
+    /// The edges of an area whose producer did not mark the field as
+    /// repeating (OpenCPN: "Forcing FSPT field to be repeating").
+    #[test]
+    fn every_edge_is_read_even_from_a_list_not_marked_as_repeating() {
+        let defn = parse_defn("FSPT", b"2600;&   Pointers\x1fNAME!ORNT!USAG!MASK\x1f(B(40),3b11)\x1e").unwrap();
+        let m = Module { defns: HashMap::from([("FSPT".to_string(), defn)]), records: vec![] };
+        let edges = [[130, 1, 0, 0, 0, 1, 1, 255], [130, 2, 0, 0, 0, 2, 1, 255]].concat();
+        assert_eq!(m.decode(&Field { tag: "FSPT".into(), data: edges }, false).unwrap().len(), 2);
+    }
+
+    /// Damaged format descriptions: an error, not all the memory or stack.
+    #[test]
+    fn impossible_formats_are_errors() {
+        assert!(parse_formats("(999999999b11)").is_err());
+        assert!(parse_formats(&"(".repeat(100_000)).is_err());
+        assert!(parse_formats("(b11,2(A").is_err());
+        let defn = parse_defn("X", b"2600;&   n\x1f*A\x1f(A(0))\x1e").unwrap();
+        let m = Module { defns: HashMap::from([("X".to_string(), defn)]), records: vec![] };
+        assert!(m.decode(&Field { tag: "X".into(), data: vec![1, 2, 3] }, false).is_err());
     }
 
     #[test]

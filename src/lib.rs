@@ -29,6 +29,8 @@ pub mod decrypt;
 pub mod export;
 pub mod geo;
 pub mod guard;
+#[cfg(test)]
+mod hostile;
 pub mod nav;
 pub mod paths;
 pub mod pick;

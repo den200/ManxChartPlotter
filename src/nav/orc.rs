@@ -137,7 +137,7 @@ fn is_rms_list(text: &str) -> Result<(), String> {
     }
 }
 
-fn parse_and_filter(text: &str, needle: &str) -> Vec<OrcHit> {
+pub(crate) fn parse_and_filter(text: &str, needle: &str) -> Vec<OrcHit> {
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(text) else {
         return Vec::new();
     };

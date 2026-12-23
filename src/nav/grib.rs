@@ -237,7 +237,16 @@ impl GribForecast {
 
     /// Decode one file's UGRD/VGRD pair, and its GUST if it has one, into
     /// the stack.
-    fn absorb(&mut self, bytes: &[u8]) -> Result<(), GribError> {
+    pub(crate) fn absorb(&mut self, bytes: &[u8]) -> Result<(), GribError> {
+        if !complete_grib2(bytes) {
+            return Err(GribError::Decode("the file is damaged".into()));
+        }
+        // The decoder panics on some damaged values, an hour of 61 say.
+        crate::guard::caught("reading the forecast", || self.absorb_whole(bytes))
+            .unwrap_or_else(|e| Err(GribError::Decode(e)))
+    }
+
+    fn absorb_whole(&mut self, bytes: &[u8]) -> Result<(), GribError> {
         let mut u: Option<(i64, Vec<f32>)> = None;
         let mut v: Option<(i64, Vec<f32>)> = None;
         let mut gust: Option<(i64, Vec<f32>)> = None;
@@ -561,7 +570,16 @@ impl WaveForecast {
         Ok(forecast)
     }
 
-    fn absorb(&mut self, bytes: &[u8]) -> Result<(), GribError> {
+    pub(crate) fn absorb(&mut self, bytes: &[u8]) -> Result<(), GribError> {
+        if !complete_grib2(bytes) {
+            return Err(GribError::Decode("the file is damaged".into()));
+        }
+        // The decoder panics on some damaged values, an hour of 61 say.
+        crate::guard::caught("reading the forecast", || self.absorb_whole(bytes))
+            .unwrap_or_else(|e| Err(GribError::Decode(e)))
+    }
+
+    fn absorb_whole(&mut self, bytes: &[u8]) -> Result<(), GribError> {
         for message in gribberish::message::read_messages(bytes) {
             // Skip what fails to identify rather than dying on it: the wave
             // file may carry parameters gribberish has no table entry for.
@@ -743,6 +761,37 @@ fn complete_grib2(bytes: &[u8]) -> bool {
         if len < 20 || len > rest.len() || &rest[len - 4..len] != b"7777" {
             return false;
         }
+        // The sections inside have to add up to the message too: the decoder
+        // steps by their stated lengths, and never ends on a length of zero.
+        let mut section = 16;
+        while section < len - 4 {
+            let Some(head) = rest.get(section..section + 5) else {
+                return false;
+            };
+            let size = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+            if size < 5 || !(1..=7).contains(&head[4]) {
+                return false;
+            }
+            // The counts in the grid and data sections are what the decoder
+            // makes room for. All the world at 0.1° is 6.5 million places.
+            const MOST_PLACES: u64 = 10_000_000;
+            let count = |octet: usize| {
+                rest.get(section + octet - 1..section + octet + 3)
+                    .map_or(0, |b| u32::from_be_bytes(b.try_into().unwrap()) as u64)
+            };
+            let places = match head[4] {
+                3 => count(7).max(count(31).saturating_mul(count(35))),
+                5 => count(6),
+                _ => 0,
+            };
+            if places > MOST_PLACES {
+                return false;
+            }
+            section = section.saturating_add(size);
+        }
+        if section != len - 4 {
+            return false;
+        }
         at += len;
     }
     at > 0
@@ -819,7 +868,7 @@ fn bracket_axis_i64(axis: &[i64], x: i64) -> (usize, usize, f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::Datelike;
 
@@ -1165,6 +1214,17 @@ mod tests {
         msg.extend_from_slice(&((body.len() + 16) as u64).to_be_bytes());
         msg.extend_from_slice(&body);
         msg
+    }
+
+    /// A step file as NOMADS sends it, and an empty forecast to read it into.
+    pub(crate) fn step_file() -> (GribForecast, Vec<u8>) {
+        let part = |p, values: &[f64; 6]| grib2(p, run_2026(), 3, KATTEGAT_2X3, values);
+        (empty_forecast(), [part(GUST, &G6), part(UGRD, &U6), part(VGRD, &V6)].concat())
+    }
+
+    /// The same for the waves.
+    pub(crate) fn wave_file() -> (WaveForecast, Vec<u8>) {
+        (empty_waves(), grib2(HTSGW, run_2026(), 3, KATTEGAT_2X3, &G6))
     }
 
     fn run_2026() -> DateTime<Utc> {

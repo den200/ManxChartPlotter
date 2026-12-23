@@ -287,6 +287,7 @@ impl ChartCatalog {
     ) -> Result<Self, CatalogError> {
         let library = crate::shop::noaa::library();
         if let Some(ref library) = library {
+            crate::shop::noaa::recover(library);
             crate::shop::noaa::adopt(dir, library);
         }
         let free = library.map(|l| l.join("noaa"));
@@ -329,7 +330,7 @@ impl ChartCatalog {
 
         // Converting a cell is the slow step the first time (it is cached
         // after), and each cell is independent: do them side by side.
-        let s57_infos: Vec<Result<ChartInfo, (String, bool)>> = {
+        let s57_infos: Vec<Result<(ChartInfo, (u16, u16)), (String, bool)>> = {
             use rayon::prelude::*;
             let shared: &CachedDecryptor = decryptor;
             s57_cells
@@ -343,15 +344,32 @@ impl ChartCatalog {
                     let bytes = shared.s57_senc(path).map_err(|e| failed(e.to_string()))?;
                     let header =
                         read_header(&bytes).map_err(&failed)?;
-                    ChartInfo::from_header(header, path.clone()).ok_or_else(|| failed("no extent".into()))
+                    let edition = header.edition;
+                    ChartInfo::from_header(header, path.clone())
+                        .map(|info| (info, edition))
+                        .ok_or_else(|| failed("no extent".into()))
                 })
                 .collect()
         };
         let mut unreadable = Vec::new();
         let mut withdrawn = Vec::new();
+        // A cell may be there twice — two states' packages share their
+        // boundary cells — and in different editions: the newest is used.
+        let mut newest = std::collections::HashMap::<String, (usize, (u16, u16))>::new();
         for info in s57_infos {
             let info = match info {
-                Ok(info) => info,
+                Ok((info, edition)) => {
+                    match newest.get(&info.name) {
+                        Some(&(_, known)) if known >= edition => continue,
+                        Some(&(i, _)) => {
+                            newest.insert(info.name.clone(), (i, edition));
+                            charts[i] = info;
+                            continue;
+                        }
+                        None => newest.insert(info.name.clone(), (charts.len(), edition)),
+                    };
+                    info
+                }
                 Err((name, true)) => {
                     withdrawn.push(name);
                     continue;
@@ -779,6 +797,28 @@ fn subtract_rect(region: &mut Vec<TileBounds>, cut: &TileBounds, eps: f64) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two states' packages both hold their boundary cells. The newer copy
+    /// is the one used, whichever folder it is in, and only that one.
+    #[test]
+    fn the_newest_of_two_copies_of_a_cell_is_used() {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/s57");
+        for (old, new) in [("MA", "RI"), ("RI", "MA")] {
+            let dir = tempfile::tempdir().unwrap();
+            for (state, files) in [(old, &["000"][..]), (new, &["000", "001", "002", "003"])] {
+                std::fs::create_dir_all(dir.path().join(state)).unwrap();
+                for n in files {
+                    let name = format!("US4MA1BD.{n}");
+                    std::fs::copy(from.join(&name), dir.path().join(state).join(&name)).unwrap();
+                }
+            }
+            let cache = tempfile::tempdir().unwrap();
+            let mut decryptor = CachedDecryptor::s57_only_in(cache.path().to_path_buf());
+            let catalog = ChartCatalog::from_directory(dir.path(), &KeyStore::new(), &mut decryptor).unwrap();
+            let used: Vec<_> = catalog.charts.iter().map(|c| c.path.clone()).collect();
+            assert_eq!(used, [dir.path().join(new).join("US4MA1BD.000")]);
+        }
+    }
 
     /// A bounded search stops, says so, and still returns what it found —
     /// so pointing the folder picker at a home folder cannot stall the UI.

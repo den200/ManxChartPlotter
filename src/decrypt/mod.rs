@@ -7,7 +7,7 @@
 #[cfg(target_os = "android")]
 mod android_id;
 mod error;
-mod keys;
+pub(crate) mod keys;
 
 pub use error::{DecryptError, DecryptResult};
 pub use keys::{ChartKey, KeyStore};
@@ -35,6 +35,10 @@ const CMD_READ_ESENC: u8 = 0;
 const CMD_EXIT: u8 = 2;
 const CMD_READ_OESU: u8 = 8;
 const RETURN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long it is waited for once it has failed to answer twice in a row.
+const HUNG_TIMEOUT: Duration = Duration::from_secs(3);
+/// Answers waited for in vain since the last one that came.
+static TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
 /// How long a running helper may take to pick up a request, and how long one
 /// whose process has ended is given before it is called dead.
 const PICKUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -332,11 +336,31 @@ impl Helper {
             let _ = tx.send(result);
         });
 
+        // A helper that hangs on every cell would cost half a minute for
+        // each of hundreds: after two in a row, a short wait has to do.
+        let patience = match TIMEOUTS.load(Ordering::Relaxed) {
+            0 | 1 => RETURN_TIMEOUT,
+            _ => HUNG_TIMEOUT,
+        };
         let start = Instant::now();
         let mut ended_at: Option<Instant> = None;
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(res) => return res.map_err(DecryptError::from),
+                Ok(res) => {
+                    let senc = res?;
+                    // The pipe also closes when the helper dies half-way
+                    // through; what it had sent must not pass for a chart.
+                    if !crate::cache::cached_decryptor::is_whole(&senc) {
+                        thread::sleep(Duration::from_millis(50));
+                        if self.ended()
+                            && matches!(open_for_writing(&pipe_path()), Err(e) if not_listening(&e))
+                        {
+                            return Err(DecryptError::Process("it ended part way through its answer".into()));
+                        }
+                    }
+                    TIMEOUTS.store(0, Ordering::Relaxed);
+                    return Ok(senc);
+                }
                 Err(_) if self.ended() => {
                     ended_at.get_or_insert_with(Instant::now);
                 }
@@ -344,13 +368,14 @@ impl Helper {
             }
             let dead = ended_at.is_some_and(|t| t.elapsed() >= DEAD_GRACE)
                 && matches!(open_for_writing(&pipe_path()), Err(e) if not_listening(&e));
-            if dead || start.elapsed() >= RETURN_TIMEOUT {
+            if dead || start.elapsed() >= patience {
                 // The reader is still waiting for someone to open the other
                 // end. Opening and closing it lets that thread finish.
                 let _ = open_for_writing(path);
                 return Err(if dead {
                     DecryptError::Process("it ended before it answered".into())
                 } else {
+                    TIMEOUTS.fetch_add(1, Ordering::Relaxed);
                     DecryptError::Timeout { operation: "oexserverd response" }
                 });
             }
@@ -1036,6 +1061,20 @@ mod tests {
         let served = fs::read_to_string(dir.path().join("oex.served")).unwrap();
         let pids: std::collections::HashSet<&str> = served.lines().collect();
         assert_eq!(pids.len(), 3, "a new helper for each");
+    }
+
+    /// A helper that dies while it is sending: the part that came is not a
+    /// chart, however well it reads up to there.
+    #[cfg(unix)]
+    #[test]
+    fn half_an_answer_from_a_helper_that_died_is_an_error() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = stand_in(dir.path(), "oex", 1);
+        // Cut inside the length of the third record.
+        let whole = fs::read(dir.path().join("reply")).unwrap();
+        fs::write(dir.path().join("reply"), [&whole[..], &[64, 0, 20, 0]].concat()).unwrap();
+        assert!(d.decrypt_chart(dir.path().join("cell.oesu"), "key").is_err());
     }
 
     /// A helper that starts and never answers is an error, soon, and leaves

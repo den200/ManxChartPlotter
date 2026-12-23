@@ -14,8 +14,8 @@ pub struct CachedDecryptor {
     /// `None` when the o-charts helper could not be started — free S-57
     /// charts still load; only encrypted cells are refused.
     decryptor: Option<ChartDecryptor>,
-    cache: SencCache,
-    cache_enabled: bool,
+    /// Converted S-57 cells on disk; `None` when there is nowhere to write.
+    cache: Option<SencCache>,
 }
 
 impl CachedDecryptor {
@@ -23,21 +23,13 @@ impl CachedDecryptor {
     ///
     /// Falls back to uncached if cache directory creation fails.
     pub fn new(decryptor: ChartDecryptor) -> Self {
-        let (cache, cache_enabled) = match SencCache::new() {
-            Ok(c) => (c, true),
-            Err(e) => {
-                log::warn!("Disk cache unavailable: {}. Running uncached.", e);
-                // Create a dummy cache that won't be used
-                (SencCache::with_dir(std::env::temp_dir().join("manx_dummy_cache"))
-                    .unwrap_or_else(|_| panic!("Failed to create even temp cache")),
-                 false)
-            }
-        };
+        let cache = SencCache::new()
+            .map_err(|e| log::warn!("Disk cache unavailable: {e}. Running uncached."))
+            .ok();
 
         Self {
             decryptor: Some(decryptor),
             cache,
-            cache_enabled,
         }
     }
 
@@ -50,12 +42,7 @@ impl CachedDecryptor {
             Ok(d) => Self::new(d),
             Err(e) => {
                 log::warn!("o-charts decryption unavailable ({e}); S-57 charts only");
-                let mut s = Self::uncached_placeholder();
-                if let Ok(cache) = SencCache::new() {
-                    s.cache = cache;
-                    s.cache_enabled = true;
-                }
-                s
+                Self { decryptor: None, cache: SencCache::new().ok() }
             }
         }
     }
@@ -68,17 +55,7 @@ impl CachedDecryptor {
     pub(crate) fn s57_only_in(dir: std::path::PathBuf) -> Self {
         Self {
             decryptor: None,
-            cache: SencCache::with_dir(dir).expect("a test cache folder"),
-            cache_enabled: true,
-        }
-    }
-
-    fn uncached_placeholder() -> Self {
-        Self {
-            decryptor: None,
-            cache: SencCache::with_dir(std::env::temp_dir().join("manx_dummy"))
-                .expect("temp dir should exist"),
-            cache_enabled: false,
+            cache: Some(SencCache::with_dir(dir).expect("a test cache folder")),
         }
     }
 
@@ -109,9 +86,9 @@ impl CachedDecryptor {
         let key = format!("{of_this_cell}{contents:016x}");
         // Up to 0.6.1 the name had no place in it.
         let old_key = format!("{cell_name}{contents:016x}");
-        if self.cache_enabled {
+        if let Some(cache) = &self.cache {
             for name in [&key, &old_key] {
-                match self.cache.read_cached(name) {
+                match cache.read_cached(name) {
                     Ok(cached) if is_whole(&cached) => return Ok(cached),
                     // Cut short by a power failure: convert it again.
                     Ok(_) => log::warn!("The cached {stem} is damaged; converting it again"),
@@ -124,11 +101,11 @@ impl CachedDecryptor {
                 .map(|cell| crate::s57::senc_encode::encode(&cell))
                 .map_err(|e| e.to_string())
         })??;
-        if self.cache_enabled {
-            if let Err(e) = self.cache.write_cache(&key, &bytes) {
+        if let Some(cache) = &self.cache {
+            if let Err(e) = cache.write_cache(&key, &bytes) {
                 log::warn!("Failed to cache {stem}: {e}");
             } else {
-                self.cache.remove_where(|name| {
+                cache.remove_where(|name| {
                     let old_style = name.strip_prefix(&cell_name).is_some_and(|rest| {
                         rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_hexdigit())
                     });
@@ -143,9 +120,7 @@ impl CachedDecryptor {
     pub fn uncached(decryptor: ChartDecryptor) -> Self {
         Self {
             decryptor: Some(decryptor),
-            cache: SencCache::with_dir(std::env::temp_dir().join("manx_dummy"))
-                .expect("temp dir should exist"),
-            cache_enabled: false,
+            cache: None,
         }
     }
 
@@ -169,30 +144,15 @@ impl CachedDecryptor {
         decryptor.decrypt_chart(chart_path.as_ref(), install_key)
     }
 
-    /// Get cache statistics.
-    pub fn cache_stats(&self) -> crate::cache::CacheStats {
-        self.cache.stats()
-    }
-
-    /// Check if caching is enabled.
-    pub fn is_cache_enabled(&self) -> bool {
-        self.cache_enabled
-    }
-
     /// Access the underlying decryptor (for restart, etc.)
     pub fn decryptor_mut(&mut self) -> Option<&mut ChartDecryptor> {
         self.decryptor.as_mut()
-    }
-
-    /// Clear the disk cache.
-    pub fn clear_cache(&self) -> std::io::Result<()> {
-        self.cache.clear()
     }
 }
 
 /// Whether a cached SENC is all there: records, each with its length, that
 /// end exactly where the file does, the last being the empty end record.
-fn is_whole(senc: &[u8]) -> bool {
+pub(crate) fn is_whole(senc: &[u8]) -> bool {
     let mut rest = senc;
     while let Some(len) = rest.get(2..6) {
         let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
@@ -217,8 +177,7 @@ mod tests {
     fn without_helper(dir: &Path) -> CachedDecryptor {
         CachedDecryptor {
             decryptor: None,
-            cache: SencCache::with_dir(dir.to_path_buf()).unwrap(),
-            cache_enabled: true,
+            cache: Some(SencCache::with_dir(dir.to_path_buf()).unwrap()),
         }
     }
 
@@ -229,7 +188,7 @@ mod tests {
     fn a_licensed_cell_is_never_served_from_disk() {
         let dir = tempfile::tempdir().unwrap();
         let mut d = without_helper(dir.path());
-        d.cache.write_cache("DK4KATKS", b"senc bytes").unwrap();
+        d.cache.as_ref().unwrap().write_cache("DK4KATKS", b"senc bytes").unwrap();
         assert!(matches!(
             d.decrypt_chart("/charts/DK4KATKS.oesu", "key"),
             Err(crate::decrypt::DecryptError::BinaryNotFound(_))
@@ -249,11 +208,11 @@ mod tests {
         std::fs::copy(fixtures.join("US4MA1BD.000"), &cell).unwrap();
 
         let base = d.s57_senc(&cell).unwrap();
-        assert_eq!(d.cache_stats().file_count, 1);
+        assert_eq!(d.cache.as_ref().unwrap().stats().file_count, 1);
         std::fs::copy(fixtures.join("US4MA1BD.001"), cells.path().join("US4MA1BD.001")).unwrap();
         let updated = d.s57_senc(&cell).unwrap();
         assert_ne!(base, updated, "the update was not applied");
-        assert_eq!(d.cache_stats().file_count, 1, "the conversion it replaces is gone");
+        assert_eq!(d.cache.as_ref().unwrap().stats().file_count, 1, "the conversion it replaces is gone");
 
         // And a repeat is answered from the cache, not converted again.
         let only_cached = || std::fs::read_dir(cache_dir.path()).unwrap().next().unwrap().unwrap().path();
@@ -276,7 +235,7 @@ mod tests {
         let copy = elsewhere.path().join("US4MA1BD.000");
         std::fs::copy(&cell, &copy).unwrap();
         d.s57_senc(&copy).unwrap();
-        assert_eq!(d.cache_stats().file_count, 2);
+        assert_eq!(d.cache.as_ref().unwrap().stats().file_count, 2);
     }
 
     /// A base re-issued with updates 1 to 5 in it is followed by `.006`:

@@ -77,7 +77,7 @@ impl CurrentForecast {
 
     /// Parse the API's answer — an array of per-point series in the order
     /// the points were asked. Split out as the test seam.
-    fn from_json(text: &str, lats: Vec<f64>, lons: Vec<f64>) -> Result<Self, String> {
+    pub(crate) fn from_json(text: &str, lats: Vec<f64>, lons: Vec<f64>) -> Result<Self, String> {
         let points: Vec<serde_json::Value> =
             serde_json::from_str(text).map_err(|e| format!("current answer unreadable: {e}"))?;
         if points.len() != lats.len() * lons.len() {
