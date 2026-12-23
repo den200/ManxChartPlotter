@@ -275,6 +275,7 @@ fn worker_loop(
                 // thread wastefully parsed its own copy. Warming first gets
                 // both: each chart parsed once, and parsed in parallel.
                 let mut needed: Vec<u64> = Vec::new();
+                let unread;
                 {
                     let warm_start = profile.then(Instant::now);
                     let mut seen = std::collections::HashSet::new();
@@ -295,17 +296,10 @@ fn worker_loop(
                             return;
                         }
                         if let Some(info) = catalog.charts.iter().find(|c| c.id == id) {
-                            // Once more before giving up: the helper that
-                            // decrypts it may have died of something else.
-                            if warmer.load_chart(info).is_err() {
-                                if let Err(e) = warmer.load_chart(info) {
-                                    let name = crate::tiles::builder::chart_debug_name(info);
-                                    log::warn!("Skipping chart {name}: {e}");
-                                    let _ = unread_tx.clone().send(name);
-                                }
-                            }
+                            warmer.load_or_report(info);
                         }
                     });
+                    unread = warmer.unread;
                     if let Some(start) = warm_start {
                         log::info!(
                             "profile.warm_charts: {} ms charts={}",
@@ -341,6 +335,7 @@ fn worker_loop(
                         };
                         let result = crate::guard::caught("drawing the chart", || builder.build_cpu(tile_id))
                             .and_then(|built| built.map_err(|e| e.to_string()));
+                        unread.lock().unwrap().extend(builder.unread.into_inner().unwrap());
                         let _ = sender
                             .lock()
                             .unwrap()
@@ -351,6 +346,10 @@ fn worker_loop(
                                 settings_generation,
                             });
                     });
+
+                for name in unread.into_inner().unwrap() {
+                    let _ = unread_tx.send(name);
+                }
 
                 if let Some(start) = batch_start {
                     log::info!(

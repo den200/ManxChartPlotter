@@ -87,7 +87,7 @@ fn is_isolated_danger(
     settings: &MarinerSettings,
     ctx: &CsContext,
 ) -> bool {
-    let safety = settings.safety_contour as f64;
+    let safety = crate::s52::settings::metres(settings.safety_contour);
     match depth_value {
         // OpenCPN's UNKNOWN sentinel: dangerous unless it is an exposed
         // sounding, and this branch never consults the neighbourhood.

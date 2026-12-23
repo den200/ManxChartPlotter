@@ -157,7 +157,7 @@ impl S52Engine {
             .iter()
             .filter(|f| f.type_code == 43)
             .filter_map(|f| f.valdco());
-        super::cs::select_safety_contour(depths, self.settings.safety_contour as f64)
+        super::cs::select_safety_contour(depths, crate::s52::settings::metres(self.settings.safety_contour))
     }
 
     fn bypass_display_category_filter(&self, type_code: u16) -> bool {

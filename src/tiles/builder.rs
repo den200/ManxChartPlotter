@@ -364,6 +364,8 @@ pub struct TileBuilder<'a> {
     /// Provenance log for `manx --dump-scene`. `None` in normal rendering,
     /// so the instrumentation costs nothing.
     pub scene_log: Option<std::sync::Mutex<super::scene::SceneLog>>,
+    /// Charts wanted here that could not be read, for the user to be told.
+    pub unread: Mutex<HashSet<String>>,
 }
 
 fn instruction_summary(instructions: &[RenderInstruction]) -> String {
@@ -534,10 +536,10 @@ impl TileBuilder<'_> {
     }
 
     /// Whether a chart's declared coverage reaches into `bounds`. A chart
-    /// that declares none, or cannot be read here, is given the benefit of
-    /// the doubt — it is dropped later if it fails to load.
+    /// that declares none is given the benefit of the doubt; one that cannot
+    /// be read shows nothing, and must not stand in for one that can.
     fn has_coverage_in(&self, info: &ChartInfo, bounds: &TileBounds) -> bool {
-        let Some(coverage) = self.coverage_of(info) else { return true };
+        let Some(coverage) = self.coverage_of(info) else { return false };
         coverage.is_empty()
             || coverage.iter().any(|t| {
                 let (min_x, max_x) = (t[0][0].min(t[1][0]).min(t[2][0]), t[0][0].max(t[1][0]).max(t[2][0]));
@@ -557,18 +559,8 @@ impl TileBuilder<'_> {
         if rect.max_x <= rect.min_x || rect.max_y <= rect.min_y {
             return true;
         }
-        let Some(coverage) = self.coverage_of(info) else { return true };
-        if coverage.is_empty() {
-            return true;
-        }
-        const N: usize = 16;
-        (0..=N).all(|i| {
-            let x = rect.min_x + (rect.max_x - rect.min_x) * i as f64 / N as f64;
-            (0..=N).all(|j| {
-                let y = rect.min_y + (rect.max_y - rect.min_y) * j as f64 / N as f64;
-                point_in_any_triangle([x, y], &coverage)
-            })
-        })
+        let Some(coverage) = self.coverage_of(info) else { return false };
+        coverage.is_empty() || covers_rect(&coverage, rect)
     }
 
     /// The chart's coverage tessellation, parsing the chart only if it has
@@ -579,7 +571,7 @@ impl TileBuilder<'_> {
         if let Some(hit) = self.coverage_cache.lock().unwrap().get(&info.id) {
             return Some(Arc::clone(hit));
         }
-        let chart = self.load_chart(info).ok()?;
+        let chart = self.load_or_report(info)?;
         let (ref_mx, ref_my) = crate::tiles::latlon_to_mercator(info.ref_lat, info.ref_lon);
         Some(self.coverage_for(info.id, &chart, ref_mx, ref_my))
     }
@@ -604,6 +596,32 @@ impl TileBuilder<'_> {
     }
 }
 
+/// The atlas symbol for an S-52 name. OpenCPN draws a question mark for one
+/// its library lacks (s52plib.cpp), and so does Manx: a danger with no
+/// symbol was a danger not drawn.
+fn symbol_or_question_mark(name: &str) -> Option<u32> {
+    use crate::render::symbols::symbol_id_from_s52_name as id;
+    // A rock or obstruction that covers and uncovers: S-52 draws the danger
+    // circle in another colour, and the library has the ordinary one.
+    let name = if name == "DANGER53" { "DANGER51" } else { name };
+    id(name).or_else(|| id("QUESMRK1"))
+}
+
+/// The centre of an area, or if that lies outside it (a bent channel) the
+/// middle of its largest triangle.
+fn point_in_area(geom: &crate::senc::AreaGeometry, info: &ChartInfo, centre: [f64; 2]) -> [f64; 2] {
+    let mut inside = false;
+    let mut largest = (0.0, centre);
+    geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |t| {
+        inside = inside || point_in_any_triangle(centre, &[t]);
+        let size = ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1])).abs();
+        if size > largest.0 {
+            largest = (size, [0, 1].map(|i| (t[0][i] + t[1][i] + t[2][i]) / 3.0));
+        }
+    });
+    if inside { centre } else { largest.1 }
+}
+
 fn parse_chart(senc: Vec<u8>) -> Result<ChartData, BuildError> {
     crate::guard::caught("reading the chart", || ChartData::parse(senc))
         .map_err(BuildError::Panicked)?
@@ -625,9 +643,10 @@ pub(crate) fn chart_debug_name(info: &ChartInfo) -> String {
 impl<'a> TileBuilder<'a> {
     /// Hard cap to keep per-tile builds bounded.
     ///
-    /// Without quilt-style scale selection, some tiles can intersect 100+ charts and
-    /// generate enormous vertex buffers (tens of MB), which can stall rendering.
-    const MAX_CHARTS_PER_TILE: usize = 8;
+    /// A folder of harbour charts alone, zoomed out, puts dozens side by side
+    /// in one tile, each a few pixels of detail: all belong there. The cap
+    /// is for a folder with hundreds.
+    const MAX_CHARTS_PER_TILE: usize = 64;
 
     /// Create a new tile builder with its own internal cache (for standalone use)
     pub fn new(
@@ -651,6 +670,7 @@ impl<'a> TileBuilder<'a> {
             view_center_x: 0.0,
             view_center_y: 0.0,
             scene_log: None,
+            unread: Mutex::new(HashSet::new()),
         }
     }
 
@@ -676,6 +696,7 @@ impl<'a> TileBuilder<'a> {
             view_center_x: 0.0,
             view_center_y: 0.0,
             scene_log: None,
+            unread: Mutex::new(HashSet::new()),
         }
     }
 
@@ -1159,15 +1180,8 @@ impl<'a> TileBuilder<'a> {
             charts
         };
         for info in charts.into_iter() {
-            let chart = match self.load_chart(info) {
-                Ok(chart) => Some(chart),
-                Err(e) => {
-                    // Log but continue - don't fail entire tile for one bad chart
-                    log::warn!("Skipping chart {}: {}", info.name, e);
-                    continue;
-                }
-            };
-            if let Some(chart) = chart {
+            // One bad chart does not fail the whole tile.
+            if let Some(chart) = self.load_or_report(info) {
                 let (ref_mx, ref_my) = crate::tiles::latlon_to_mercator(info.ref_lat, info.ref_lon);
                 let coverage_triangles = self.coverage_for(info.id, &chart, ref_mx, ref_my);
                 loaded_charts.push(LoadedChartContext {
@@ -1217,7 +1231,7 @@ impl<'a> TileBuilder<'a> {
             // skipping the basemap under them left the land blank.
             if chart_index + 1 < loaded_charts.len()
                 && !crate::s57::basemap::is_basemap(&ctx.info.path)
-                && tile_region_fully_covered(bounds, &detailed_coverages)
+                && covers_rect(&detailed_coverages, &bounds)
             {
                 continue;
             }
@@ -1256,6 +1270,7 @@ impl<'a> TileBuilder<'a> {
                     &mut packet,
                     ctx.ref_mx,
                     ctx.ref_my,
+                    &mut all_symbol_priorities,
                     &mut label_candidates,
                     &mut all_area_ranges,
                     &mut lc_polylines,
@@ -1286,6 +1301,8 @@ impl<'a> TileBuilder<'a> {
                         &ctx.chart,
                         ctx.info,
                         &bounds,
+                        &mut packet,
+                        &mut all_symbol_priorities,
                         &mut polylines_by_key,
                         &mut lc_polylines,
                         &detailed_coverages,
@@ -1589,6 +1606,19 @@ impl<'a> TileBuilder<'a> {
     ///
     /// Concurrent callers for the same chart wait for the first one rather than
     /// each parsing their own copy — see [`ChartCache`].
+    /// The chart, tried twice: the helper that decrypts it may have died of
+    /// something else. One that stays unreadable is noted in `unread`.
+    pub fn load_or_report(&self, info: &ChartInfo) -> Option<Arc<ChartData>> {
+        let loaded = self.load_chart(info).or_else(|_| self.load_chart(info));
+        loaded
+            .map_err(|e| {
+                let name = chart_debug_name(info);
+                log::warn!("Skipping chart {name}: {e}");
+                self.unread.lock().unwrap().insert(name);
+            })
+            .ok()
+    }
+
     pub fn load_chart(&self, info: &ChartInfo) -> Result<Arc<ChartData>, BuildError> {
         let slot = {
             let mut cache = self.chart_cache.lock().unwrap();
@@ -1658,6 +1688,7 @@ impl<'a> TileBuilder<'a> {
         packet: &mut TilePacket,
         ref_mx: f64,
         ref_my: f64,
+        all_symbol_priorities: &mut Vec<(u8, usize)>,
         label_candidates: &mut Vec<TextParams>,
         all_area_ranges: &mut Vec<(u8, bool, usize, usize, usize, usize)>,
         lc_polylines: &mut LcPolylines,
@@ -2315,6 +2346,16 @@ impl<'a> TileBuilder<'a> {
                     }
                 }
 
+                // A symbol for the whole area — an isolated danger, a traffic
+                // lane's direction, "no anchoring" — at its centre, once.
+                if resolved.instructions.iter().any(|i| matches!(i, RenderInstruction::Symbol { .. })) {
+                    let at = point_in_area(geom, info, [cx, cy]);
+                    self.add_symbols_at(
+                        at, feature, &resolved.instructions, feature_priority, bounds, detailed_coverages, packet,
+                        all_symbol_priorities,
+                    );
+                }
+
                 // Collect text label candidates from resolved instructions (deferred layout)
                 for instr in &resolved.instructions {
                     if let RenderInstruction::Text {
@@ -2632,9 +2673,11 @@ impl<'a> TileBuilder<'a> {
         chart: &ChartData,
         info: &ChartInfo,
         bounds: &TileBounds,
+        packet: &mut TilePacket,
+        all_symbol_priorities: &mut Vec<(u8, usize)>,
         polylines_by_key: &mut HashMap<LineBatchKey, Vec<Vec<[f32; 2]>>>,
         lc_polylines: &mut LcPolylines,
-        _detailed_coverages: &[[[f64; 2]; 3]],
+        detailed_coverages: &[[[f64; 2]; 3]],
         is_background: bool,
         label_candidates: &mut Vec<TextParams>,
     ) -> LineBuildStats {
@@ -2673,7 +2716,7 @@ impl<'a> TileBuilder<'a> {
             let bypass_scamin = self
                 .s52_engine
                 .map(|e| {
-                    e.get_display_category(feature.type_code, GeometryType::Line)
+                    e.display_category_for(feature, GeometryType::Line)
                         == Some(DisplayCategory::Displaybase)
                         // DEPCNT02 clears the safety contour's SCAMIN outright
                         // (`Scamin = 1e8+1`). It is the one line that must be on
@@ -2819,6 +2862,13 @@ impl<'a> TileBuilder<'a> {
                                 .filter_map(|pl| polyline_midpoint(pl))
                                 .collect()
                         };
+
+                        if let Some(&(x, y)) = label_positions.first() {
+                            self.add_symbols_at(
+                                [x, y], feature, &resolved.instructions, disp_prio, bounds, detailed_coverages,
+                                packet, all_symbol_priorities,
+                            );
+                        }
 
                         for instr in &resolved.instructions {
                             if let RenderInstruction::Text {
@@ -3097,7 +3147,7 @@ impl<'a> TileBuilder<'a> {
             // SCAMIN/SCAMAX filtering: bypass SCAMIN for DISPLAYBASE features
             let bypass_scamin = self
                 .s52_engine
-                .and_then(|e| e.get_display_category(feature.type_code, GeometryType::Point))
+                .and_then(|e| e.display_category_for(feature, GeometryType::Point))
                 .map(|cat| cat == DisplayCategory::Displaybase)
                 .unwrap_or(false);
             let scamin_scale = should_render_at_scale_ex(
@@ -3160,15 +3210,9 @@ impl<'a> TileBuilder<'a> {
             let mut symbol_rotations: Vec<Option<f64>> = Vec::new();
             for instr in &resolved.instructions {
                 if let RenderInstruction::Symbol { name, rotation } = instr {
-                    if let Some(id) = crate::render::symbols::symbol_id_from_s52_name(name) {
+                    if let Some(id) = symbol_or_question_mark(name) {
                         symbol_ids.push(id);
                         symbol_rotations.push(rotation.as_ref().and_then(|r| r.degrees(feature)));
-                    } else {
-                        log::debug!(
-                            "symbol '{}' not in atlas for class={:?}",
-                            name,
-                            feature.object_class
-                        );
                     }
                 }
             }
@@ -3199,11 +3243,10 @@ impl<'a> TileBuilder<'a> {
                     (None, None, None)
                 };
 
-            // Skip only when there is nothing to draw: no symbol AND no sector arc.
-            // (A valid sector light has an empty symbol list but must still reach the
-            // arc/label code below.)
-            if symbol_ids.is_empty() && light_sector.is_none() {
-                log::debug!("no atlas symbol for class={:?}", feature.object_class);
+            // Skip only when there is nothing to draw: no symbol, no sector arc
+            // and no text (a sea area charted as a point is its name alone).
+            let has_text = resolved.instructions.iter().any(|i| matches!(i, RenderInstruction::Text { .. }));
+            if symbol_ids.is_empty() && light_sector.is_none() && !has_text {
                 continue;
             }
             stats.matched_symbol += 1;
@@ -3399,7 +3442,7 @@ impl<'a> TileBuilder<'a> {
                                     engine.get_color_index(info.color_token()).unwrap_or(0) as u32;
                                 packet.text_instances.push(SoundingInstance {
                                     position: self.global_to_vertex([mx, my], bounds),
-                                    depth: info.whole_part as f32,
+                                    depth: depth as f32,
                                     flags: info.to_flags(),
                                     scale: 1.8,
                                     color_index,
@@ -3551,7 +3594,7 @@ impl<'a> TileBuilder<'a> {
                     .unwrap_or(0) as u32;
                 packet.text_instances.push(SoundingInstance {
                     position: self.global_to_vertex([x, y], bounds),
-                    depth: render_info.whole_part as f32,
+                    depth: depth as f32,
                     flags: render_info.to_flags(),
                     scale: scamin_scale * 1.8,
                     color_index,
@@ -3570,6 +3613,40 @@ impl<'a> TileBuilder<'a> {
         }
 
         added
+    }
+
+    /// Every SY() of a line or an area, at one place. A place outside the
+    /// tile is another tile's to draw.
+    #[allow(clippy::too_many_arguments)]
+    fn add_symbols_at(
+        &self,
+        at: [f64; 2],
+        feature: &Feature,
+        instructions: &[RenderInstruction],
+        priority: u8,
+        bounds: &TileBounds,
+        detailed_coverages: &[[[f64; 2]; 3]],
+        packet: &mut TilePacket,
+        all_symbol_priorities: &mut Vec<(u8, usize)>,
+    ) {
+        let inside = (bounds.min_x..bounds.max_x).contains(&at[0]) && (bounds.min_y..bounds.max_y).contains(&at[1]);
+        if !inside || point_in_any_triangle(at, detailed_coverages) {
+            return;
+        }
+        for instr in instructions {
+            let RenderInstruction::Symbol { name, rotation } = instr else { continue };
+            let Some(symbol_id) = symbol_or_question_mark(name) else { continue };
+            let degrees = rotation.as_ref().and_then(|r| r.degrees(feature));
+            all_symbol_priorities.push((priority, packet.symbol_instances.len()));
+            packet.symbol_instances.push(SymbolInstance {
+                position: self.global_to_vertex(at, bounds),
+                symbol_id,
+                rotation: degrees.unwrap_or(0.0).to_radians() as f32,
+                disp_prio: priority as u32,
+                scale: 1.0,
+                true_bearing: degrees.is_some() as u32,
+            });
+        }
     }
 
     /// A sector light's figure, sized on screen: see [`light_sector_instances`].
@@ -3658,7 +3735,16 @@ fn get_text_for_attribute(
             .attributes
             .get("NOBJNM")
             .filter(|v| !matches!(v, AttributeValue::String(s) if s.trim().is_empty()));
-        national.or_else(|| feature.attributes.get(attribute))?
+        // Nor a name the chart's font cannot write, when the other can be.
+        let written = |v: &&AttributeValue| {
+            let font = crate::render::font::atlas();
+            matches!(v, AttributeValue::String(s) if s.chars().all(|c| font.has_glyph(c) || c.is_whitespace()))
+        };
+        let plain = feature.attributes.get(attribute);
+        match (national, plain) {
+            (Some(n), Some(p)) if !written(&n) && written(&p) => p,
+            (n, p) => n.or(p)?,
+        }
     } else {
         feature.attributes.get(attribute)?
     };
@@ -3667,7 +3753,11 @@ fn get_text_for_attribute(
             if s.is_empty() {
                 return None;
             }
-            Some(sanitize_bitmap_text(s))
+            let s = if attribute == "NATSUR" { seabed(s) } else { s.clone() };
+            Some(sanitize_bitmap_text(&match format.and_then(|f| f.split_once("%s")) {
+                Some((before, after)) => format!("{before}{s}{after}"),
+                None => s,
+            }))
         }
         AttributeValue::Integer(v) => {
             if let Some(fmt) = format {
@@ -3685,6 +3775,29 @@ fn get_text_for_attribute(
             }
         }
     }
+}
+
+/// The nature of the seabed in words, as OpenCPN writes it
+/// (InitializeNatsurHash): the chart holds only numbers, which on the water
+/// read as depths.
+fn seabed(codes: &str) -> String {
+    let word = |code: &str| match code.trim() {
+        "1" => "mud",
+        "2" => "clay",
+        "3" => "silt",
+        "4" => "sand",
+        "5" => "stone",
+        "6" => "gravel",
+        "7" => "pebbles",
+        "8" => "cobbles",
+        "9" => "rock",
+        "11" => "lava",
+        "14" => "coral",
+        "17" => "shells",
+        "18" => "boulder",
+        _ => "unk",
+    };
+    codes.split(',').map(word).collect::<Vec<_>>().join(",")
 }
 
 /// The S-52 line style as written, for the scene log: `DASH,2,CHMGD`.
@@ -3878,22 +3991,19 @@ fn mask_polyline_by_coverage(
     kept
 }
 
-fn tile_region_fully_covered(bounds: TileBounds, coverage: &[[[f64; 2]; 3]]) -> bool {
-    if coverage.is_empty() {
-        return false;
-    }
-
-    let test_points = [
-        [bounds.min_x, bounds.min_y],
-        [bounds.min_x, bounds.max_y],
-        [bounds.max_x, bounds.min_y],
-        [bounds.max_x, bounds.max_y],
-        [(bounds.min_x + bounds.max_x) * 0.5, (bounds.min_y + bounds.max_y) * 0.5],
-    ];
-
-    test_points
-        .into_iter()
-        .all(|point| point_in_any_triangle(point, coverage))
+/// Whether `coverage` fills `rect`, sampled on a 17 × 17 lattice. Five
+/// points were not enough: a notch in a harbour chart's coverage between
+/// them left the chart beneath undrawn, and its dangers with it.
+fn covers_rect(coverage: &[[[f64; 2]; 3]], rect: &TileBounds) -> bool {
+    const N: usize = 16;
+    !coverage.is_empty()
+        && (0..=N).all(|i| {
+            let x = rect.min_x + (rect.max_x - rect.min_x) * i as f64 / N as f64;
+            (0..=N).all(|j| {
+                let y = rect.min_y + (rect.max_y - rect.min_y) * j as f64 / N as f64;
+                point_in_any_triangle([x, y], coverage)
+            })
+        })
 }
 
 fn collect_more_detailed_coverages(
@@ -4084,35 +4194,26 @@ fn s52_text_scale(bsize: u8, weight: u8, view_ppmm: f32) -> f32 {
     points * view_ppmm * 0.0352
 }
 
-/// Format a numeric value using S-52 TE format string (subset of printf-style).
-/// Handles common patterns like "%4.1lf", "%d", etc.
+/// Format a number with an S-52 TE format, such as `clr %4.1lf`, `%03.0lf
+/// deg` or `varn %s`: the text around it, its decimals and leading zeros.
+/// Space padding is left out; it only shifts the text.
 fn format_s52_text(fmt: &str, value: f64) -> String {
-    // Strip any prefix text before % (e.g., "clr %4.1lf" → extract "clr " prefix)
-    if let Some(pct_pos) = fmt.find('%') {
-        let prefix = &fmt[..pct_pos];
-        let spec = &fmt[pct_pos + 1..];
-
-        // Parse the format spec: remove trailing 'lf', 'f', 'd' etc.
-        let formatted = if spec.ends_with("lf") || spec.ends_with('f') {
-            // Float format - extract precision
-            let clean = spec.trim_end_matches("lf").trim_end_matches('f');
-            if let Some(dot_pos) = clean.find('.') {
-                let precision: usize = clean[dot_pos + 1..].parse().unwrap_or(1);
-                format!("{:.prec$}", value, prec = precision)
-            } else {
-                format!("{:.1}", value)
-            }
-        } else if spec.ends_with('d') {
-            format!("{}", value as i64)
-        } else {
-            format!("{}", value)
-        };
-
-        format!("{}{}", prefix, formatted)
-    } else {
-        // No format specifier, just return the value
-        format!("{}", value)
-    }
+    let Some((before, spec)) = fmt.split_once('%') else { return format!("{value}") };
+    let end = spec.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(spec.len());
+    let (size, rest) = spec.split_at(end);
+    let (width, decimals) = size.split_once('.').unwrap_or((size, ""));
+    let (kind, after) = rest
+        .strip_prefix('l')
+        .unwrap_or(rest)
+        .split_at_checked(1)
+        .unwrap_or(("", ""));
+    let number = match kind {
+        "f" => format!("{:.*}", decimals.parse().unwrap_or(1), value),
+        "d" => format!("{}", value as i64),
+        _ => format!("{value}"),
+    };
+    let width = if width.starts_with('0') { width.parse().unwrap_or(0) } else { 0 };
+    format!("{before}{number:0>width$}{after}")
 }
 
 /// A sector light's figure: the outlined, coloured arc and the two dashed
@@ -4481,6 +4582,54 @@ fn legacy_line_style(
 mod tests {
     use super::*;
     use crate::senc::{AttributeValue, Feature, FeatureType};
+
+    /// The formats of the S-52 library, as printf fills them in.
+    #[test]
+    fn text_formats_keep_their_words_and_zeros() {
+        for (fmt, value, text) in [
+            ("clr %4.1lf", 18.25, "clr 18.2"),
+            ("%03.0lf deg", 45.0, "045 deg"),
+            ("%4.1lf kn", 1.5, "1.5 kn"),
+            ("swept to %5.1lf", 12.0, "swept to 12.0"),
+            ("varn %s", 3.5, "varn 3.5"),
+            ("%d", 7.0, "7"),
+        ] {
+            assert_eq!(format_s52_text(fmt, value), text, "{fmt}");
+        }
+        assert_eq!(seabed("4,1"), "sand,mud");
+    }
+
+    /// Every symbol the library asks for by name is drawn as something.
+    #[test]
+    fn no_symbol_is_left_out() {
+        let library = include_str!("../../assets/s52/chartsymbols.xml");
+        let names = library.split("SY(").skip(1).map(|s| s.split([',', ')']).next().unwrap());
+        let drawn = |name| symbol_or_question_mark(name).is_some();
+        assert!(names.clone().count() > 500);
+        for name in names.chain(["DANGER53", "FLTHAZ02", "NOTTHERE"]) {
+            assert!(drawn(name), "{name}");
+        }
+    }
+
+    /// A notch in the coverage between a tile's corners and its centre.
+    #[test]
+    fn a_notch_in_the_coverage_is_not_covered() {
+        let quad = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            [[[x0, y0], [x1, y0], [x1, y1]], [[x0, y0], [x1, y1], [x0, y1]]]
+        };
+        let tile = TileBounds::new(0.0, 100.0, 0.0, 100.0);
+        let all = quad(-1.0, -1.0, 101.0, 101.0);
+        assert!(covers_rect(&all, &tile));
+        // All of it but x 20 to 35, y 0 to 45.
+        let notched = [
+            quad(-1.0, -1.0, 20.0, 101.0),
+            quad(35.0, -1.0, 101.0, 101.0),
+            quad(20.0, 45.0, 35.0, 101.0),
+        ]
+        .concat();
+        assert!(!covers_rect(&notched, &tile));
+        assert!(!covers_rect(&[], &tile));
+    }
 
     /// Over budget, the least recently used charts go first, and the ones
     /// in `keep` (on screen, under the boat) stay whatever they cost.

@@ -147,6 +147,13 @@ impl Default for MarinerSettings {
     }
 }
 
+/// A depth setting as the chart writes depths, to the centimetre. The f32 of
+/// 5.4 m is a hair above 5.4, and compared as it is would call an area of
+/// exactly that depth too shallow.
+pub(crate) fn metres(setting: f32) -> f64 {
+    (setting as f64 * 100.0).round() / 100.0
+}
+
 impl MarinerSettings {
     /// Defaults with the `MANX_*` mariner-setting overrides applied.
     ///

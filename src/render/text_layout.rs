@@ -20,12 +20,6 @@ pub(crate) const CELL_H: f32 = 8.0;
 /// cap height keeps every label the size the reference captures were tuned to.
 const CAP_PER_CELL: f32 = 1.0;
 
-/// Where the baseline sits inside the cell, measured down from the cell centre
-/// in cell heights. The old bitmap sat cap-top at the cell top with its
-/// descenders inside the cell, which puts the baseline a little above the
-/// bottom edge.
-const BASELINE_DROP: f32 = 0.38;
-
 /// Pixels per em for a given `scale`, derived from the font's own cap height so
 /// a different typeface stays the same visual size.
 fn em_px(scale: f32) -> f32 {
@@ -223,10 +217,10 @@ pub fn layout_text(params: &TextParams) -> Vec<LabelGlyphInstance> {
         VJust::Bottom => {}
     }
 
-    // The old fixed cell was centred on (xadjust, yadjust); the pen starts at
-    // that cell's left edge and the baseline sits inside it.
-    let mut pen_x = xadjust - avg_char_width * 0.5;
-    let baseline_y = yadjust - char_height * BASELINE_DROP;
+    // (xadjust, yadjust) is the top left of the text on a screen whose y runs
+    // down, as in OpenCPN. Glyph offsets run up.
+    let mut pen_x = xadjust;
+    let baseline_y = -(yadjust + char_height);
     let em = em_px(params.scale);
 
     let mut instances = Vec::with_capacity(char_count);
@@ -287,6 +281,28 @@ const SUBSCRIPT_SCALE: f32 = 0.62;
 /// (`pivotHeight/5` vs `pivotHeight/2`, s52plib.cpp RenderSoundingSymbol).
 const SUBSCRIPT_DROP: f32 = 0.30;
 
+/// The advance of one digit; digits are tabular, so one sizes them all.
+fn digit_width(s: &SoundingInstance) -> f32 {
+    text_width_px("0", s.scale, false, SPACE_STANDARD)
+}
+
+fn whole_width(s: &SoundingInstance) -> f32 {
+    let whole_part = (s.flags >> 12) & 0x1_FFFF;
+    text_width_px(&whole_part.to_string(), s.scale, false, SPACE_STANDARD)
+}
+
+/// How many digits stand left of the sounding's position: the leading
+/// digit's S-52 position group (`SOUNDG2x` starts two digit widths left,
+/// `SOUNDG1x` one), which SNDFRM02 chooses.
+fn digits_left_of_point(s: &SoundingInstance) -> f32 {
+    crate::s52::cs::SoundingRenderInfo::from_flags(s.flags)
+        .symbols()
+        .iter()
+        .filter_map(|name| name[6..7].parse::<f32>().ok())
+        .next()
+        .unwrap_or(0.0)
+}
+
 /// Lay out one sounding the OpenCPN way: the whole-number part on the baseline
 /// and the fractional digit rendered smaller and lowered as a subscript, with
 /// NO decimal point — e.g. depth 2.5 renders as a full-size "2" with a small,
@@ -307,9 +323,9 @@ fn layout_sounding_glyphs(s: &SoundingInstance) -> Vec<LabelGlyphInstance> {
     let cell_h = CELL_H * scale;
     let em = em_px(scale);
 
-    // Baseline matches layout_text() for HJust::Left / VJust::Bottom so the
-    // sounding sits exactly where it always has.
-    let base_y = -(cell_h * 10.0 / 8.0) - cell_h * BASELINE_DROP;
+    // The digits are centred on the sounding's height (OpenCPN's
+    // RenderSoundingSymbol: pivot_y is half the digit).
+    let base_y = -cell_h / 2.0;
 
     // Main (full-size) part: optional swept/drying markers + whole digits.
     let mut main = String::new();
@@ -322,7 +338,8 @@ fn layout_sounding_glyphs(s: &SoundingInstance) -> Vec<LabelGlyphInstance> {
     main.push_str(&whole_part.to_string());
 
     let mut glyphs = Vec::new();
-    let mut x = -cell * 0.5;
+    let marks = text_width_px(&main, scale, false, SPACE_STANDARD) - whole_width(s);
+    let mut x = -digits_left_of_point(s) * digit_width(s) - marks;
     for c in main.chars() {
         x += push_glyph(
             &mut glyphs, c, false, s.position, x, base_y, em, color, color_index,
@@ -503,7 +520,7 @@ pub fn declutter_labels(
             for g in &glyphs[start..start + count] {
                 let anchor = screen_of(camera, origin, g.position);
                 let gx = anchor.x + g.offset_px[0];
-                let gy = anchor.y + g.offset_px[1];
+                let gy = anchor.y - g.offset_px[1];
                 min_x = min_x.min(gx);
                 min_y = min_y.min(gy);
                 max_x = max_x.max(gx + g.size_px[0]);
@@ -709,16 +726,15 @@ pub fn declutter_soundings(
         .map(|s| {
             let digit_count = ((s.flags >> 5) & 0x7) as f32;
             let has_decimal = (s.flags & 0x10) != 0;
-            // Digits are tabular, so one digit's advance sizes them all.
-            let digit_w = text_width_px("0", s.scale, false, SPACE_STANDARD);
+            let digit_w = digit_width(s);
             let width = (digit_count + if has_decimal { SUBSCRIPT_SCALE } else { 0.0 }) * digit_w;
             let height = CELL_H * s.scale;
             let anchor = screen_of(camera, origin, s.position);
             LabelRect {
-                min_x: anchor.x,
-                min_y: anchor.y - height,
-                max_x: anchor.x + width,
-                max_y: anchor.y,
+                min_x: anchor.x - digits_left_of_point(s) * digit_w,
+                min_y: anchor.y - height / 2.0,
+                max_x: anchor.x - digits_left_of_point(s) * digit_w + width,
+                max_y: anchor.y + height / 2.0,
             }
         })
         .collect();
@@ -801,20 +817,61 @@ mod tests {
         }
     }
 
-    /// S-52 VJUST: "top" hangs the text below its anchor, "bottom" stands it
-    /// on it — a cell height apart on screen, where y runs down — and
-    /// "centre" is halfway.
+    /// OpenCPN (s52plib.cpp, RenderText): the text's top is 10/8 of its
+    /// height above the point, moved down by yoffs heights, by one more for
+    /// VJUST "top" and by half of one for "centre". Glyph offsets run up the
+    /// screen (text_atlas.wgsl adds them to clip space).
     #[test]
     fn test_layout_vertical_justification() {
-        let at = |vjust| {
-            layout_text(&TextParams { text: "A".into(), vjust, ..Default::default() })[0].offset_px[1]
+        // The glyph's quad has a margin all round, so measured by its middle:
+        // a capital's is half its height above its foot.
+        let foot = |vjust, yoffs| {
+            let g = layout_text(&TextParams { text: "A".into(), vjust, yoffs, ..Default::default() })[0];
+            g.offset_px[1] - CELL_H / 2.0
         };
-        let (top, centre, bottom) = (at(VJust::Top), at(VJust::Center), at(VJust::Bottom));
-        assert!((top - bottom - CELL_H).abs() < 1e-3, "{top} {bottom}");
-        assert!((centre - bottom - CELL_H / 2.0).abs() < 1e-3, "{centre} {bottom}");
-        // yoffs counts whole cells down the screen.
-        let lower = layout_text(&TextParams { text: "A".into(), vjust: VJust::Bottom, yoffs: 1, ..Default::default() });
-        assert!((lower[0].offset_px[1] - bottom - CELL_H).abs() < 1e-3);
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.5, "{a}, not {b}");
+        near(foot(VJust::Bottom, 0), CELL_H * 0.25);
+        near(foot(VJust::Center, 0), CELL_H * -0.25);
+        near(foot(VJust::Top, 0), CELL_H * -0.75);
+        // A buoy's name, `TE('%s','OBJNAM',2,1,2,..,-1,-1)`: above the buoy.
+        near(foot(VJust::Bottom, -1), CELL_H * 1.25);
+        // And the cheap box the declutter uses is where the text is drawn.
+        let camera = Camera::new(0.0, 0.0, 1000.0, 800.0, 600.0);
+        for vjust in [VJust::Top, VJust::Center, VJust::Bottom] {
+            let p = TextParams { text: "A".into(), vjust, yoffs: -1, xoffs: 2, ..Default::default() };
+            let b = estimate_label_bounds(&p, &camera, glam::DVec2::ZERO);
+            let at = screen_of(&camera, glam::DVec2::ZERO, p.position);
+            let g = layout_text(&p)[0];
+            near((b.min_y + b.max_y) / 2.0 - at.y, -g.offset_px[1]);
+            near((b.min_x + b.max_x) / 2.0 - at.x, g.offset_px[0]);
+        }
+    }
+
+    /// A sounding is where its depth was measured: 3₁ m ends its 3 at the
+    /// point and starts the fraction there (SOUNDG13, SOUNDG51), 25 m has a
+    /// digit each side (SOUNDG12, SOUNDG05), both centred on its height.
+    #[test]
+    fn a_sounding_is_drawn_on_its_position() {
+        // Flags as text::SoundingInstance describes them.
+        let at = |whole: u32, digits: u32, tenths: u32| {
+            let tenths = if tenths > 0 { 1 << 4 | tenths << 8 } else { 0 };
+            layout_sounding_glyphs(&SoundingInstance {
+                position: [0.0, 0.0],
+                depth: whole as f32,
+                flags: whole << 12 | digits << 5 | tenths,
+                scale: 1.0,
+                color_index: 0,
+            })
+        };
+        let shallow = at(3, 1, 1);
+        let right = shallow[0].offset_px[0] + shallow[0].size_px[0] / 2.0;
+        let left = shallow[1].offset_px[0] - shallow[1].size_px[0] / 2.0;
+        // Each quad has a margin of a pixel or two.
+        assert!((-3.0..=2.0).contains(&right), "{right}");
+        assert!((-2.0..=3.0).contains(&left), "{left}");
+        assert!(shallow[0].offset_px[1].abs() < 0.5, "{}", shallow[0].offset_px[1]);
+        let two = at(25, 2, 0);
+        assert!((two[0].offset_px[0] + two[1].offset_px[0]).abs() < 1.0, "{two:?}");
     }
 
     #[test]

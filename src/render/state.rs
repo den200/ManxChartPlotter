@@ -920,6 +920,18 @@ fn lod_fade(x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// The bytes from one `size` to the next in a buffer bound with dynamic
+/// offsets: room for it, and a multiple of the alignment the device asks of
+/// an offset. Devices ask for anything from 16 to 256; a stride that is only
+/// the larger of the two puts one slot on top of the next, or is refused.
+fn stride(size: usize, alignment: u32) -> u32 {
+    (size as u32).next_multiple_of(alignment)
+}
+
+fn slot_stride<T>(device: &wgpu::Device) -> u32 {
+    stride(std::mem::size_of::<T>(), device.limits().min_uniform_buffer_offset_alignment)
+}
+
 impl RenderState {
     /// Lay a world-anchored lattice over `area`, about `spacing` points apart.
     fn sample_grid(&self, spacing: f32, area: egui::Rect) -> SampleGrid {
@@ -1146,10 +1158,7 @@ impl RenderState {
 
         // Camera slots: one `Uniforms` per draw origin, at the device's
         // dynamic-offset alignment. Written every frame by write_camera_slots.
-        let camera_slot_align = device
-            .limits()
-            .min_uniform_buffer_offset_alignment
-            .max(std::mem::size_of::<Uniforms>() as u32);
+        let camera_slot_align = slot_stride::<Uniforms>(&device);
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Camera Slot Buffer"),
             size: camera_slot_align as u64 * CAMERA_SLOTS as u64,
@@ -1313,11 +1322,10 @@ impl RenderState {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
-        let line_uniform_align = device.limits().min_uniform_buffer_offset_alignment;
-        let slot_size = (line_uniform_align as usize).max(std::mem::size_of::<LineUniforms>());
+        let line_uniform_align = slot_stride::<LineUniforms>(&device);
         let line_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Line Uniform Buffer"),
-            size: (slot_size * LINE_STYLE_SLOTS) as u64,
+            size: line_uniform_align as u64 * LINE_STYLE_SLOTS as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -8920,6 +8928,19 @@ fn chart_folder_in_settings(text: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod chart_folder_tests {
     use super::chart_folder_in_settings;
+
+    /// On every alignment a device may ask for, slots neither overlap nor
+    /// start off it.
+    #[test]
+    fn uniform_slots_are_aligned_and_apart() {
+        use super::{stride, LineUniforms, Uniforms};
+        for alignment in [16, 32, 64, 128, 256] {
+            for size in [std::mem::size_of::<Uniforms>(), std::mem::size_of::<LineUniforms>()] {
+                let s = stride(size, alignment);
+                assert!(s as usize >= size && s % alignment == 0, "{size} at {alignment}: {s}");
+            }
+        }
+    }
 
     /// Charts on a stick that is not plugged in are still the boat's
     /// charts: the folder is read from the settings whether or not it is

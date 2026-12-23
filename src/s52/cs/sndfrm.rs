@@ -197,7 +197,7 @@ pub fn sndfrm02(
 ) -> SoundingRenderInfo {
     // Convert depth based on unit preference (OpenCPN s52cnsy.cpp:2675-2700)
     let (depth_value, safety_depth) =
-        convert_depth_units(depth_meters, settings.safety_depth as f64, settings);
+        convert_depth_units(depth_meters, crate::s52::settings::metres(settings.safety_depth), settings);
 
     // Determine if shallow (danger) or deep (safe)
     // OpenCPN s52cnsy.cpp:2712-2715

@@ -79,7 +79,7 @@ fn is_isolated_danger(
     settings: &MarinerSettings,
     ctx: &CsContext,
 ) -> bool {
-    let safety = settings.safety_contour as f64;
+    let safety = crate::s52::settings::metres(settings.safety_contour);
     match depth_value {
         None => expsou != 1,
         Some(depth) => {
@@ -262,7 +262,7 @@ pub fn wrecks02_instructions(
     let watlev = feature.attribute_int("WATLEV");
     let catwrk = feature.attribute_int("CATWRK");
     let quasou = parse_quasou(feature.attribute_str("QUASOU"));
-    let safety = settings.safety_contour as f64;
+    let safety = crate::s52::settings::metres(settings.safety_contour);
     let mut out = Vec::new();
 
     if feature.feature_type == FeatureType::Area {
@@ -346,7 +346,7 @@ pub fn wrecks02_instructions(
                 rotation: None,
             });
             out.push(RenderInstruction::Text {
-                attribute: "Wk".to_string(),
+                attribute: "'Wk'".to_string(),
                 format: None,
                 hjust: 3,
                 vjust: 1,
@@ -480,7 +480,7 @@ mod tests {
     }
 
     /// "Wk" in s52cnsy.cpp: TX('Wk',3,1,2,'15110',2,0,CHBLK,21).
-    const WK: &str = "TX(Wk,3,1,2,'15110',2,0,CHBLK,21)";
+    const WK: &str = "TX('Wk',3,1,2,'15110',2,0,CHBLK,21)";
 
     fn sounding(colour: &str) -> String {
         format!("TE('%4.1lf','VALSOU',3,1,2,'15110',1,1,{colour},11)")
