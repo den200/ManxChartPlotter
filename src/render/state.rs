@@ -933,7 +933,7 @@ static SETTINGS_UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::A
 
 /// One key of the settings file: its default when it is not there, an error
 /// when it is and cannot be read.
-fn section_of<T: Default + serde::de::DeserializeOwned>(text: &str, key: &str) -> serde_json::Result<T> {
+pub(crate) fn section_of<T: Default + serde::de::DeserializeOwned>(text: &str, key: &str) -> serde_json::Result<T> {
     let mut all: serde_json::Value = serde_json::from_str(text)?;
     match all.get_mut(key) {
         Some(part) => serde_json::from_value(part.take()),
@@ -2459,18 +2459,18 @@ impl RenderState {
             let mut last = std::time::Instant::now();
             let progress_tx = tx.clone();
             let progress_code = code.clone();
-            let result = crate::shop::noaa::install(
-                &root,
-                &code,
-                |done, total| {
-                    // Four updates a second is plenty for a progress bar.
-                    if last.elapsed() >= std::time::Duration::from_millis(250) || done == total {
-                        last = std::time::Instant::now();
-                        let _ = progress_tx.send(FreeEvent::Progress(progress_code.clone(), done, total));
-                    }
-                },
-                &cancel,
-            );
+            let progress = |done, total| {
+                // Four updates a second is plenty for a progress bar.
+                if last.elapsed() >= std::time::Duration::from_millis(250) || done == total {
+                    last = std::time::Instant::now();
+                    let _ = progress_tx.send(FreeEvent::Progress(progress_code.clone(), done, total));
+                }
+            };
+            // A panic must not leave the next download waiting for this one.
+            let result = crate::guard::caught("installing the charts", || {
+                crate::shop::noaa::install(&root, &code, progress, &cancel)
+            })
+            .unwrap_or_else(Err);
             let _ = tx.send(match result {
                 Ok(inst) => FreeEvent::Installed(code, inst),
                 Err(e) => FreeEvent::Failed(code, e),

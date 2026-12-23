@@ -343,8 +343,30 @@ pub fn choose_download(installed: Option<Edition>, available: Edition) -> Downlo
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) const CHART_LIST: &str = r#"
+        <response>
+          <result>1</result>
+          <systemName>saloon-mac</systemName>
+          <chart>
+            <chartId>DK-1</chartId>
+            <chartName>Denmark base</chartName>
+            <chartType>oeuSENC</chartType>
+            <order>ORD-9</order>
+            <edition>2025/1-20</edition>
+            <maxSlots>2</maxSlots>
+            <expired>0</expired>
+            <quantity>
+              <quantityId>1</quantityId>
+              <slot>
+                <slotUuid>UU-1</slotUuid>
+                <assignedSystemName>saloon-mac</assignedSystemName>
+              </slot>
+            </quantity>
+          </chart>
+        </response>"#;
 
     #[test]
     fn a_running_licence_asks_for_the_shops_current_edition() {
@@ -395,28 +417,7 @@ mod tests {
 
     #[test]
     fn a_chart_list_is_parsed_with_its_slots() {
-        let xml = r#"
-        <response>
-          <result>1</result>
-          <systemName>saloon-mac</systemName>
-          <chart>
-            <chartId>DK-1</chartId>
-            <chartName>Denmark base</chartName>
-            <chartType>oeuSENC</chartType>
-            <order>ORD-9</order>
-            <edition>2025/1-20</edition>
-            <maxSlots>2</maxSlots>
-            <expired>0</expired>
-            <quantity>
-              <quantityId>1</quantityId>
-              <slot>
-                <slotUuid>UU-1</slotUuid>
-                <assignedSystemName>saloon-mac</assignedSystemName>
-              </slot>
-            </quantity>
-          </chart>
-        </response>"#;
-        let r = parse(xml).unwrap();
+        let r = parse(CHART_LIST).unwrap();
         assert_eq!(r.system_names, vec!["saloon-mac"]);
         assert_eq!(r.charts.len(), 1);
         let c = &r.charts[0];

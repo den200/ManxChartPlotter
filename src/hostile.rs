@@ -272,6 +272,56 @@ fn files() {
     }
 }
 
+fn settings() {
+    use crate::render::{state::section_of, ui, ui_logbook::LogView, ui_safety::SafetyView};
+    let good = serde_json::to_string_pretty(&serde_json::json!({
+        "instruments": ui::InstrumentView::default(),
+        "weather": ui::WeatherView::default(),
+        "boat": ui::BoatView::default(),
+        "charts": ui::ChartFolderView::default(),
+        "display": ui::DisplayView::default(),
+        "safety": SafetyView::default(),
+        "logbook": LogView::default(),
+    }))
+    .unwrap();
+    batter("the settings", good.as_bytes(), cases(300), |b| {
+        let t = String::from_utf8_lossy(&b);
+        let _ = section_of::<ui::InstrumentView>(&t, "instruments");
+        let _ = section_of::<ui::WeatherView>(&t, "weather");
+        let _ = section_of::<ui::ChartFolderView>(&t, "charts");
+        let _ = section_of::<ui::DisplayView>(&t, "display");
+        let _ = section_of::<SafetyView>(&t, "safety");
+        let _ = section_of::<LogView>(&t, "logbook");
+        if let Ok(boat) = section_of::<ui::BoatView>(&t, "boat") {
+            crate::nav::autoroute::SafetyConfig::for_boat(boat.loa_m, boat.draft_m, boat.air_draft_m);
+        }
+    });
+}
+
+fn answers() {
+    let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
+    batter("a shop reply", crate::shop::protocol::tests::CHART_LIST.as_bytes(), cases(500), |b| {
+        let _ = crate::shop::protocol::parse(&text(b));
+    });
+    let mut set = crate::nav::model::WaypointSet::default();
+    let mut route = crate::nav::model::Route::new("Round the island");
+    for (lat, lon) in [(55.1, 12.2), (55.2, 12.4), (55.1, 12.6)] {
+        let wp = crate::nav::model::Waypoint::new("mark", lat, lon);
+        route.waypoints.push(wp.id);
+        set.insert(wp);
+    }
+    let good = crate::signalk::resources::route_to_resource(&route, &set).to_string();
+    batter("a Signal K route", good.as_bytes(), cases(500), |b| {
+        let Ok(value) = serde_json::from_slice(&b) else { return };
+        let Some((route, marks)) = crate::signalk::resources::resource_to_route("x", &value) else { return };
+        let folder = tempfile::tempdir().unwrap();
+        let (mut store, _) = crate::nav::store::RouteStore::open(folder.path()).unwrap();
+        store.merge_fetched(route, marks).unwrap();
+        let (again, problems) = crate::nav::store::RouteStore::open(folder.path()).unwrap();
+        assert_eq!(again.routes().count(), 1, "after a restart ({problems:?})");
+    });
+}
+
 fn boat_data() {
     let text = |b: Vec<u8>| String::from_utf8_lossy(&b).into_owned();
     let good = br#"{"context":"vessels.urn:mrn:imo:mmsi:244660000","updates":[{"timestamp":"2026-10-19T06:00:00.000Z","$source":"x","values":[{"path":"navigation.position","value":{"latitude":55.1,"longitude":12.2}},{"path":"navigation.speedOverGround","value":3.2},{"path":"navigation.courseOverGroundTrue","value":1.2},{"path":"environment.depth.belowTransducer","value":7.5},{"path":"","value":{"name":"Hanne","mmsi":"244660000"}},{"path":"design.length","value":{"overall":12}}]}]}"#;
@@ -303,4 +353,4 @@ macro_rules! each {
         }
     };
 }
-each!(s57_cell s57_update senc forecasts files boat_data);
+each!(s57_cell s57_update senc forecasts files settings answers boat_data);

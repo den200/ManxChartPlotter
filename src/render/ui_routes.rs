@@ -72,6 +72,43 @@ fn leg_may_show(screen: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> bool {
         && hi_y >= screen.top()
 }
 
+/// The part of a dashed leg on the screen, begun on a whole dash so that the
+/// dashes lie where they would on the whole leg. Zoomed in on a long passage
+/// the leg is millions of points long, and a dash every few of them takes
+/// seconds to lay out and gigabytes to keep.
+pub(super) fn dashes_on_screen(
+    screen: egui::Rect,
+    a: egui::Pos2,
+    b: egui::Pos2,
+    period: f32,
+) -> Option<[egui::Pos2; 2]> {
+    if !(a.is_finite() && b.is_finite()) {
+        return None;
+    }
+    let (ax, ay) = (a.x as f64, a.y as f64);
+    let (dx, dy) = (b.x as f64 - ax, b.y as f64 - ay);
+    let (mut from, mut to) = (0.0f64, 1.0f64);
+    for (p, d, lo, hi) in [(ax, dx, screen.left(), screen.right()), (ay, dy, screen.top(), screen.bottom())] {
+        let (lo, hi) = (lo as f64 - p, hi as f64 - p);
+        if d == 0.0 {
+            if lo > 0.0 || hi < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let (enter, leave) = if d > 0.0 { (lo / d, hi / d) } else { (hi / d, lo / d) };
+        from = from.max(enter);
+        to = to.min(leave);
+    }
+    if from >= to {
+        return None;
+    }
+    let dash = period as f64 / dx.hypot(dy);
+    from = (from / dash).floor() * dash;
+    let at = |t: f64| egui::pos2((ax + dx * t) as f32, (ay + dy * t) as f32);
+    Some([at(from), at(to)])
+}
+
 pub fn draw_overlay(ctx: &Context, routes: &[RouteDisplay]) {
     if routes.is_empty() {
         return;
@@ -98,7 +135,9 @@ pub fn draw_overlay(ctx: &Context, routes: &[RouteDisplay]) {
                     2.0_f32,
                     if sailed { colour.gamma_multiply(0.4) } else { colour },
                 );
-                painter.add(egui::Shape::dashed_line(&[a, b], stroke, 8.0, 6.0));
+                if let Some(part) = dashes_on_screen(screen, a, b, 14.0) {
+                    painter.add(egui::Shape::dashed_line(&part, stroke, 8.0, 6.0));
+                }
             }
         }
         for (i, p) in route.points.iter().enumerate() {
@@ -938,6 +977,22 @@ mod overlay_tests {
         assert!(!leg_may_show(view(), pos2(1100.0, 0.0), pos2(4000.0, 700.0)));
         assert!(!leg_may_show(view(), pos2(0.0, -900.0), pos2(1000.0, -50.0)));
         assert!(!leg_may_show(view(), pos2(0.0, 800.0), pos2(1000.0, 5000.0)));
+    }
+
+    /// Zoomed in on an ocean leg, ten million points long, only the piece on
+    /// the screen is dashed: from edge to edge, on the leg, and begun a whole
+    /// number of dashes from its start.
+    #[test]
+    fn a_long_leg_is_dashed_only_on_the_screen() {
+        let (a, b) = (pos2(-6e6, 350.0), pos2(4e6, 350.0));
+        let [p, q] = dashes_on_screen(view(), a, b, 14.0).expect("crosses the view");
+        assert!((-15.0..=0.0).contains(&p.x) && (q.x - 1000.0).abs() < 1.0, "{p:?} {q:?}");
+        assert_eq!((p.y, q.y), (350.0, 350.0));
+        assert_eq!((p.x as f64 + 6e6).rem_euclid(14.0).round() as i64 % 14, 0);
+        // One wholly inside is left as it is, either way about.
+        let (a, b) = (pos2(900.0, 600.0), pos2(100.0, 50.0));
+        assert_eq!(dashes_on_screen(view(), a, b, 14.0), Some([a, b]));
+        assert_eq!(dashes_on_screen(view(), pos2(-50.0, 900.0), pos2(1100.0, 900.0), 14.0), None);
     }
 
     /// A leg with an end inside is always drawn, which is what the old test

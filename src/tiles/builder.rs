@@ -3541,7 +3541,7 @@ impl<'a> TileBuilder<'a> {
 
         for feature in chart.soundings() {
             // SCAMIN/SCAMAX filtering using tile-implied scale
-            let scamin_scale = should_render_at_scale_ex(feature, tile_view_scale, false, true, Some(info.native_scale));
+            let scamin_scale = should_render_at_scale_ex(feature, tile_view_scale, false, true, self.super_scamin_scale(info));
             if scamin_scale == 0.0 {
                 if skipped_scale == 0 {
                     // Log first skipped sounding's SCAMIN for debugging

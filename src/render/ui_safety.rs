@@ -376,12 +376,11 @@ pub fn draw_on_chart(
             let at = Pos2::new(s[0], s[1]);
             if let Some(o) = m.own_screen {
                 let from = Pos2::new(o[0], o[1]);
-                painter.add(egui::Shape::dashed_line(
-                    &[from, at],
-                    Stroke::new(2.5_f32, mob_red()),
-                    10.0,
-                    6.0,
-                ));
+                let screen = ctx.screen_rect();
+                if let Some(part) = super::ui_routes::dashes_on_screen(screen, from, at, 16.0) {
+                    let stroke = Stroke::new(2.5_f32, mob_red());
+                    painter.add(egui::Shape::dashed_line(&part, stroke, 10.0, 6.0));
+                }
             }
             painter.circle(at, 11.0, mob_red(), Stroke::new(2.0_f32, theme.on_signal));
             let r = 6.0;

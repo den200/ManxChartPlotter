@@ -75,7 +75,7 @@ pub mod lc_pattern;
 pub mod text_layout;
 pub mod projection;
 pub mod s52_styles;
-mod state;
+pub(crate) mod state;
 pub mod patterns;
 pub mod sectors;
 pub mod symbols;
