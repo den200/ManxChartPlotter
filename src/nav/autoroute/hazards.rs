@@ -202,6 +202,16 @@ pub fn stands_at_a_bridge(feature: &Feature) -> bool {
     )
 }
 
+/// A danger that is no smaller to a keel for being smaller than a grid cell.
+pub fn is_danger_spot(feature: &Feature) -> bool {
+    matches!(s57_code_to_acronym(feature.type_code), "OBSTRN" | "WRECKS" | "UWTROC")
+}
+
+/// The way ships go in a traffic lane, degrees true.
+pub fn lane_direction(feature: &Feature) -> Option<f64> {
+    (s57_code_to_acronym(feature.type_code) == "TSSLPT").then(|| feature.attribute_float("ORIENT")).flatten()
+}
+
 /// The height the chart gives an overhead cable, pipe or conveyor. A power
 /// line gives a *safe* clearance (VERCSA), which allows for the arc and is
 /// the one to respect; without it, the physical clearance.

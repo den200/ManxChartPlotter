@@ -594,6 +594,8 @@ pub struct Recorder {
     /// Samples of earlier days that could not be written when their day
     /// ended (a full or missing disk), kept to be tried again.
     held: Vec<(NaiveDate, Vec<Sample>)>,
+    /// Why the last attempt to write failed, while it does.
+    pub trouble: Option<String>,
     last_sample: Option<Instant>,
     last_flush: Option<Instant>,
     moving: bool,
@@ -607,6 +609,7 @@ impl Recorder {
             day: None,
             pending: 0,
             held: Vec::new(),
+            trouble: None,
             last_sample: None,
             last_flush: None,
             moving: false,
@@ -659,15 +662,22 @@ impl Recorder {
     pub fn flush(&mut self) {
         // Earlier days first, oldest first, each into its own file.
         let dir = self.dir.clone();
+        let mut trouble = None;
         self.held.retain(|(day, samples)| {
-            append(&log_path(&dir, *day), &encode_block(samples)).is_err()
+            let written = append(&log_path(&dir, *day), &encode_block(samples));
+            trouble = written.as_ref().err().map(|e| e.to_string());
+            written.is_err()
         });
+        self.trouble = trouble;
         let (Some(day), true) = (self.day, self.pending > 0) else { return };
         let from = self.today.len().saturating_sub(self.pending);
         let block = encode_block(&self.today[from..]);
         match append(&log_path(&self.dir, day), &block) {
             Ok(()) => self.pending = 0,
-            Err(e) => log::warn!("logbook: could not write {}: {e}", self.dir.display()),
+            Err(e) => {
+                log::warn!("logbook: could not write {}: {e}", self.dir.display());
+                self.trouble = Some(e.to_string());
+            }
         }
     }
 }
@@ -871,9 +881,11 @@ mod tests {
         // Past the flush interval: another write is tried, and fails.
         assert!(r.offer(sample(later, 57.0002, 10.0, 5.0, 90.0), t0 + Duration::from_secs(720)));
         assert_eq!(r.today.iter().map(|s| s.t).collect::<Vec<_>>(), vec![after, later]);
+        assert!(r.trouble.is_some(), "and the crew can be told");
 
         std::fs::remove_file(&blocker).unwrap();
         r.flush();
+        assert_eq!(r.trouble, None);
         assert_eq!(read_day(&dir, day_of(before)).iter().map(|s| s.t).collect::<Vec<_>>(), vec![before]);
         assert_eq!(
             read_day(&dir, day_of(after)).iter().map(|s| s.t).collect::<Vec<_>>(),

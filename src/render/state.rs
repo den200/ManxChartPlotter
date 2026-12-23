@@ -5615,12 +5615,25 @@ impl RenderState {
     /// One part of the settings file, or its defaults.
     fn settings_section<T: Default + serde::de::DeserializeOwned>(key: &str) -> T {
         let Some(path) = Self::settings_path() else { return T::default() };
-        let Ok(text) = std::fs::read_to_string(&path) else { return T::default() };
+        let Some(text) = Self::settings_text(&path) else { return T::default() };
         section_of(&text, key).unwrap_or_else(|e| {
             log::warn!("ignoring unreadable {key} settings at {}: {e}", path.display());
             Self::keep_unreadable_settings(&path);
             T::default()
         })
+    }
+
+    /// The settings file, if there is one that can be read.
+    fn settings_text(path: &std::path::Path) -> Option<String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                log::warn!("ignoring unreadable settings at {}: {e}", path.display());
+                Self::keep_unreadable_settings(path);
+                None
+            }
+        }
     }
 
     /// Settings that could not be read are about to be saved over with
@@ -5677,7 +5690,7 @@ impl RenderState {
 
     pub(crate) fn load_settings() -> Option<crate::render::ui::InstrumentView> {
         let path = Self::settings_path()?;
-        let text = std::fs::read_to_string(&path).ok()?;
+        let text = Self::settings_text(&path)?;
         #[derive(serde::Deserialize)]
         struct Persisted {
             instruments: crate::render::ui::InstrumentView,
@@ -6134,6 +6147,7 @@ impl RenderState {
         }
 
         // The logbook.
+        let wrote = self.logbook.trouble.is_none();
         if record {
             if let Some(sample) = self.log_sample() {
                 if self.logbook.offer(sample, now) {
@@ -6142,6 +6156,10 @@ impl RenderState {
             }
         } else {
             self.logbook.flush();
+        }
+        // Said once, not at every try.
+        if let (true, Some(e), Some(ui)) = (wrote, &self.logbook.trouble, self.ui.as_mut()) {
+            ui.charts.trouble = format!("The logbook cannot be written, and what is not is lost when Manx closes: {e}");
         }
     }
 
@@ -6818,6 +6836,11 @@ impl RenderState {
                 self.route_follow = Some(f);
                 self.replanned_at = None;
                 if let Some(ref mut ui) = self.ui {
+                    // The better route on offer, taken from the list: it is
+                    // no longer an offer, to be thrown away unanswered.
+                    if ui.weather.reroute.as_ref().is_some_and(|o| o.route_id == Some(route_id)) {
+                        ui.weather.reroute = None;
+                    }
                     ui.routes.active = Some(route_id);
                     ui.routes.visible.insert(route_id);
                     ui.routes.status = format!("Following {name}");
@@ -7030,12 +7053,13 @@ impl RenderState {
     /// is discarded — pressing New route and changing your mind should not
     /// leave "Route 3 · 0 legs" behind to be cleaned up by hand.
     fn finish_route_edit(&mut self) {
+        // A mark still held is put down where it is, and saved.
+        self.route_drag_end();
         if let Some(ref mut ui) = self.ui {
             ui.routes.undo = None;
             ui.routes.selected = None;
         }
         self.route_undo.clear();
-        self.route_drag = None;
         let Some(id) = self.ui.as_mut().and_then(|u| u.routes.editing.take()) else {
             return;
         };
@@ -7930,6 +7954,7 @@ impl RenderState {
                 crate::render::ui::duration_text(minutes)
             )
         });
+        let mut summary = summary;
         if let Some(store) = self.route_store.as_mut() {
             if let Some(old) = before.filter(|id| *id != planned_id && Some(*id) != followed) {
                 let _ = store.delete_route(old);
@@ -7939,6 +7964,7 @@ impl RenderState {
             }
             if let Err(e) = store.upsert_route(route) {
                 log::warn!("wx: could not save: {e}");
+                summary = format!("THIS ROUTE COULD NOT BE SAVED and is lost when Manx closes: {e}. {summary}");
             }
         }
         if let Some(ref mut ui) = self.ui {

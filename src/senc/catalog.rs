@@ -351,22 +351,26 @@ impl ChartCatalog {
                 })
                 .collect()
         };
+        let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let mut unreadable = Vec::new();
-        let mut withdrawn = Vec::new();
+        let mut withdrawn: Vec<String> = Vec::new();
         // A cell may be there twice — two states' packages share their
         // boundary cells — and in different editions: the newest is used.
         let mut newest = std::collections::HashMap::<String, (usize, (u16, u16))>::new();
         for info in s57_infos {
             let info = match info {
                 Ok((info, edition)) => {
-                    match newest.get(&info.name) {
+                    // By file, which S-57 names after the cell; the name
+                    // inside may be missing.
+                    let cell = stem(&info.path);
+                    match newest.get(&cell) {
                         Some(&(_, known)) if known >= edition => continue,
                         Some(&(i, _)) => {
-                            newest.insert(info.name.clone(), (i, edition));
+                            newest.insert(cell, (i, edition));
                             charts[i] = info;
                             continue;
                         }
-                        None => newest.insert(info.name.clone(), (charts.len(), edition)),
+                        None => newest.insert(cell, (charts.len(), edition)),
                     };
                     info
                 }
@@ -379,12 +383,12 @@ impl ChartCatalog {
                     continue;
                 }
             };
-            combined = Some(match combined {
-                Some(c) => c.union(&info.extent_mercator),
-                None => info.extent_mercator,
-            });
             charts.push(info);
         }
+        // Cancelled in one package is cancelled, whatever an older package
+        // beside it still holds.
+        charts.retain(|c| !withdrawn.contains(&stem(&c.path)));
+        combined = charts.iter().map(|c| c.extent_mercator).chain(combined).reduce(|a, b| a.union(&b));
 
         for entry in entries {
             let path = entry.path();
@@ -817,6 +821,32 @@ mod tests {
             let catalog = ChartCatalog::from_directory(dir.path(), &KeyStore::new(), &mut decryptor).unwrap();
             let used: Vec<_> = catalog.charts.iter().map(|c| c.path.clone()).collect();
             assert_eq!(used, [dir.path().join(new).join("US4MA1BD.000")]);
+        }
+    }
+
+    /// A cell its producer has cancelled (S-57 Appendix B.1: an update to
+    /// edition 0) is not used, though a package from before that is there
+    /// as well.
+    #[test]
+    fn a_cancelled_cell_is_not_replaced_by_an_older_copy() {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/s57");
+        for (older, cancelled) in [("MA", "RI"), ("RI", "MA")] {
+            let dir = tempfile::tempdir().unwrap();
+            for state in [older, cancelled] {
+                std::fs::create_dir_all(dir.path().join(state)).unwrap();
+                std::fs::copy(from.join("US4MA1BD.000"), dir.path().join(state).join("US4MA1BD.000")).unwrap();
+            }
+            let mut update = std::fs::read(from.join("US4MA1BD.001")).unwrap();
+            let name = b"US4MA1BD.001\x1f";
+            let at = update.windows(name.len()).position(|w| w == name).unwrap() + name.len();
+            update[at..].iter_mut().take_while(|b| **b != 0x1f).for_each(|b| *b = b'0');
+            std::fs::write(dir.path().join(cancelled).join("US4MA1BD.001"), update).unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let mut decryptor = CachedDecryptor::s57_only_in(cache.path().to_path_buf());
+            if let Ok(catalog) = ChartCatalog::from_directory(dir.path(), &KeyStore::new(), &mut decryptor) {
+                assert_eq!(catalog.charts.len(), 0);
+                assert_eq!(catalog.withdrawn, ["US4MA1BD"]);
+            }
         }
     }
 

@@ -70,6 +70,15 @@ impl Vessel {
         mut late: impl FnMut(&super::delta::Update) -> Duration,
     ) {
         for update in &delta.updates {
+            // "No position now" does not unsay where she was: the last one
+            // is kept and grows old, so a ship already closing stays an
+            // alarm and MOB marks the last place known.
+            if update.path == "navigation.position"
+                && matches!(update.value, Value::Null)
+                && self.position().is_some()
+            {
+                continue;
+            }
             self.readings.insert(
                 update.path.clone(),
                 Reading {
@@ -240,6 +249,26 @@ mod tests {
         apply(&mut v, r#"{"updates":[{"values":[
             {"path":"navigation.position","value":{"latitude":55.68,"longitude":12.57}}]}]}"#);
         assert_eq!(v.position(), Some((55.68, 12.57)));
+    }
+
+    /// A GPS that says it has no fix, as null or as ITU-R M.1371's 91° 181°,
+    /// leaves the last position to grow old: MOB and the collision watch
+    /// still know where she was.
+    #[test]
+    fn a_lost_fix_leaves_the_last_position() {
+        for none in ["null", r#"{"latitude":91,"longitude":181}"#] {
+            let mut v = Vessel::default();
+            let say = |v: &mut Vessel, at: &str| {
+                apply(v, &format!(r#"{{"updates":[{{"values":[{{"path":"navigation.position","value":{at}}}]}}]}}"#));
+            };
+            say(&mut v, none);
+            assert_eq!(v.position(), None, "never had one");
+            say(&mut v, r#"{"latitude":55.68,"longitude":12.57}"#);
+            let heard = v.get("navigation.position").unwrap().at;
+            say(&mut v, none);
+            assert_eq!(v.position(), Some((55.68, 12.57)));
+            assert_eq!(v.get("navigation.position").unwrap().at, heard, "and is no newer for it");
+        }
     }
 
     /// A true heading last heard a minute ago is not where she points now:

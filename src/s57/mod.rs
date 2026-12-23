@@ -7,7 +7,7 @@
 
 /// Bumped whenever the SENC the converter writes changes, so cells cached
 /// by an older build are converted again.
-pub const ENCODER_VERSION: u32 = 1;
+pub const ENCODER_VERSION: u32 = 2;
 
 pub mod iso8211;
 pub mod cell;

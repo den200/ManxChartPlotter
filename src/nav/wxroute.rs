@@ -415,25 +415,26 @@ fn check_against_models(
     let mut arrivals: Vec<(i64, &str)> = Vec::new();
     let mut over: Vec<String> = Vec::new();
     for (name, wind) in members {
-        // One that ends before the passage does has no say in when it ends.
-        if wind.valid_span().is_none_or(|(_, last)| last < planned.arrival.timestamp_millis()) {
-            continue;
-        }
+        let Some((_, last)) = wind.valid_span() else { continue };
         // The sea is the same for all of them, and was looked at already.
         match retime(job, wind, &pts, &water, false) {
+            // One that ends before the passage does has no say in when it
+            // ends, only in the weather until then.
+            Ok(_) if last < planned.arrival.timestamp_millis() => {}
+            Err(WxError::OverLimit { time_ms, .. }) if time_ms > last => {}
             Ok(t) => arrivals.push((t, name)),
             Err(e) => over.extend(over_limit(&e).map(|why| format!("{name}: {why}"))),
         }
     }
     let asked = arrivals.len() + over.len();
-    if asked < 2 {
-        return;
-    }
     if !over.is_empty() {
         planned.warnings.insert(
             0,
             format!("{} OF {asked} WEATHER MODELS GO OVER YOUR LIMITS — {}", over.len(), over.join("; ")),
         );
+    }
+    if asked < 2 {
+        return;
     }
     let (Some(first), Some(last)) = (arrivals.iter().min(), arrivals.iter().max()) else { return };
     let apart = last.0 - first.0;
@@ -873,6 +874,8 @@ pub fn find_corridor(
         return found.map(|mut c| {
             if let Err(why) = &water {
                 c.warnings.push(format!("THE WATER LEVEL IS NOT KNOWN ({why}): the route goes by the charted depths. Check the tide, and what the wind has done to the water"));
+            } else if hours >= MOST_HOURS {
+                c.warnings.push("the water level is forecast for the first week only. After that the route goes by the charted depths".into());
             }
             c
         });
@@ -1594,6 +1597,7 @@ mod tests {
             warnings: Vec::new(),
             cables: Vec::new(),
             canals: Vec::new(),
+            lanes: Vec::new(),
         }
     }
 
@@ -1775,6 +1779,7 @@ mod tests {
             warnings: Vec::new(),
             cables: Vec::new(),
             canals: Vec::new(),
+            lanes: Vec::new(),
         }
     }
 
@@ -2164,7 +2169,8 @@ mod tests {
     /// Twenty miles east, 5 kn under engine where there is no wind. Models
     /// that give the same northerly agree; one that gives a calm arrives
     /// hours later, and is named; one with gusts over the limit is named
-    /// first, with the limit; one that ends before the passage has no say.
+    /// first, with the limit; one that ends before the passage has no say in
+    /// the arrival, but is heard on the weather until then.
     #[test]
     fn a_plan_says_where_the_weather_models_differ() {
         use crate::nav::ensemble::{answer, Ensemble};
@@ -2192,7 +2198,7 @@ mod tests {
             p
         };
         let (ec, icon, gfs) = ("ecmwf_ifs025", "icon_seamless", "gfs_seamless");
-        let same = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(25.0, 40.0, 1))]);
+        let same = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(12.0, 15.0, 1))]);
         assert_eq!(same.agreement.as_deref(), Some("2 weather models agree within 1 min"), "{:?}", same.warnings);
         assert_eq!(count(&same.warnings, "model"), 0);
 
@@ -2205,6 +2211,9 @@ mod tests {
         let gusty = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(12.0, 33.5, 24))]);
         assert!(gusty.warnings[0].starts_with("1 OF 3 WEATHER MODELS GO OVER YOUR LIMITS — GFS: gusts 34 kn"), "{:?}", gusty.warnings);
         assert_eq!(gusty.agreement, None);
+
+        let short = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(12.0, 33.5, 2))]);
+        assert!(short.warnings[0].starts_with("1 OF 3 WEATHER MODELS GO OVER YOUR LIMITS — GFS: gusts 34 kn"), "{:?}", short.warnings);
     }
 
     #[test]

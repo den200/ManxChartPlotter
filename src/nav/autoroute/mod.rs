@@ -121,6 +121,8 @@ pub struct Corridor {
     /// The canals along the way and the water round its locks, as Mercator
     /// triangles: a sailing boat goes through them under engine.
     pub canals: Vec<[[f64; 2]; 3]>,
+    /// The traffic lanes on the charts, and which way each goes.
+    pub lanes: Vec<([[f64; 2]; 3], f64)>,
 }
 
 /// A way the route did not take, because it goes under an overhead cable
@@ -153,6 +155,43 @@ fn unknown_cables(sources: &[ChartSource<'_>]) -> Vec<[[f64; 2]; 2]> {
         }
     }
     out
+}
+
+/// The traffic lanes on the charts that say which way they go: triangles,
+/// and the direction in degrees.
+fn traffic_lanes(sources: &[ChartSource<'_>]) -> Vec<([[f64; 2]; 3], f64)> {
+    let mut out = Vec::new();
+    for s in sources {
+        for (f, way) in s.data.features.iter().filter_map(|f| Some((f, hazards::lane_direction(f)?))) {
+            if let Some(g) = &f.area_geometry {
+                g.for_each_triangle_global(s.info.ref_lat, s.info.ref_lon, |t| out.push((t, way)));
+            }
+        }
+    }
+    out
+}
+
+/// Where a way first runs against the traffic in a lane: "A vessel using a
+/// traffic separation scheme shall proceed in the appropriate traffic lane in
+/// the general direction of traffic flow for that lane" (COLREG 10(b)(i)).
+/// Crossing one is another matter.
+fn against_the_traffic(lanes: &[([[f64; 2]; 3], f64)], points: &[[f64; 2]]) -> Option<LatLon> {
+    const STEP_M: f64 = 200.0;
+    for w in points.windows(2).filter(|_| !lanes.is_empty()) {
+        let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+        let course = d[0].atan2(d[1]).to_degrees();
+        let n = (d[0].hypot(d[1]) / STEP_M).ceil().max(1.0) as usize;
+        for i in 0..n {
+            let t = (i as f64 + 0.5) / n as f64;
+            let p = [w[0][0] + d[0] * t, w[0][1] + d[1] * t];
+            let against = |way: f64| ((course - way + 180.0).rem_euclid(360.0) - 180.0).abs() > 120.0;
+            if lanes.iter().any(|(tri, way)| against(*way) && grid::point_in_triangle(p, *tri)) {
+                let (lat, lon) = Projection::to_wgs84(p[0], p[1]);
+                return Some(LatLon::new(lat, lon));
+            }
+        }
+    }
+    None
 }
 
 /// The canals and locks near a way, for [`Corridor::canals`]. Only charts
@@ -272,6 +311,13 @@ impl Corridor {
     /// through.
     pub fn notes_on_the_way(&self, points: &[[f64; 2]]) -> Vec<String> {
         let mut notes: Vec<String> = cable_warning(&self.cables, points).into_iter().collect();
+        if let Some(at) = against_the_traffic(&self.lanes, points) {
+            notes.push(format!(
+                "THIS ROUTE GOES AGAINST THE TRAFFIC IN A SHIPPING LANE, near {} — use the lane going your \
+                 way, or keep out of them",
+                crate::nav::pointfx::place_label(at.lat, at.lon)
+            ));
+        }
         let places = |lines: &[[[f64; 2]; 2]], apart_m: f64| -> Vec<String> {
             crossings(lines, points, apart_m)
                 .iter()
@@ -431,7 +477,10 @@ pub fn corridor(
                 };
                 let (start_at, finish_at) =
                     (to_latlon(points[0]), to_latlon(points[points.len() - 1]));
+                // What the coarse grid found shut, and the fine one opened.
+                coarse.bridges.append(&mut fine.bridges);
                 return Ok(Corridor {
+                    lanes: traffic_lanes(sources),
                     canals: canals_along(sources, &coarse.locks, &points, k),
                     grid: coarse,
                     k,
@@ -785,89 +834,102 @@ fn stamp_hazards(grid: &mut Grid, sources: &[ChartSource<'_>], safety: &SafetyCo
     ordered.sort_by(|x, y| y.info.native_scale.cmp(&x.info.native_scale));
     // Each thread stamps every chart on its own band of rows. All of them
     // collect the same gates.
+    let covers: Vec<grid::Coverage> = ordered.iter().map(|s| coverage(s)).collect();
+    let covers: Vec<&grid::Coverage> = covers.iter().collect();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let mut bands = grid.split(threads);
     let stamped: Vec<_> = std::thread::scope(|scope| {
-        let ordered = &ordered;
+        let (ordered, covers) = (&ordered, &covers);
         let work: Vec<_> = bands
             .iter_mut()
             .map(|band| {
                 scope.spawn(move || {
-                    let (mut gates, mut lock_gates) = (Vec::new(), Vec::new());
-                    for source in ordered {
-                        stamp_chart(band, source, safety, &mut gates, &mut lock_gates);
+                    let mut openings = Openings::default();
+                    let mut from = 0;
+                    // Charts of one scale are opened together before any of
+                    // them is stamped: each knows only its own side of the
+                    // edge they share.
+                    for same in ordered.chunk_by(|x, y| x.info.native_scale == y.info.native_scale) {
+                        let to = from + same.len();
+                        band.cover(&covers[from..to], &covers[from..]);
+                        for c in &covers[from..to] {
+                            openings.overrule(c);
+                        }
+                        for source in same {
+                            stamp_chart(band, source, safety, &mut openings);
+                        }
+                        from = to;
                     }
-                    (gates, lock_gates)
+                    openings
                 })
             })
             .collect();
         work.into_iter().map(|w| w.join().expect("a stamping thread")).collect()
     });
     grid.join(bands);
-    let (gates, lock_gates) = stamped.into_iter().next().unwrap_or_default();
+    let openings = stamped.into_iter().next().unwrap_or_default();
     // Opening bridges last, over every chart: the spans either side of an
     // opening (and a finer chart's piers and fenders) are stamped over the
     // cells it shares with them, and a 30 m opening is a single cell. Carved
     // any earlier, a later chart would stamp it shut again.
-    for span in gates {
-        grid.open_gate(&span);
+    for span in &openings.spans {
+        grid.open_gate(span);
     }
+    grid.bridges.extend(openings.lines);
     if safety.use_canals {
-        locks::open_locks(grid, &lock_gates, &ordered, safety);
+        locks::open_locks(grid, &openings.locks, &ordered, safety);
     }
     grid.finalize();
 }
 
-/// Rasterize one chart: erase its own coverage, then stamp what it forbids.
-///
-/// Opening bridge spans are not carved here but collected into `gates`, one
-/// list of triangles per span, for the caller to open once every chart is
-/// down; lock gates likewise into `lock_gates`, with the chart's scale.
-fn stamp_chart(
-    grid: &mut Grid,
-    source: &ChartSource<'_>,
-    safety: &SafetyConfig,
-    gates: &mut Vec<Vec<[[f64; 2]; 3]>>,
-    lock_gates: &mut Vec<(locks::Gate, i64)>,
-) {
-    let info = source.info;
-    let data = source.data;
-    let (ref_mx, ref_my) = crate::tiles::latlon_to_mercator(info.ref_lat, info.ref_lon);
+/// What opens for a boat: collected while the charts are stamped, and opened
+/// once every one of them is down.
+#[derive(Default)]
+struct Openings {
+    /// Opening bridge spans, a list of triangles each.
+    spans: Vec<Vec<[[f64; 2]; 3]>>,
+    /// Opening bridges drawn as a line. They shut nothing, and are only
+    /// there to be named.
+    lines: Vec<[[f64; 2]; 2]>,
+    /// Lock gates, with their chart's scale.
+    locks: Vec<(locks::Gate, i64)>,
+}
 
-    // The eraser pass: within this chart's stated coverage, this chart is
-    // the truth, so whatever a coarser chart said there is wiped — and on a
-    // grid that starts closed, this is also what opens charted water.
-    let mut covered = false;
-    // An opening bridge on a coarser chart, where this one looks closer: if
-    // it opens, this chart says so itself, and if it does not, the coarser
-    // chart's opening must not be carved through what this one shows there.
-    let mut overrule = |tri: [[f64; 2]; 3]| {
-        gates.retain(|span| {
-            let pts: Vec<_> = span.iter().flatten().collect();
-            let n = pts.len().max(1) as f64;
-            let centre = [
-                pts.iter().map(|p| p[0]).sum::<f64>() / n,
-                pts.iter().map(|p| p[1]).sum::<f64>() / n,
-            ];
-            !grid::point_in_triangle(centre, tri)
-        });
-        lock_gates.retain(|(g, _)| !grid::point_in_triangle(locks::middle(g), tri));
-    };
-    for feature in &data.features {
+impl Openings {
+    /// An opening bridge on a coarser chart, where this one looks closer: if
+    /// it opens, this chart says so itself, and if it does not, the coarser
+    /// chart's opening must not be carved through what this one shows there.
+    fn overrule(&mut self, cover: &grid::Coverage) {
+        for &tri in &cover.triangles {
+            self.spans.retain(|span| {
+                let pts: Vec<_> = span.iter().flatten().collect();
+                let n = pts.len().max(1) as f64;
+                let centre = [
+                    pts.iter().map(|p| p[0]).sum::<f64>() / n,
+                    pts.iter().map(|p| p[1]).sum::<f64>() / n,
+                ];
+                !grid::point_in_triangle(centre, tri)
+            });
+            self.lines.retain(|l| !grid::point_in_triangle(locks::middle(l), tri));
+            self.locks.retain(|(g, _)| !grid::point_in_triangle(locks::middle(g), tri));
+        }
+    }
+}
+
+/// Where this chart is the truth: its stated coverage, or its extent if it
+/// states none — the best claim it makes.
+fn coverage(source: &ChartSource<'_>) -> grid::Coverage {
+    let info = source.info;
+    let mut triangles = Vec::new();
+    for feature in &source.data.features {
         if !feature.is_coverage() || feature.attribute_int("CATCOV") != Some(1) {
             continue;
         }
         if let Some(geom) = &feature.area_geometry {
-            geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |tri| {
-                grid.clear_triangle(tri);
-                overrule(tri);
-                covered = true;
-            });
+            geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |tri| triangles.push(tri));
         }
     }
-    if !covered {
-        // A cell with no stated coverage: its extent is the best claim it
-        // makes. Its own land and shoals are stamped next either way.
+    if triangles.is_empty() {
         let e = &info.extent_mercator;
         let (sw, se, ne, nw) = (
             [e.min_x, e.min_y],
@@ -875,11 +937,17 @@ fn stamp_chart(
             [e.max_x, e.max_y],
             [e.min_x, e.max_y],
         );
-        for tri in [[sw, se, ne], [sw, ne, nw]] {
-            grid.clear_triangle(tri);
-            overrule(tri);
-        }
+        triangles.extend([[sw, se, ne], [sw, ne, nw]]);
     }
+    grid::Coverage::new(triangles)
+}
+
+/// Rasterize what one chart forbids. Its coverage is open already
+/// ([`Grid::cover`]).
+fn stamp_chart(grid: &mut Grid, source: &ChartSource<'_>, safety: &SafetyConfig, openings: &mut Openings) {
+    let info = source.info;
+    let data = source.data;
+    let (ref_mx, ref_my) = crate::tiles::latlon_to_mercator(info.ref_lat, info.ref_lon);
 
     let contour = safety.safety_contour_m();
     for feature in &data.features {
@@ -900,6 +968,7 @@ fn stamp_chart(
         };
         let hard = severity == Severity::Hard;
         grid.hold = !hazards::stands_at_a_bridge(feature);
+        grid.hold_edges = hazards::is_danger_spot(feature);
         if hazards::is_lock_gate(feature) {
             let mut pts: Vec<[f64; 2]> = Vec::new();
             if let Some(geom) = &feature.area_geometry {
@@ -910,13 +979,20 @@ fn stamp_chart(
                     pts.extend(ring.iter().map(|p| [ref_mx + p[0] as f64, ref_my + p[1] as f64]));
                 }
             }
-            lock_gates.extend(locks::gate(&pts).map(|g| (g, info.native_scale as i64)));
+            openings.locks.extend(locks::gate(&pts).map(|g| (g, info.native_scale as i64)));
         }
         if hazards::is_gate(feature, safety) {
             if let Some(geom) = &feature.area_geometry {
                 let mut span = Vec::new();
                 geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |tri| span.push(tri));
-                gates.push(span);
+                openings.spans.push(span);
+            }
+            if let Some(geom) = &feature.line_geometry {
+                for ring in geom.resolve(&data.edge_table) {
+                    openings.lines.extend(ring.windows(2).map(|w| {
+                        [w[0], w[1]].map(|p| [ref_mx + p[0] as f64, ref_my + p[1] as f64])
+                    }));
+                }
             }
         }
         if let Some(geom) = &feature.area_geometry {
@@ -1451,6 +1527,7 @@ mod tests {
             warnings: vec!["a note".into()],
             cables: Vec::new(),
             canals: Vec::new(),
+            lanes: Vec::new(),
         };
         let planned = route_from_corridor(&corridor, latlon(points[0]), latlon(points[3]));
         let names: Vec<&str> = planned.waypoints.iter().map(|w| w.name.as_str()).collect();
@@ -2219,6 +2296,64 @@ mod tests {
         assert!(!through(1));
     }
 
+    /// Two charts side by side, a danger on one of them close to the edge
+    /// they share: it is still there when the other is laid down. With a
+    /// coarser chart of the whole under both, its shoal does not come back
+    /// along that edge where they show deep water.
+    #[test]
+    fn a_neighbouring_chart_does_not_erase_what_stands_at_the_shared_edge() {
+        let r = |x0, y0, x1, y1| rect(at(x0, y0), at(x1, y1));
+        // The edge runs down the middle of a column of cells.
+        let x = -6_000.0 + 100.5 * safety().grid_res_m;
+        let west = r(-6_000.0, -4_000.0, x, 4_000.0);
+        let east = r(x, -4_000.0, 6_000.0, 4_000.0);
+        let whole = r(-6_000.0, -4_000.0, 6_000.0, 4_000.0);
+        let rock = at(x - 4.0, 0.0);
+        let shoal = [("DRVAL1", AttributeValue::Float(1.0))];
+        for (west_scale, east_scale) in [(50_000, 50_000), (50_000, 12_000), (12_000, 50_000)] {
+            let a = Sea::new()
+                .covered(west)
+                .area("OBSTRN", &[], rect([rock[0] - 1.0, rock[1] - 1.0], [rock[0] + 1.0, rock[1] + 1.0]))
+                .scale(west_scale)
+                .chart(west);
+            let b = Sea::new().covered(east).scale(east_scale).chart(east);
+            let c = Sea::new().covered(whole).area("DEPARE", &shoal, whole).scale(350_000).chart(whole);
+            for sources in [vec![a.source(), b.source()], vec![b.source(), c.source(), a.source()]] {
+                let g = build_hazard_grid(&sources, whole_min(whole), whole_max(whole), &safety(), 1.0);
+                let blocked = |p| g.cell_of(p).is_none_or(|(x, y)| g.is_blocked(x, y));
+                assert!(blocked(rock), "the rock, scales {west_scale} and {east_scale}");
+                for d in [-200.0, -30.0, 0.0, 30.0, 200.0] {
+                    assert!(!blocked(at(x + d, 1_500.0)), "deep water {d} m from the edge, scales {west_scale} and {east_scale}");
+                }
+            }
+        }
+    }
+
+    fn whole_min(r: [f64; 4]) -> [f64; 2] {
+        [r[0], r[1]]
+    }
+    fn whole_max(r: [f64; 4]) -> [f64; 2] {
+        [r[2], r[3]]
+    }
+
+    /// COLREG 10(b)(i): with the traffic is right, against it is said, and
+    /// crossing at a right angle (10(c)) is neither.
+    #[test]
+    fn a_route_against_the_traffic_in_a_lane_says_so() {
+        let r = rect(at(-3_000.0, -500.0), at(3_000.0, 500.0));
+        // 090°: ships go east here.
+        let chart = Sea::new()
+            .covered(rect(at(-6_000.0, -4_000.0), at(6_000.0, 4_000.0)))
+            .area("TSSLPT", &[("ORIENT", AttributeValue::Float(90.0))], r)
+            .chart(r);
+        let lanes = traffic_lanes(&[chart.source()]);
+        let along = [at(-5_000.0, 0.0), at(5_000.0, 0.0)];
+        let across = [at(0.0, -3_000.0), at(0.0, 3_000.0)];
+        assert_eq!(against_the_traffic(&lanes, &along), None);
+        assert_eq!(against_the_traffic(&lanes, &across), None);
+        assert!(against_the_traffic(&lanes, &[along[1], along[0]]).is_some());
+    }
+
     /// A bridge that opens is a way through, and the route says it must. A
     /// rock in the opening, a shoal or a low cable over it are not opened
     /// with the bridge; its own piers do not shut it.
@@ -2242,10 +2377,24 @@ mod tests {
         };
         let said = through(&|s| s).expect("through the opening");
         assert_eq!(said.iter().filter(|w| w.contains("must open for you")).count(), 1, "{said:?}");
+        // The same bridge drawn as a line shuts nothing, but must open too.
+        let line = Sea::new().covered(cover).line("BRIDGE", &[("CATBRG", AttributeValue::Integer(5))], &[at(0.0, -3_900.0), at(0.0, 3_900.0)]).chart(cover);
+        let c = corridor(&[line.source()], a, b, &safety(), MARGIN_FACTORS[0]).expect("a way");
+        assert!(route_from_corridor(&c, a, b).warnings.iter().any(|w| w.contains("a bridge must open for you")));
         assert!(through(&|s| s.area("PYLONS", &[], r(-20.0, 45.0, 20.0, 60.0))).is_some());
 
         let shoal = [("DRVAL1", AttributeValue::Float(1.0))];
         assert!(through(&|s| s.area("DEPARE", &shoal, r(-80.0, -60.0, 80.0, 60.0))).is_none(), "a shoal");
+        let awash = [("VALSOU", AttributeValue::Float(0.5))];
+        // Smaller than a grid cell, and across the whole opening.
+        assert!(
+            through(&|s| (0..25).fold(s, |s, i| {
+                let y = -50.0 + 4.0 * i as f64;
+                s.area("OBSTRN", &awash, r(-2.0, y, 1.0, y + 3.0))
+            }))
+            .is_none(),
+            "obstructions"
+        );
         let low = [("VERCLR", AttributeValue::Float(10.0))];
         assert!(through(&|s| s.line("CBLOHD", &low, &[at(40.0, -4_000.0), at(40.0, 4_000.0)])).is_none(), "a cable");
     }

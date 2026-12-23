@@ -44,6 +44,42 @@ const STRICT: u8 = 1;
 const LOOSE: u8 = 2;
 /// Closed by something an opening bridge does not move ([`Grid::hold`]).
 const HELD: u8 = 4;
+/// Only for the length of a [`Grid::cover`]: keep what is stamped here.
+const KEEP: u8 = 8;
+
+/// What a chart vouches for: its coverage, as triangles.
+pub struct Coverage {
+    pub triangles: Vec<[[f64; 2]; 3]>,
+    /// The edges that belong to one triangle only: where it ends.
+    rim: Vec<[[f64; 2]; 2]>,
+    min: [f64; 2],
+    max: [f64; 2],
+}
+
+impl Coverage {
+    pub fn new(triangles: Vec<[[f64; 2]; 3]>) -> Self {
+        let key = |p: [f64; 2]| p.map(|v| (v * 100.0).round() as i64);
+        let mut edges = std::collections::HashMap::<_, (u32, [[f64; 2]; 2])>::new();
+        for t in &triangles {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (ka, kb) = (key(a), key(b));
+                edges.entry((ka.min(kb), ka.max(kb))).or_insert((0, [a, b])).0 += 1;
+            }
+        }
+        let rim = edges.into_values().filter(|(n, _)| *n == 1).map(|(_, e)| e).collect();
+        let of = |i: usize, f: fn(f64, f64) -> f64, from: f64| {
+            triangles.iter().flatten().map(|p| p[i]).fold(from, f)
+        };
+        let min = [of(0, f64::min, f64::MAX), of(1, f64::min, f64::MAX)];
+        let max = [of(0, f64::max, f64::MIN), of(1, f64::max, f64::MIN)];
+        Self { triangles, rim, min, max }
+    }
+
+    fn holds(&self, p: [f64; 2]) -> bool {
+        (0..2).all(|i| (self.min[i]..=self.max[i]).contains(&p[i]))
+            && self.triangles.iter().any(|t| point_in_triangle(p, *t))
+    }
+}
 
 struct Tile {
     /// [`STRICT`] | [`LOOSE`].
@@ -91,6 +127,9 @@ pub struct Grid {
     /// What is stamped now stays when a bridge is opened over it: a rock, a
     /// shoal, a cable.
     pub hold: bool,
+    /// Under [`hold`](Self::hold), the cells an area only touches are held
+    /// as well: an obstruction smaller than a cell is still in the way.
+    pub hold_edges: bool,
     /// The gates of the locks opened by `locks::open_locks`, each a line
     /// across its chamber, Mercator.
     pub locks: Vec<[[f64; 2]; 2]>,
@@ -193,7 +232,7 @@ impl Grid {
                     );
                 }
                 let tiles = wanted.into_iter().map(|k| k.then(Tile::new)).collect();
-                return Self { origin: min, res, w, h, tw, th, tiles, gates: Vec::new(), bridges: Vec::new(), hold: false, locks: Vec::new(), rows: (0, i64::MAX) };
+                return Self { origin: min, res, w, h, tw, th, tiles, gates: Vec::new(), bridges: Vec::new(), hold: false, hold_edges: false, locks: Vec::new(), rows: (0, i64::MAX) };
             }
             res *= 1.5;
         }
@@ -315,9 +354,14 @@ impl Grid {
     /// point feature), so it closes the loose raster as well.
     fn mark(&mut self, x: i64, y: i64, hard: bool, loose: bool) {
         let held = if self.hold { HELD } else { 0 };
+        let self_edges = self.hold_edges;
         let Some((t, i)) = self.at_mut(x, y) else { return };
         if hard {
-            t.blocked[i] |= if loose { STRICT | LOOSE | held } else { STRICT };
+            t.blocked[i] |= match loose {
+                true => STRICT | LOOSE | held,
+                false if self_edges => STRICT | held,
+                false => STRICT,
+            };
         } else {
             t.soft[i] = t.soft[i].saturating_add(128);
         }
@@ -548,11 +592,47 @@ impl Grid {
         }
     }
 
-    /// Erase a filled triangle, edges included.
-    pub fn clear_triangle(&mut self, t: [[f64; 2]; 3]) {
-        self.triangle_cells(t, |g, x, y| g.clear_cell(x, y));
-        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            self.walk_segment(a, b, |g, x, y| g.clear_cell(x, y));
+    /// Open the water `charts` vouch for, wiping what coarser charts said
+    /// there. A cell their edge runs through is wiped only if they, and the
+    /// finer ones still to come (`all` of them together), cover the whole of
+    /// it: what stands in the rest of it is known to the coarser chart alone.
+    pub fn cover(&mut self, charts: &[&Coverage], all: &[&Coverage]) {
+        for [a, b] in charts.iter().flat_map(|c| &c.rim) {
+            self.walk_segment(*a, *b, |g, x, y| {
+                let (o, res) = (g.origin, g.res);
+                let Some((t, i)) = g.at_mut(x, y) else { return };
+                if !t.covered[i] || t.blocked[i] & STRICT == 0 || t.blocked[i] & KEEP != 0 {
+                    return;
+                }
+                let whole = (0..9).all(|n| {
+                    let p = [
+                        o[0] + (x as f64 + (n % 3) as f64 * 0.5) * res,
+                        o[1] + (y as f64 + (n / 3) as f64 * 0.5) * res,
+                    ];
+                    all.iter().any(|c| c.holds(p))
+                });
+                if !whole {
+                    t.blocked[i] |= KEEP;
+                }
+            });
+        }
+        let clear = |g: &mut Self, x: i64, y: i64| {
+            if g.at_mut(x, y).is_some_and(|(t, i)| t.blocked[i] & KEEP == 0) {
+                g.clear_cell(x, y);
+            }
+        };
+        for t in charts.iter().flat_map(|c| &c.triangles) {
+            self.triangle_cells(*t, clear);
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                self.walk_segment(a, b, clear);
+            }
+        }
+        for [a, b] in charts.iter().flat_map(|c| &c.rim) {
+            self.walk_segment(*a, *b, |g, x, y| {
+                if let Some((t, i)) = g.at_mut(x, y) {
+                    t.blocked[i] &= !KEEP;
+                }
+            });
         }
     }
 
@@ -1342,6 +1422,11 @@ pub fn string_pull(grid: &Grid, path: &[(usize, usize)], params: &SearchParams) 
 mod tests {
     use super::*;
 
+    fn clear(g: &mut Grid, t: [[f64; 2]; 3]) {
+        let c = Coverage::new(vec![t]);
+        g.cover(&[&c], &[&c]);
+    }
+
     /// 10 km × 10 km of open water at 50 m.
     fn open() -> Grid {
         Grid::new([0.0, 0.0], [10_000.0, 10_000.0], 50.0)
@@ -1401,7 +1486,7 @@ mod tests {
                 .collect();
             let stamp = |g: &mut Grid| {
                 g.stamp_triangle(t[0], true);
-                g.clear_triangle(t[1]);
+                clear(g, t[1]);
                 g.stamp_triangle(t[2], round % 2 == 0);
             };
             let mut whole = blank();
@@ -1586,8 +1671,8 @@ mod tests {
             [6_500.0, 7_000.0],
             [3_500.0, 7_000.0],
         );
-        grid.clear_triangle([ca, cb, cc]);
-        grid.clear_triangle([ca, cc, cd]);
+        clear(&mut grid, [ca, cb, cc]);
+        clear(&mut grid, [ca, cc, cd]);
         // South shore: y 3000..4600 across the old band.
         grid.stamp_triangle([[4_000.0, 3_000.0], [6_000.0, 3_000.0], [6_000.0, 4_600.0]], true);
         grid.stamp_triangle([[4_000.0, 3_000.0], [6_000.0, 4_600.0], [4_000.0, 4_600.0]], true);
@@ -1815,8 +1900,8 @@ mod tests {
     fn uncharted_water_is_closed_and_known_as_uncharted() {
         let mut grid = open();
         grid.close_all();
-        grid.clear_triangle([[0.0, 0.0], [5_000.0, 0.0], [5_000.0, 10_000.0]]);
-        grid.clear_triangle([[0.0, 0.0], [5_000.0, 10_000.0], [0.0, 10_000.0]]);
+        clear(&mut grid, [[0.0, 0.0], [5_000.0, 0.0], [5_000.0, 10_000.0]]);
+        clear(&mut grid, [[0.0, 0.0], [5_000.0, 10_000.0], [0.0, 10_000.0]]);
         grid.finalize();
         let (x, y) = grid.cell_of([8_000.0, 5_000.0]).unwrap();
         assert!(grid.is_blocked(x, y) && !grid.is_covered(x, y));
