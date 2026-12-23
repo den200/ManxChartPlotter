@@ -365,8 +365,14 @@ pub(crate) enum RouteNetEvent {
     /// An ORC certificate search finished.
     OrcResults(Vec<crate::nav::orc::OrcHit>),
     OrcFailed(String),
-    /// A search for a place by name finished.
-    PlacesFound(Result<Vec<crate::nav::places::Place>, String>),
+    /// One more chart's names, or the last of them. `of` tells whose
+    /// reading it is: the flag that stops it.
+    PlacesRead {
+        places: Vec<crate::nav::places::Place>,
+        progress: Option<(usize, usize)>,
+        of: Arc<std::sync::atomic::AtomicBool>,
+    },
+    PlacesFailed(String),
     OrcProgress(String),
     /// A wind field for the overlay arrived.
     WindLoaded(Box<crate::nav::grib::GribForecast>),
@@ -657,6 +663,10 @@ pub struct RenderState {
     pick_anchor: Option<[f64; 2]>,
     /// The place looked up by name that the card is about.
     pick_name: Option<String>,
+    /// The names on the charts, once the search has been opened, and the
+    /// flag that stops their being read.
+    place_names: crate::nav::places::PlaceNames,
+    place_stop: Arc<std::sync::atomic::AtomicBool>,
     /// The last place planned to by name, and the position it stands for.
     named_place: Option<(String, String)>,
     /// The route as it was before each edit made on the chart, newest
@@ -1698,6 +1708,8 @@ impl RenderState {
             replanned_at: None,
             pick_anchor: None,
             pick_name: None,
+            place_names: Default::default(),
+            place_stop: Default::default(),
             named_place: None,
             ui_zoom: 1.0,
             route_undo: Vec::new(),
@@ -2762,6 +2774,7 @@ impl RenderState {
         }
 
         self.catalog = Some(catalog_arc);
+        self.forget_place_names();
         self.keys = Some(keys_arc);
         // decryptor is now owned by worker - clear main thread reference
         self.decryptor = None;
@@ -3572,7 +3585,8 @@ impl RenderState {
                     self.dismiss_pick();
                     self.plan_passage(&from, &to, sail);
                 }
-                crate::render::ui::UiAction::PlaceSearch { query } => self.spawn_place_search(query),
+                crate::render::ui::UiAction::PlacesRead => self.spawn_place_names(),
+                crate::render::ui::UiAction::PlaceSearch => self.search_places(),
                 crate::render::ui::UiAction::PlaceShow { index } => {
                     let place = self.ui.as_ref().and_then(|u| u.search.results.get(index)).cloned();
                     if let Some(place) = place {
@@ -7523,31 +7537,71 @@ impl RenderState {
         (x >= -20.0 && y >= -20.0 && x <= w + 20.0 && y <= h + 20.0).then_some([x, y])
     }
 
-    /// Look a place up by name on a worker thread. A position typed instead
-    /// of a name needs no looking up.
-    fn spawn_place_search(&mut self, query: String) {
-        if let Some(at) = crate::geo::parse_latlon(&query) {
-            let name = crate::geo::format_latlon(at.lat, at.lon);
-            self.show_place(crate::nav::places::Place { name, about: String::new(), at });
-            return;
-        }
+    /// Read the names off the charts on a worker thread, for the search.
+    fn spawn_place_names(&mut self) {
+        self.forget_place_names();
         let Some(ref mut ui) = self.ui else { return };
-        ui.search.busy = true;
-        ui.search.status.clear();
-        ui.search.results.clear();
-        let (lat, lon) =
-            crate::render::projection::Projection::to_wgs84(self.camera.position.x, self.camera.position.y);
+        ui.search.started = true;
+        let Some(dir) = self.chart_root.clone() else {
+            ui.search.status = "No charts to search. Get some under Charts.".into();
+            return;
+        };
+        ui.search.reading = Some((0, 0));
+        let stop = self.place_stop.clone();
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
-            let found = crate::nav::places::search(&query, crate::geo::LatLon::new(lat, lon));
-            let _ = tx.send(RouteNetEvent::PlacesFound(found));
+            let read = crate::nav::places::read_charts(&dir, &stop, |places, done, total| {
+                let _ = tx.send(RouteNetEvent::PlacesRead { places, progress: Some((done, total)), of: stop.clone() });
+            });
+            let _ = tx.send(match read {
+                Ok(()) => RouteNetEvent::PlacesRead { places: Vec::new(), progress: None, of: stop.clone() },
+                Err(e) => RouteNetEvent::PlacesFailed(e),
+            });
         });
+    }
+
+    /// Other charts, other names.
+    fn forget_place_names(&mut self) {
+        self.place_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.place_stop = Default::default();
+        self.place_names = Default::default();
+        if let Some(ref mut ui) = self.ui {
+            ui.search.started = false;
+            ui.search.reading = None;
+            ui.search.status.clear();
+            ui.search.results.clear();
+        }
+    }
+
+    /// What the charts have by the name typed; or the position, if it is one.
+    fn search_places(&mut self) {
+        let boat = crate::nav::alarms::live(self.own_fix());
+        let (lat, lon) =
+            crate::render::projection::Projection::to_wgs84(self.camera.position.x, self.camera.position.y);
+        let (near, from) = match boat {
+            Some(at) => (at, "from the boat"),
+            None => (crate::geo::LatLon::new(lat, lon), "from here"),
+        };
+        let Some(ref mut ui) = self.ui else { return };
+        let row = |name: String, what: &str, at: crate::geo::LatLon| {
+            let nm = crate::geo::distance_m(near, at) / crate::geo::METRES_PER_NM;
+            let about = if nm < 10.0 { format!("{what} · {nm:.1} NM {from}") } else { format!("{what} · {nm:.0} NM {from}") };
+            crate::render::ui::PlaceRow { name, about, at }
+        };
+        ui.search.results = match crate::geo::parse_latlon(&ui.search.query) {
+            Some(at) => vec![row(crate::geo::format_latlon(at.lat, at.lon), "Position", at)],
+            None => {
+                let found = self.place_names.find(&ui.search.query, near);
+                found.into_iter().map(|p| row(p.name, &p.kind, p.at)).collect()
+            }
+        };
+        self.needs_redraw = true;
     }
 
     /// Bring the chart to a place, close enough to see the harbour, and open
     /// the card a tap on it would.
-    fn show_place(&mut self, place: crate::nav::places::Place) {
+    fn show_place(&mut self, place: crate::render::ui::PlaceRow) {
         const METRES_PER_PIXEL: f32 = 8.0;
         let (x, y) = crate::render::projection::Projection::to_mercator(place.at.lat, place.at.lon);
         self.release_follow();
@@ -8195,7 +8249,7 @@ impl RenderState {
                         if let Some(ref mut ui) = self.ui {
                             ui.routes.net_busy = false;
                             ui.wind.busy = false;
-                            ui.search.busy = false;
+                            ui.search.reading = None;
                             if ui.weather.busy {
                                 ui.weather.busy = false;
                                 ui.weather.status = "the planner stopped unexpectedly".into();
@@ -8229,16 +8283,20 @@ impl RenderState {
                         ui.boat.results = hits;
                     }
                 }
-                RouteNetEvent::PlacesFound(found) => {
-                    if let Some(ref mut ui) = self.ui {
-                        ui.search.busy = false;
-                        match found {
-                            Ok(places) if places.is_empty() => {
-                                ui.search.status = "Nothing found by that name".into();
-                            }
-                            Ok(places) => ui.search.results = places,
-                            Err(e) => ui.search.status = e,
+                RouteNetEvent::PlacesRead { places, progress, of } => {
+                    // From a chart folder since left, it is not wanted.
+                    if Arc::ptr_eq(&of, &self.place_stop) {
+                        self.place_names.add(places);
+                        if let Some(ref mut ui) = self.ui {
+                            ui.search.reading = progress;
                         }
+                        self.search_places();
+                    }
+                }
+                RouteNetEvent::PlacesFailed(e) => {
+                    if let Some(ref mut ui) = self.ui {
+                        ui.search.reading = None;
+                        ui.search.status = format!("The charts could not be read: {e}");
                     }
                 }
                 RouteNetEvent::CableWay(offer) => {

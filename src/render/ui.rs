@@ -66,8 +66,10 @@ pub enum UiAction {
     /// Plan a passage from the boat (or the planner's start, if one is
     /// set) to this position — "go here", from a tap on the chart.
     PlanTo { lat: f64, lon: f64, sail: bool },
-    /// Look a place up by name.
-    PlaceSearch { query: String },
+    /// Read the names off the charts, for the search to look in.
+    PlacesRead,
+    /// What is typed in the search changed.
+    PlaceSearch,
     /// Show one of the places found on the chart.
     PlaceShow { index: usize },
     /// Add this position to the route being drawn, starting one if none is.
@@ -636,14 +638,27 @@ pub fn hour_to_leave<Tz: chrono::TimeZone>(now: chrono::DateTime<Tz>, days_on: u
     now.timezone().from_local_datetime(&morning).earliest()
 }
 
-/// The Search window: a place by its name.
+/// A place the search found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaceRow {
+    pub name: String,
+    /// What it is and how far: "Built-up area · 12.3 NM from the boat".
+    pub about: String,
+    pub at: crate::geo::LatLon,
+}
+
+/// The Search window: a place by its name on the charts.
 #[derive(Default)]
 pub struct SearchView {
     pub open: bool,
     pub query: String,
-    pub busy: bool,
+    /// The charts' names have been read, or are being.
+    pub started: bool,
+    /// How many charts have been read of how many, until all are.
+    pub reading: Option<(usize, usize)>,
+    /// Why the charts could not be read.
     pub status: String,
-    pub results: Vec<crate::nav::places::Place>,
+    pub results: Vec<PlaceRow>,
 }
 
 /// A planner endpoint, projected for drawing: the pin that shows where the

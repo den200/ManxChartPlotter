@@ -112,7 +112,7 @@ In the 1950s a Manx shearwater was flown from Wales to Boston and released. Twel
 - **[Signal K](https://signalk.org)** for one open language on board.
 - **[AvNav](https://www.wellenvogel.net/software/avnav/docs/beschreibung.html)** showed a light plotter on a Pi works.
 - **[QuteNav](https://github.com/jusirkka/qutenav)** showed o-charts outside OpenCPN.
-- **[IHO S-52](https://iho.int)**, **[NOAA](https://www.noaa.gov)**, **[Open-Meteo](https://open-meteo.com)**, **[OpenStreetMap](https://www.openstreetmap.org/copyright)** and **[Photon](https://photon.komoot.io)** (place search), **[Natural Earth](https://www.naturalearthdata.com)**, **[wgpu](https://wgpu.rs)**, **[egui](https://www.egui.rs)** and the Rust community.
+- **[IHO S-52](https://iho.int)**, **[NOAA](https://www.noaa.gov)**, **[Open-Meteo](https://open-meteo.com)**, **[Natural Earth](https://www.naturalearthdata.com)**, **[wgpu](https://wgpu.rs)**, **[egui](https://www.egui.rs)** and the Rust community.
 
 ## License
 

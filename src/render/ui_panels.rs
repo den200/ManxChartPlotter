@@ -1285,9 +1285,12 @@ fn goto_window(
     }
 }
 
-/// The Search window: type a name, pick the place, and the chart goes there
+/// The Search window: type a name on the charts, pick the place, and the chart goes there
 /// with the same card a tap on it opens — "Sail here", "Motor here".
 fn search_window(ctx: &Context, search: &mut crate::render::ui::SearchView, actions: &mut Vec<UiAction>) {
+    if !search.started {
+        actions.push(UiAction::PlacesRead);
+    }
     let mut open = search.open;
     Window::new("Search")
         .open(&mut open)
@@ -1300,19 +1303,24 @@ fn search_window(ctx: &Context, search: &mut crate::render::ui::SearchView, acti
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut search.query)
                         .hint_text("Marina, harbour, town, island…")
-                        .desired_width(260.0),
+                        .desired_width(340.0),
                 );
-                let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let ready = !search.busy && !search.query.trim().is_empty();
-                if (ui.add_enabled(ready, egui::Button::new("Search")).clicked() || entered) && ready {
-                    actions.push(UiAction::PlaceSearch { query: search.query.clone() });
+                if field.changed() {
+                    actions.push(UiAction::PlaceSearch);
                 }
             });
-            if search.busy {
-                ui.spinner();
-            }
-            if !search.status.is_empty() {
+            if let Some((done, total)) = search.reading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(match total {
+                        0 => "Opening the charts…".to_string(),
+                        _ => format!("Reading names off the charts: {done} of {total}"),
+                    });
+                });
+            } else if !search.status.is_empty() {
                 ui.add(egui::Label::new(&search.status).wrap());
+            } else if search.results.is_empty() && !search.query.trim().is_empty() {
+                ui.label("No place of that name on your charts");
             }
             ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                 for (index, place) in search.results.iter().enumerate() {
@@ -1324,7 +1332,6 @@ fn search_window(ctx: &Context, search: &mut crate::render::ui::SearchView, acti
                     });
                 }
             });
-            ui.label(RichText::new("Places: © OpenStreetMap contributors").small().weak());
         });
     search.open = open;
 }
