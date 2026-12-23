@@ -4110,6 +4110,15 @@ impl RenderState {
     fn clamp_camera_to_catalog(&mut self) {
         let Some(catalog) = self.catalog.as_deref() else { return };
 
+        // Charts all the way round: past the date line the chart goes on.
+        let extent = catalog.combined_extent;
+        let world = -2.0 * crate::render::projection::Projection::lon_to_x(-180.0);
+        let round = extent.max_x - extent.min_x >= world * 0.99;
+        if round {
+            let x = &mut self.camera.position.x;
+            *x = crate::render::projection::Projection::nearest_x(*x, 0.0);
+        }
+
         // Allow some panning outside the chart area, but keep the view bounded.
         let extent = catalog.combined_extent.expand(1.2);
 
@@ -4127,7 +4136,9 @@ impl RenderState {
         // middle: pinning it — as this once did, every frame — undid every
         // pan and every zoom-at-the-cursor at the zoom Manx opens at, and
         // snapped the boat away from the middle while following her.
-        if min_x.is_finite() && max_x.is_finite() && min_x <= max_x {
+        if round {
+            // Nothing to keep it inside of.
+        } else if min_x.is_finite() && max_x.is_finite() && min_x <= max_x {
             self.camera.position.x = self.camera.position.x.clamp(min_x, max_x);
         } else {
             self.camera.position.x = self
@@ -4253,6 +4264,9 @@ impl RenderState {
         let size = std::mem::size_of::<Uniforms>();
         let mut bytes = vec![0u8; origins.len() * stride];
         for (i, origin) in origins.iter().enumerate() {
+            // Across the date line, on this side of the world.
+            let x = crate::render::projection::Projection::nearest_x(origin.x, anchor.x);
+            let origin = &glam::DVec2::new(x, origin.y);
             let u = Uniforms {
                 view_proj: self.camera.view_projection_relative(*origin).to_cols_array_2d(),
                 view_size,
@@ -4288,7 +4302,7 @@ impl RenderState {
     /// The scissor rectangle covering a tile's area on screen, in physical
     /// pixels, or None if it is entirely off-screen.
     fn tile_scissor(&self, tile_id: &TileId) -> Option<[u32; 4]> {
-        let b = tile_id.bounds();
+        let b = tile_id.bounds_near(self.camera.position.x);
         // Tilted, a tile is a trapezium on screen, so take the box around all
         // four projected corners rather than two opposite ones.
         let mut x0 = f32::MAX;
@@ -4485,7 +4499,7 @@ impl RenderState {
             let footprint = self.camera.ground_footprint().map(|p| c + (p - c) * 1.2);
             visible_tiles(&view_bounds, z, 1.2)
                 .into_iter()
-                .filter(|t| tile_meets_footprint(&t.bounds(), &footprint))
+                .filter(|t| tile_meets_footprint(&t.bounds_near(c.x), &footprint))
                 .collect()
         } else {
             visible_tiles(&view_bounds, z, 1.2)
@@ -4509,8 +4523,8 @@ impl RenderState {
         let cam_x = self.camera.position.x as f64;
         let cam_y = self.camera.position.y as f64;
         self.visible_tiles_cache.sort_by(|a, b| {
-            let a_bounds = a.bounds();
-            let b_bounds = b.bounds();
+            let a_bounds = a.bounds_near(cam_x);
+            let b_bounds = b.bounds_near(cam_x);
             let a_cx = (a_bounds.min_x + a_bounds.max_x) / 2.0;
             let a_cy = (a_bounds.min_y + a_bounds.max_y) / 2.0;
             let b_cx = (b_bounds.min_x + b_bounds.max_x) / 2.0;
@@ -4684,7 +4698,8 @@ impl RenderState {
         for tile_id in &self.visible_tiles_cache {
             let key = crate::tiles::cache::TileCacheKey::new(*tile_id, self.style_hash);
             if let Some(buffers) = self.tile_cache.get(&key) {
-                let shift = tile_id.origin() - origin;
+                let (x, y) = tile_id.bounds_near(origin.x).center();
+                let shift = glam::DVec2::new(x, y) - origin;
                 let rebase = |p: [f32; 2]| {
                     [(shift.x + p[0] as f64) as f32, (shift.y + p[1] as f64) as f32]
                 };
@@ -5462,6 +5477,7 @@ impl RenderState {
     /// As [`pick_at_screen`](Self::pick_at_screen), for a position already in
     /// Mercator metres. Used by `MANX_PICK` so a capture can show the bubble.
     pub fn pick_at_world(&mut self, x: f64, y: f64) {
+        let x = crate::render::projection::Projection::nearest_x(x, 0.0);
         // An armed planner pin claims the tap first — it is a deliberate
         // one-shot — then an open route editor, which is a standing mode.
         // Only if neither wants it does the tap ask "what is that?".
@@ -5614,7 +5630,7 @@ impl RenderState {
         SETTINGS_UNREADABLE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn save_settings(&self) {
+    fn save_settings(&mut self) {
         let (Some(ui), Some(path)) = (self.ui.as_ref(), Self::settings_path()) else {
             return;
         };
@@ -5653,6 +5669,9 @@ impl RenderState {
         if let Err(e) = crate::paths::write_whole(&path, json.as_bytes()) {
             // Not fatal: the session works, it just will not be remembered.
             log::warn!("could not save settings to {}: {e}", path.display());
+            if let Some(ref mut ui) = self.ui {
+                ui.charts.trouble = format!("The settings could not be saved and will be lost when Manx closes: {e}");
+            }
         }
     }
 
@@ -5842,7 +5861,12 @@ impl RenderState {
             return;
         }
         let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        let mut x = pts[0][0];
         for p in pts {
+            // Each beside the one before, so a passage over the date line is
+            // not a trip round the world.
+            x = crate::render::projection::Projection::nearest_x(p[0], x);
+            let p = [x, p[1]];
             for i in 0..2 {
                 lo[i] = lo[i].min(p[i]);
                 hi[i] = hi[i].max(p[i]);

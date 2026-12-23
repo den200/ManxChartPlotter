@@ -83,6 +83,7 @@ pub fn parse(text: &str) -> Result<GpxDocument, GpxError> {
                         // Ours are regenerated on write; keeping them here
                         // would duplicate attributes in the output.
                         if matches!(key.as_str(), "version" | "creator" | "xmlns" | "xmlns:manx" | "xmlns:navcore")
+                            || !is_xml_name(&key)
                         {
                             continue;
                         }
@@ -456,6 +457,14 @@ pub fn write_waypoints(
     out
 }
 
+/// Could this name an attribute? The reader takes anything up to the `=`, and
+/// a damaged one written back would make our own file unreadable.
+fn is_xml_name(s: &str) -> bool {
+    !s.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.'))
+        && !s.is_empty()
+        && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '-' | '.'))
+}
+
 fn write_header(out: &mut String, root_attrs: &[(String, String)]) {
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     out.push_str(
@@ -590,6 +599,17 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
+
+    /// A file cut and pasted wrong: its odd attribute is dropped, and the
+    /// route it holds can be read again once written.
+    #[test]
+    fn a_damaged_root_attribute_does_not_spoil_our_own_file() {
+        let xml = r#"<gpx version="1.1" </wptat="1" xmlns:x="u"><rte><name>R</name><rtept lat="1" lon="2"/></rte></gpx>"#;
+        let doc = parse(xml).unwrap();
+        assert_eq!(doc.root_attrs, vec![("xmlns:x".to_string(), "u".to_string())]);
+        let again = write_route(&doc.routes[0], &doc.waypoints, &doc.root_attrs);
+        assert_eq!(parse(&again).unwrap().routes.len(), 1);
+    }
 
 #[cfg(test)]
 mod tests {
