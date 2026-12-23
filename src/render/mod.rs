@@ -82,7 +82,6 @@ pub mod symbols;
 pub mod text;
 
 pub use camera::Camera;
-pub use colors::{depth_color, DepthPalette, LAND_COLOR, WATER_DEEP, WATER_SHALLOW};
 pub use lc_pattern::{lc_segments, lc_symbol_index, lc_symbol_names, LcAtlas, LcSegment, LcSymbolGpu};
 pub use line_vertices::{build_line_vertices, build_line_vertices_multi_indexed, PRIMITIVE_RESTART_INDEX};
 pub use projection::Projection;
@@ -93,7 +92,7 @@ pub use symbols::{SymbolId, SymbolInstance, SymbolRenderer};
 pub use patterns::{PatternRenderer, PatternVertex, pattern_id_from_name};
 pub use sectors::{SectorInstance, SectorRenderer};
 pub use text::{SoundingInstance, TextRenderer};
-pub use text_layout::{layout_text, layout_light_text, declutter_and_layout_labels, TextParams, HJust, VJust};
+pub use text_layout::{layout_text, declutter_and_layout_labels, TextParams, HJust, VJust};
 
 use std::sync::OnceLock;
 

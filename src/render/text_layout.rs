@@ -241,30 +241,6 @@ pub fn layout_text(params: &TextParams) -> Vec<LabelGlyphInstance> {
     instances
 }
 
-/// Layout light text with S-52 defaults.
-///
-/// Convenience function for LITDSN01 text with standard light text positioning:
-/// - Left justified (hjust=3)
-/// - Center vertical (vjust=2)
-/// - 2 character widths right of symbol
-pub fn layout_light_text(position: [f32; 2], text: &str, color: [f32; 4]) -> Vec<LabelGlyphInstance> {
-    layout_text(&TextParams {
-        position,
-        text: text.to_string(),
-        color,
-        color_index: 0,
-        scale: 1.0,
-        dis: 24,
-        hjust: HJust::Left,
-        vjust: VJust::Center,
-        xoffs: 2, // 2 char widths right of symbol
-        yoffs: 0,
-        disp_prio: 0,
-        bold: false,
-        space: SPACE_STANDARD,
-    })
-}
-
 fn sounding_color(flags: u32) -> [f32; 4] {
     if (flags & 1) != 0 {
         [0.027, 0.027, 0.027, 1.0]
@@ -888,15 +864,6 @@ mod tests {
         // xoffs counts nominal cells, whatever the glyph's own width is.
         assert_eq!(shifted[0].offset_px[0] - base[0].offset_px[0], 2.0 * CELL_W);
         assert_eq!(shifted[0].offset_px[1], base[0].offset_px[1]);
-    }
-
-    #[test]
-    fn test_layout_light_text() {
-        let glyphs = layout_light_text([1000.0, 2000.0], "Fl(3)G", [0.0, 0.0, 0.0, 1.0]);
-        assert_eq!(glyphs.len(), 6);
-        assert!(glyphs.iter().all(|g| g.position == [1000.0, 2000.0]));
-        // Left-justified with xoffs=2: the first glyph sits right of the anchor.
-        assert!(glyphs[0].offset_px[0] > CELL_W);
     }
 
     #[test]

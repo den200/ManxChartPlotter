@@ -55,13 +55,6 @@ pub struct PatternDef {
 }
 
 impl PatternDef {
-    /// Get the stagger factor for rendering (0.0 for linear, 0.5 for staggered)
-    pub const fn stagger_factor(&self) -> f32 {
-        match self.fill_type {
-            FillType::Staggered => 0.5,
-            FillType::Linear => 0.0,
-        }
-    }
 
     /// Check if this pattern is staggered (brick-like)
     pub const fn is_staggered(&self) -> bool {
@@ -580,16 +573,6 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), PATTERN_COUNT);
         assert!(get_pattern("NOSUCH01").is_none());
-    }
-
-    #[test]
-    fn test_staggered_pattern() {
-        let p = get_pattern("DQUALA11").expect("DQUALA11 should exist");
-        assert!(p.is_staggered());
-        assert_eq!(p.stagger_factor(), 0.5);
-        let p = get_pattern("DIAMOND1").expect("DIAMOND1 should exist");
-        assert!(!p.is_staggered());
-        assert_eq!(p.stagger_factor(), 0.0);
     }
 
     /// The table is a hand transcription of chartsymbols.xml; check every

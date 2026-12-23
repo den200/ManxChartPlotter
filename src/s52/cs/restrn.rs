@@ -70,7 +70,7 @@ fn restriction_symbol(feature: &Feature) -> &'static str {
         } else if has_other {
             "ACHRES71" // Anchoring + other
         } else {
-            "ACHRES51" // Anchoring only
+            "RESTRN51" // Anchoring only
         }
     } else if has_fishing {
         if has_other {
@@ -101,4 +101,48 @@ pub fn restrn01_instructions(feature: &Feature) -> Vec<RenderInstruction> {
         name: sym_name.to_string(),
         rotation: None,
     }]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::senc::{AttributeValue, Attributes, FeatureType, ObjectClass};
+
+    /// S-57 RESTRN: 1 anchoring prohibited, 3 fishing prohibited, 7 entry
+    /// prohibited, 9 dredging prohibited, 27 speed restricted. The sign for
+    /// each mix is the one of OpenCPN's `_RESCSP01` (s52cnsy.cpp).
+    #[test]
+    fn the_sign_says_the_heaviest_restriction_and_that_there_are_more() {
+        for (restrn, sign) in [
+            ("7", "ENTRES51"),
+            ("8,1", "ENTRES61"),
+            ("14,6", "ENTRES61"),
+            ("7,9", "ENTRES71"),
+            ("1", "RESTRN51"),
+            ("2,3", "ACHRES61"),
+            ("1,13", "ACHRES71"),
+            ("4", "FSHRES51"),
+            ("5,10", "FSHRES71"),
+            ("9", "INFARE51"),
+            ("27", "RSRDEF51"),
+        ] {
+            let mut attributes = Attributes::new();
+            attributes.insert("RESTRN", AttributeValue::String(restrn.into()));
+            let f = Feature {
+                type_code: 0,
+                object_class: ObjectClass::Light,
+                feature_type: FeatureType::Area,
+                attributes,
+                area_geometry: None,
+                point_geometry: None,
+                line_geometry: None,
+                multipoint_geometry: None,
+            };
+            let drawn = restrn01_instructions(&f);
+            assert!(
+                matches!(&drawn[..], [RenderInstruction::Symbol { name, rotation: None }] if name == sign),
+                "RESTRN {restrn}: {drawn:?}"
+            );
+        }
+    }
 }

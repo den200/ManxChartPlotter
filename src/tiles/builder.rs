@@ -60,7 +60,8 @@ type LcPolylines = HashMap<LineBatchKey, Vec<(Vec<[f32; 2]>, f32)>>;
 
 /// Check if a feature should be rendered at the given view scale.
 ///
-/// Uses SCAMIN/SCAMAX attributes from S-57 to filter features.
+/// Uses the S-57 attribute SCAMIN to filter features. SCAMAX is not used, as
+/// in OpenCPN: nothing charted disappears by zooming in.
 /// Returns a scale factor (0.0 to 1.0) for soft-SCAMIN scaling.
 /// If `bypass_scamin` is true, SCAMIN check is skipped (for DISPLAYBASE/GROUP1 features).
 /// If `is_point_symbol` is true, applies soft SCAMIN (gradual fade up to 2x scamin).
@@ -73,13 +74,6 @@ pub fn should_render_at_scale_ex(
     is_point_symbol: bool,
     chart_native_scale: Option<u32>,
 ) -> f32 {
-    // SCAMAX check (always binary cut-off)
-    if let Some(scamax) = feature.scamax() {
-        if view_scale < scamax {
-            return 0.0;
-        }
-    }
-
     if bypass_scamin {
         return 1.0;
     }
@@ -2752,10 +2746,19 @@ impl<'a> TileBuilder<'a> {
                     u32,
                     Vec<(u8, LineStyleKey, Option<(String, String)>)>,
                 )> = if let Some(engine) = self.s52_engine {
-                    let ctx = if feature.type_code == 43 {
-                        &safety_ctx
-                    } else {
-                        crate::s52::CsContext::EMPTY
+                    let danger_ctx;
+                    let ctx = match feature.type_code {
+                        43 => &safety_ctx,
+                        86 | 159 => {
+                            danger_ctx = crate::s52::DepthAreaIndex::around(
+                                feature,
+                                &chart.features,
+                                chart.header.ref_lat,
+                                chart.header.ref_lon,
+                            );
+                            &danger_ctx
+                        }
+                        _ => crate::s52::CsContext::EMPTY,
                     };
                     let resolved = match engine.resolve_feature_ctx(feature, GeometryType::Line, ctx) {
                         Some(r) => r,
@@ -3114,7 +3117,7 @@ impl<'a> TileBuilder<'a> {
         let mut stats = SymbolBuildStats::default();
 
         // Track last light position to avoid duplicate text at co-located lights
-        let mut last_light_pos: Option<(f64, f64)> = None;
+        let mut last_light: Option<((f64, f64), String)> = None;
 
         // The depth areas around this tile, for UDWHAZ03's "is this rock an
         // isolated danger?" — built only if the tile has a rock, wreck or
@@ -3323,34 +3326,11 @@ impl<'a> TileBuilder<'a> {
                     );
                 }
 
-                // Generate light description text (only for first light at each position).
-                // Sector lights carry unique directional information and must never be
-                // deduped against a nearby all-round light — otherwise the sector arc is
-                // drawn but the "Fl 3s 4m 3Nm" label silently disappears.
                 let pos = (mx, my);
-                let dedupe_radius_m = 15.0_f64;
-                let is_first_at_pos = if light_sector.is_some() {
-                    true
-                } else {
-                    match last_light_pos {
-                        Some(last) => {
-                            let dx = last.0 - pos.0;
-                            let dy = last.1 - pos.1;
-                            (dx * dx + dy * dy) > dedupe_radius_m * dedupe_radius_m
-                        }
-                        None => true,
-                    }
-                };
-
-                if is_first_at_pos {
-                    let desc = litdsn01(feature);
-                    log::trace!(
-                        "litdsn01 result for light at ({:.1},{:.1}): {:?}",
-                        mx,
-                        my,
-                        desc
-                    );
-                    if let Some(desc) = desc {
+                let desc = litdsn01(feature);
+                {
+                    let line = desc.as_deref().and_then(|d| light_label_line(last_light.as_ref(), pos, d));
+                    if let Some((desc, line)) = desc.clone().zip(line) {
                         // Collect light description as candidate (deferred layout)
 	                        let color = self
 	                            .s52_engine
@@ -3371,7 +3351,7 @@ impl<'a> TileBuilder<'a> {
                                 hjust: HJust::Left,
                                 vjust: VJust::Center,
                                 xoffs: 1,
-                                yoffs: 0,
+                                yoffs: line,
                                 disp_prio: sym_priority,
                                 dis: 24,
                             });
@@ -3406,7 +3386,7 @@ impl<'a> TileBuilder<'a> {
                         label_candidates.len()
                     );
                 }
-                last_light_pos = Some(pos);
+                last_light = Some((pos, desc.unwrap_or_default()));
             } else {
                 // Collect text label candidates from TX/TE instructions (deferred layout)
                 for instr in &resolved.instructions {
@@ -4216,6 +4196,19 @@ fn format_s52_text(fmt: &str, value: f64) -> String {
     format!("{before}{number:0>width$}{after}")
 }
 
+/// Where a light's description goes: on the light's own line, on the line
+/// below when another light at the same place has just been described, or
+/// nowhere when that one reads the same (s52cnsy.cpp, LIGHTS06 `l06_end`).
+fn light_label_line(last: Option<&((f64, f64), String)>, pos: (f64, f64), desc: &str) -> Option<i32> {
+    const SAME_PLACE_M: f64 = 15.0;
+    match last {
+        Some((at, _)) if (at.0 - pos.0).hypot(at.1 - pos.1) > SAME_PLACE_M => Some(0),
+        Some((_, text)) if text == desc => None,
+        Some(_) => Some(1),
+        None => Some(0),
+    }
+}
+
 /// A sector light's figure: the outlined, coloured arc and the two dashed
 /// legs, as screen-sized instances centred on the light (metres from the tile
 /// centre).
@@ -4713,6 +4706,17 @@ mod tests {
         assert!(((p[1] as f32) as f64 - p[1]).abs() > 0.01, "global f32 was expected to be coarse here");
     }
 
+    /// Two lights on one post: OpenCPN writes both when they differ, the
+    /// second below the first, and one of them when they are the same.
+    #[test]
+    fn a_second_light_on_the_same_post_is_described_too() {
+        let last = ((1000.0, 2000.0), "Fl R 4s".to_string());
+        assert_eq!(light_label_line(None, last.0, "Fl R 4s"), Some(0));
+        assert_eq!(light_label_line(Some(&last), last.0, "Q W 1s"), Some(1));
+        assert_eq!(light_label_line(Some(&last), last.0, "Fl R 4s"), None);
+        assert_eq!(light_label_line(Some(&last), (1100.0, 2000.0), "Fl R 4s"), Some(0));
+    }
+
     fn sector(sectr1: f64, sectr2: f64) -> crate::s52::LightSectorInfo {
         crate::s52::LightSectorInfo {
             sectr1,
@@ -4837,7 +4841,60 @@ mod tests {
         assert!(!packet.is_empty());
     }
 
-    // test_scamin_and_scamax_combined: removed (missing make_feature_with_scamin helper)
+    /// s52plib.cpp `ObjectRenderCheckCat` drops an object only when
+    /// `chart_scale > Scamin`, so at exactly SCAMIN it still shows; one of
+    /// DISPLAYBASE or Group 1 ignores it. A point symbol shrinks to half size
+    /// up to twice its SCAMIN instead of vanishing at once.
+    #[test]
+    fn scamin_bounds_the_scales_an_object_shows_at() {
+        let with = |name: &'static str| {
+            let mut f = Feature {
+                type_code: 116,
+                object_class: ObjectClass::Other,
+                feature_type: FeatureType::Line,
+                attributes: crate::senc::Attributes::new(),
+                area_geometry: None,
+                point_geometry: None,
+                line_geometry: None,
+                multipoint_geometry: None,
+            };
+            f.attributes.insert(name, crate::senc::AttributeValue::Integer(20_000));
+            f
+        };
+        let scamin = with("SCAMIN");
+        let shown = |scale, bypass, point| should_render_at_scale_ex(&scamin, scale, bypass, point, None);
+        assert_eq!(shown(19_999.0, false, false), 1.0);
+        assert_eq!(shown(20_000.0, false, false), 1.0);
+        assert_eq!(shown(20_001.0, false, false), 0.0);
+        assert_eq!(shown(1.0e6, true, false), 1.0);
+        assert_eq!(shown(30_000.0, false, true), 0.75);
+        assert_eq!(shown(40_000.0, false, true), 0.5);
+        assert_eq!(shown(40_001.0, false, true), 0.0);
+        // SCAMAX hides nothing, however far in.
+        assert_eq!(should_render_at_scale_ex(&with("SCAMAX"), 1_000.0, false, false, None), 1.0);
+    }
+
+    /// SUPER_SCAMIN: four times the cell's scale for what has no SCAMIN,
+    /// never for what the water and land are drawn with (s52plib.cpp).
+    #[test]
+    fn super_scamin_spares_the_water_itself() {
+        let bare = |code, class| Feature {
+            type_code: code,
+            object_class: class,
+            feature_type: FeatureType::Area,
+            attributes: crate::senc::Attributes::new(),
+            area_geometry: None,
+            point_geometry: None,
+            line_geometry: None,
+            multipoint_geometry: None,
+        };
+        let shown = |f: &Feature, scale| should_render_at_scale_ex(f, scale, false, false, Some(4_000)) > 0.0;
+        let building = bare(12, ObjectClass::Other);
+        assert!(shown(&building, 16_000.0) && !shown(&building, 16_001.0));
+        assert!(shown(&bare(46, ObjectClass::DredgedArea), 1.0e6));
+        assert!(shown(&bare(42, ObjectClass::DepthArea), 1.0e6));
+    }
+
 
     // LC symbol lookup tests
 

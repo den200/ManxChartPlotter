@@ -240,10 +240,6 @@ pub struct LineStyleSymbol {
 }
 
 impl LineStyleSymbol {
-    /// Get the repeat distance for this pattern (width in S-52 units)
-    pub fn repeat_distance(&self) -> u32 {
-        self.width
-    }
 
     /// Convert S-52 units to pixels at a given pixels-per-mm scale
     /// S-52 units are 0.01mm each
@@ -254,23 +250,6 @@ impl LineStyleSymbol {
     /// Convert S-52 units to pixels at a given pixels-per-mm scale
     pub fn height_pixels(&self, ppmm: f32) -> f32 {
         (self.height as f32) * 0.01 * ppmm
-    }
-
-    /// Get advance distance in meters for stamping along polylines.
-    ///
-    /// The advance is the pattern tile width converted from S-52 units (0.01mm)
-    /// to a physical distance at a given screen DPI and zoom level.
-    ///
-    /// For chart rendering, we want symbols to appear at a consistent screen size,
-    /// so we compute: advance_meters = width_px / px_per_meter
-    pub fn advance_meters(&self, ppmm: f32, px_per_meter: f32) -> f32 {
-        let width_px = self.width_pixels(ppmm);
-        if px_per_meter > 0.0 {
-            width_px / px_per_meter
-        } else {
-            // Fallback: assume 1 pixel = 1 meter (very zoomed out)
-            width_px
-        }
     }
 
     /// Parse the HPGL commands into drawing primitives
@@ -285,11 +264,6 @@ impl LineStyleSymbol {
         primitives.normalized_segments(self.origin_x, self.origin_y, self.width, self.height)
     }
 
-    /// Get the symbol dimensions in pixels at a given ppmm scale.
-    /// Returns (width_px, height_px).
-    pub fn size_pixels(&self, ppmm: f32) -> (f32, f32) {
-        (self.width_pixels(ppmm), self.height_pixels(ppmm))
-    }
 }
 
 /// Table of all line-style symbols indexed by name
@@ -553,14 +527,12 @@ mod tests {
     }
 
     #[test]
-    fn test_repeat_distance() {
+    fn a_symbol_unit_is_a_hundredth_of_a_millimetre() {
         let table = table();
         let symbol = table.get("LOWACC21").unwrap();
-        assert_eq!(symbol.repeat_distance(), 130);
         // S-52 units are 0.01 mm: 130 units at 3.78 px/mm (96 DPI) is 4.914 px.
         assert!((symbol.width_pixels(3.78) - 4.914).abs() < 1e-4);
         assert!((symbol.height_pixels(3.78) - 2.9862).abs() < 1e-4);
-        assert_eq!(symbol.size_pixels(3.78), (symbol.width_pixels(3.78), symbol.height_pixels(3.78)));
     }
 
     // HPGL parsing tests
@@ -654,17 +626,6 @@ mod tests {
         );
         // A zero-size tile cannot be normalised.
         assert!(HpglPrimitives::parse("PU0,0;PD1,1;").normalized_segments(0, 0, 0, 10).is_empty());
-    }
-
-    #[test]
-    fn test_advance_meters() {
-        let table = table();
-        let symbol = table.get("LOWACC21").unwrap();
-        // 130 units = 1.30 mm = 4.914 px at 3.78 px/mm; at 10 px per metre
-        // the pattern repeats every 0.4914 m.
-        assert!((symbol.advance_meters(3.78, 10.0) - 0.4914).abs() < 1e-4);
-        // A degenerate scale falls back to pixels rather than dividing by 0.
-        assert!((symbol.advance_meters(3.78, 0.0) - 4.914).abs() < 1e-4);
     }
 
     #[test]

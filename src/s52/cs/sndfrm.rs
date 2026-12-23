@@ -398,21 +398,6 @@ fn convert_depth_units(
     (depth_value, safety_depth)
 }
 
-/// Get RGB color for sounding (Day Bright palette).
-///
-/// From OpenCPN chartsymbols.xml:
-/// - SNDG1: RGB(125, 137, 140) - gray for safe/deep
-/// - SNDG2: RGB(7, 7, 7) - black for shallow/danger
-pub fn sounding_color_rgb(is_shallow: bool) -> [f32; 4] {
-    if is_shallow {
-        // SNDG2 - black for danger
-        [0.027, 0.027, 0.027, 1.0]
-    } else {
-        // SNDG1 - gray for safe
-        [0.490, 0.537, 0.549, 1.0]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,12 +573,6 @@ mod tests {
     fn test_sounding_colors() {
         assert_eq!(sounding_color(true), "SNDG2"); // Shallow = black
         assert_eq!(sounding_color(false), "SNDG1"); // Deep = gray
-
-        let shallow_rgb = sounding_color_rgb(true);
-        assert!(shallow_rgb[0] < 0.1); // Black
-
-        let deep_rgb = sounding_color_rgb(false);
-        assert!(deep_rgb[0] > 0.4); // Gray
     }
 
     #[test]

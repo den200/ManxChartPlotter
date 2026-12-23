@@ -88,14 +88,6 @@ impl Projection {
         x - ((x - to) / round).round() * round
     }
 
-    /// Calculate scale factor at given latitude
-    ///
-    /// Mercator distorts distances away from the equator.
-    /// This returns how many meters on ground = 1 Mercator meter.
-    pub fn scale_at_lat(lat: f64) -> f64 {
-        lat.to_radians().cos()
-    }
-
     /// Convert screen pixels to Mercator meters given zoom level
     ///
     /// Zoom level follows OpenStreetMap convention:
@@ -225,10 +217,4 @@ mod tests {
         assert!((top - std::f64::consts::PI * EARTH_RADIUS).abs() < 1.0, "{top}");
     }
 
-    #[test]
-    fn scale_falls_with_the_cosine_of_latitude() {
-        assert!((Projection::scale_at_lat(0.0) - 1.0).abs() < 1e-12);
-        assert!((Projection::scale_at_lat(60.0) - 0.5).abs() < 1e-12);
-        assert!((Projection::scale_at_lat(-60.0) - 0.5).abs() < 1e-12);
-    }
 }

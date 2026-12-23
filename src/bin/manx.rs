@@ -815,7 +815,7 @@ fn dump_ir_mode(chart_path: &str, out_prefix: &str, limit: Option<usize>) {
                         .use_super_scamin
                         .then_some(chart.header.native_scale),
                 ) > 0.0;
-                let category_ok = engine.resolve_feature(feature, geom).is_some();
+                let category_ok = engine.resolve_feature_ctx(feature, geom, &ctx).is_some();
                 (scale_ok && category_ok, scale_ok, category_ok)
             });
 
@@ -843,7 +843,7 @@ fn dump_ir_mode(chart_path: &str, out_prefix: &str, limit: Option<usize>) {
 
             // Manx's resolution of the same feature
             let (entry, expanded) = engine.resolve_ir(feature, geom, &ctx);
-            let irec = match entry {
+            let mut irec = match entry {
                 Some(e) => {
                     let rules: Vec<String> = e
                         .instruction
@@ -876,6 +876,17 @@ fn dump_ir_mode(chart_path: &str, out_prefix: &str, limit: Option<usize>) {
                     })
                 }
             };
+            // What the tile builder draws beside a light's symbol, which OpenCPN
+            // puts in its instructions: the description and the sector arc.
+            if let Some(depth) = feature.attribute_float("VALSOU") {
+                irec["sounding"] = manx::s52::cs::sndfrm02(depth, feature, &engine.settings).symbols().into();
+            }
+            if acronym == "LIGHTS" {
+                irec["light_text"] = manx::s52::litdsn01(feature).into();
+                irec["light_arc"] = manx::s52::light_sector_info(feature)
+                    .map(|s| serde_json::json!([s.arc_color_token, s.sectr1, s.sectr2, s.arc_radius_mm, s.faint]))
+                    .into();
+            }
             writeln!(ir_out, "{}", irec).ok();
             total += 1;
         }

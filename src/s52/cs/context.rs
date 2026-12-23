@@ -250,14 +250,16 @@ fn feature_position(feature: &crate::senc::Feature) -> Option<[f64; 2]> {
         let (mx, my) = crate::tiles::latlon_to_mercator(pg.x, pg.y);
         return Some([mx, my]);
     }
-    if let Some(ag) = &feature.area_geometry {
-        let (mx, my) = crate::tiles::latlon_to_mercator(
-            (ag.extent.min_y + ag.extent.max_y) / 2.0,
-            (ag.extent.min_x + ag.extent.max_x) / 2.0,
-        );
-        return Some([mx, my]);
-    }
-    None
+    let extent = match (&feature.area_geometry, &feature.line_geometry) {
+        (Some(area), _) => &area.extent,
+        (None, Some(line)) => &line.extent,
+        (None, None) => return None,
+    };
+    let (mx, my) = crate::tiles::latlon_to_mercator(
+        (extent.min_y + extent.max_y) / 2.0,
+        (extent.min_x + extent.max_x) / 2.0,
+    );
+    Some([mx, my])
 }
 
 fn point_in_triangle(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {

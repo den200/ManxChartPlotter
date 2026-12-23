@@ -6,57 +6,10 @@
 //! OpenCPN reference: s52cnsy.cpp:3239-3500
 
 use crate::s52::instruction::{LinePattern, RenderInstruction};
+use super::obstrn::udwhaz03;
 use crate::s52::cs::CsContext;
 use crate::s52::MarinerSettings;
 use crate::senc::{Feature, FeatureType};
-
-/// Symbol result from WRECKS02 procedure
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WrecksSymbol {
-    /// Non-dangerous wreck
-    Wrecks01,
-    /// Dangerous wreck (covers, drying)
-    Wrecks04,
-    /// Mast showing
-    Wrecks05,
-    /// Wreck with QUASOU=7 (least depth unknown)
-    Wrecks07,
-    /// Isolated danger wreck
-    Isodgr51,
-    /// Danger symbol for a sounded wreck shallower than the safety contour
-    Danger51,
-    /// Danger symbol for a sounded wreck at or beyond the safety contour
-    Danger52,
-    /// Foul ground symbol
-    Foulgnd1,
-}
-
-impl WrecksSymbol {
-    pub fn symbol_name(&self) -> &'static str {
-        match self {
-            Self::Wrecks01 => "WRECKS01",
-            Self::Wrecks04 => "WRECKS04",
-            Self::Wrecks05 => "WRECKS05",
-            Self::Wrecks07 => "WRECKS07",
-            Self::Isodgr51 => "ISODGR51",
-            Self::Danger51 => "DANGER51",
-            Self::Danger52 => "DANGER52",
-            Self::Foulgnd1 => "FOULGND1",
-        }
-    }
-}
-
-/// Result from WRECKS02 procedure
-pub struct Wrecks02Result {
-    /// Primary symbol to display
-    pub symbol: WrecksSymbol,
-    /// Whether to show sounding value alongside symbol
-    pub show_sounding: bool,
-    /// Whether this is an isolated danger (should be DISPLAYBASE priority)
-    pub is_isolated_danger: bool,
-    /// Depth value for sounding display (if show_sounding is true)
-    pub depth_value: Option<f64>,
-}
 
 /// Parse QUASOU attribute (comma-separated list)
 fn parse_quasou(quasou_attr: Option<&str>) -> Vec<u8> {
@@ -69,178 +22,36 @@ fn parse_quasou(quasou_attr: Option<&str>) -> Vec<u8> {
     }
 }
 
-/// Check if feature is within safety contour (simplified UDWHAZ03 check)
-/// UDWHAZ03, shared with OBSTRN04 — see the note in `obstrn.rs`. A wreck is an
-/// isolated danger only when it is shallow *and* the water around it is deep
-/// enough that a mariner would otherwise pass over it safely.
-fn is_isolated_danger(
-    depth_value: Option<f64>,
-    expsou: i32,
-    settings: &MarinerSettings,
-    ctx: &CsContext,
-) -> bool {
-    let safety = crate::s52::settings::metres(settings.safety_contour);
-    match depth_value {
-        None => expsou != 1,
-        Some(depth) => {
-            if expsou != 1 && depth > safety {
-                return false;
-            }
-            ctx.indicates_danger(safety, expsou)
-        }
-    }
+/// QUASOU 7: least depth unknown, safe clearance at the value shown.
+fn least_depth_unknown(feature: &Feature) -> bool {
+    parse_quasou(feature.attribute_str("QUASOU")).contains(&7)
 }
 
-/// WRECKS02 - Wreck symbol selection
-///
-/// Matches OpenCPN logic for selecting wreck symbols based on:
-/// - VALSOU: Sounding depth value
-/// - WATLEV: Water level (1=always dry, 2=always submerged, 3=covers/uncovers, 4=awash, 5=subject to inundation)
-/// - CATWRK: Category of wreck (1=non-dangerous, 2=dangerous, 4=shows hull, 5=shows mast)
-/// - QUASOU: Quality of sounding (7 = least depth unknown)
-/// - EXPSOU: Exposition of sounding
-pub fn wrecks02(
-    feature: &Feature,
-    settings: &MarinerSettings,
-    ctx: &CsContext,
-) -> Wrecks02Result {
-    let valsou = feature.attribute_float("VALSOU");
-    let watlev = feature.attribute_int("WATLEV").unwrap_or(0);
-    let catwrk = feature.attribute_int("CATWRK").unwrap_or(0);
-    let _expsou = feature.attribute_int("EXPSOU").unwrap_or(0);
-    let quasou = parse_quasou(feature.attribute_str("QUASOU"));
-
-    // Check for QUASOU=7 (least depth unknown, safe clearance at value shown)
-    let has_quasou_7 = quasou.contains(&7);
-
-    // Depth used for the danger assessment. s52cnsy.cpp WRECKS02 prefers
-    // VALSOU, then infers from CATWRK — a wreck recorded as "non-dangerous"
-    // stands in for 20 m of clearance — and only falls back to WATLEV when the
-    // category is absent. Deriving from WATLEV alone made every covering wreck
-    // look 1 cm deep, and therefore an isolated danger.
-    let depth_value = if let Some(v) = valsou {
-        Some(v)
-    } else if catwrk != 0 {
-        Some(match catwrk {
-            1 => 20.0,       // non-dangerous
-            2 => 0.0,        // dangerous
-            4 | 5 => -15.0,  // hull / mast showing
-            _ => -15.0,
-        })
-    } else {
-        match watlev {
-            3 => Some(0.01), // covers and uncovers
-            5 => Some(0.0),  // subject to inundation
-            _ => Some(-15.0),
-        }
-    };
-
-    // Check for isolated danger (UDWHAZ03) - skip if QUASOU=7
-    let expsou = feature.attribute_int("EXPSOU").unwrap_or(0);
-    if !has_quasou_7 && is_isolated_danger(depth_value, expsou, settings, ctx) {
-        // Only show isolated danger symbol if not always dry
-        if watlev != 1 && watlev != 2 {
-            return Wrecks02Result {
-                symbol: WrecksSymbol::Isodgr51,
-                show_sounding: false,
-                is_isolated_danger: true,
-                depth_value,
-            };
-        }
-    }
-
-    // QUASOU=7 gets special symbol
-    if has_quasou_7 {
-        return Wrecks02Result {
-            symbol: WrecksSymbol::Wrecks07,
-            show_sounding: valsou.is_some(),
-            is_isolated_danger: false,
-            depth_value,
-        };
-    }
-
-    // Handle point features
-    if feature.feature_type == FeatureType::Point {
-        return wrecks02_point(valsou, watlev, catwrk, depth_value);
-    }
-
-    // Handle area features (similar logic to point)
-    wrecks02_area(valsou, watlev, catwrk, depth_value)
+/// Does UDWHAZ03 stand by this wreck? Not asked for QUASOU 7, where the
+/// sounding is a clearance and not a least depth.
+pub(super) fn wrecks02_danger(feature: &Feature, settings: &MarinerSettings, ctx: &CsContext) -> bool {
+    !least_depth_unknown(feature) && udwhaz03(danger_depth(feature), feature, settings, ctx)
 }
 
-fn wrecks02_point(
-    valsou: Option<f64>,
-    watlev: i32,
-    catwrk: i32,
-    depth_value: Option<f64>,
-) -> Wrecks02Result {
-    let mut show_sounding = false;
-
-    let symbol = if let Some(v) = valsou {
-        show_sounding = true;
-
-        if v <= 20.0 {
-            // Select symbol based on WATLEV and CATWRK
-            match watlev {
-                1 | 2 => WrecksSymbol::Wrecks01, // Always dry/above water
-                3 => WrecksSymbol::Wrecks04,     // Covers and uncovers - dangerous
-                4 | 5 => {
-                    // Awash or submerged
-                    if catwrk == 5 {
-                        WrecksSymbol::Wrecks05 // Shows mast
-                    } else {
-                        WrecksSymbol::Wrecks04 // Dangerous
-                    }
-                }
-                _ => {
-                    // Default selection based on CATWRK
-                    match catwrk {
-                        1 => WrecksSymbol::Wrecks01, // Non-dangerous
-                        2 => WrecksSymbol::Wrecks04, // Dangerous
-                        4 => WrecksSymbol::Wrecks04, // Shows hull
-                        5 => WrecksSymbol::Wrecks05, // Shows mast
-                        _ => WrecksSymbol::Wrecks05, // Default: mast showing
-                    }
-                }
-            }
-        } else {
-            // Deep wreck (> 20m) - non-dangerous
-            WrecksSymbol::Wrecks01
-        }
-    } else {
-        // No VALSOU - use CATWRK and WATLEV
-        match catwrk {
-            1 => WrecksSymbol::Wrecks01, // Non-dangerous
-            2 => WrecksSymbol::Wrecks04, // Dangerous
-            4 => WrecksSymbol::Wrecks04, // Shows hull
-            5 => WrecksSymbol::Wrecks05, // Shows mast
-            _ => {
-                // Default based on WATLEV
-                match watlev {
-                    1 | 2 => WrecksSymbol::Wrecks01,
-                    3 => WrecksSymbol::Wrecks04,
-                    _ => WrecksSymbol::Wrecks05, // Default
-                }
-            }
-        }
-    };
-
-    Wrecks02Result {
-        symbol,
-        show_sounding,
-        is_isolated_danger: false,
-        depth_value,
+/// Depth used for the danger assessment. s52cnsy.cpp WRECKS02 prefers
+/// VALSOU, then infers from CATWRK — a wreck recorded as "non-dangerous"
+/// stands in for 20 m of clearance — and only falls back to WATLEV when the
+/// category is absent. Deriving from WATLEV alone made every covering wreck
+/// look 1 cm deep, and therefore an isolated danger. `None`: unknown.
+fn danger_depth(feature: &Feature) -> Option<f64> {
+    if let Some(v) = feature.attribute_float("VALSOU") {
+        return Some(v);
     }
-}
-
-fn wrecks02_area(
-    valsou: Option<f64>,
-    watlev: i32,
-    catwrk: i32,
-    depth_value: Option<f64>,
-) -> Wrecks02Result {
-    // Area wrecks use similar logic to points
-    wrecks02_point(valsou, watlev, catwrk, depth_value)
+    match (feature.attribute_int("CATWRK"), feature.attribute_int("WATLEV")) {
+        (Some(1), _) => Some(20.0),        // non-dangerous
+        (Some(2), _) => Some(0.0),         // dangerous
+        (Some(4) | Some(5), _) => Some(-15.0), // hull / mast showing
+        (Some(_), _) => None,              // distributed remains
+        (None, Some(3)) => Some(0.01),     // covers and uncovers
+        (None, Some(5)) => Some(0.0),      // subject to inundation
+        (None, None | Some(1 | 2 | 4 | 6)) => Some(-15.0),
+        (None, Some(_)) => None,
+    }
 }
 
 /// Generate render instructions for WRECKS02.
@@ -257,11 +68,11 @@ pub fn wrecks02_instructions(
     settings: &MarinerSettings,
     ctx: &CsContext,
 ) -> Vec<RenderInstruction> {
-    let result = wrecks02(feature, settings, ctx);
     let valsou = feature.attribute_float("VALSOU");
     let watlev = feature.attribute_int("WATLEV");
     let catwrk = feature.attribute_int("CATWRK");
-    let quasou = parse_quasou(feature.attribute_str("QUASOU"));
+    // UDWHAZ03 has no symbol for what stands dry (WATLEV 1 or 2).
+    let isolated = wrecks02_danger(feature, settings, ctx) && !matches!(watlev, Some(1) | Some(2));
     let safety = crate::s52::settings::metres(settings.safety_contour);
     let mut out = Vec::new();
 
@@ -272,7 +83,7 @@ pub fn wrecks02_instructions(
             out.push(RenderInstruction::LineComplex {
                 name: "LOWACC41".to_string(),
             });
-        } else if result.is_isolated_danger {
+        } else if isolated {
             out.push(line(LinePattern::Dotted, "CHBLK"));
         } else if let Some(v) = valsou {
             out.push(line(
@@ -293,11 +104,8 @@ pub fn wrecks02_instructions(
 
         match valsou {
             Some(v) => {
-                if result.is_isolated_danger {
-                    out.push(RenderInstruction::Symbol {
-                        name: WrecksSymbol::Isodgr51.symbol_name().to_string(),
-                        rotation: None,
-                    });
+                if isolated {
+                    out.push(symbol("ISODGR51"));
                 }
                 if v <= 20.0 {
                     out.push(sounding_text(v));
@@ -313,11 +121,8 @@ pub fn wrecks02_instructions(
                     .to_string(),
                     transparency: None,
                 });
-                if result.is_isolated_danger {
-                    out.push(RenderInstruction::Symbol {
-                        name: WrecksSymbol::Isodgr51.symbol_name().to_string(),
-                        rotation: None,
-                    });
+                if isolated {
+                    out.push(symbol("ISODGR51"));
                 }
             }
         }
@@ -325,26 +130,14 @@ pub fn wrecks02_instructions(
     }
 
     // Continuation A (point)
-    if result.is_isolated_danger {
-        out.push(RenderInstruction::Symbol {
-            name: WrecksSymbol::Isodgr51.symbol_name().to_string(),
-            rotation: None,
-        });
+    if isolated {
+        out.push(symbol("ISODGR51"));
         return out;
     }
 
     match valsou {
         Some(v) => {
-            out.push(RenderInstruction::Symbol {
-                name: if v < safety {
-                    WrecksSymbol::Danger51
-                } else {
-                    WrecksSymbol::Danger52
-                }
-                .symbol_name()
-                .to_string(),
-                rotation: None,
-            });
+            out.push(symbol(if v < safety { "DANGER51" } else { "DANGER52" }));
             out.push(RenderInstruction::Text {
                 attribute: "'Wk'".to_string(),
                 format: None,
@@ -361,11 +154,8 @@ pub fn wrecks02_instructions(
                 space: 2,
                 dis: 21,
             });
-            if quasou.contains(&7) {
-                out.push(RenderInstruction::Symbol {
-                    name: WrecksSymbol::Wrecks07.symbol_name().to_string(),
-                    rotation: None,
-                });
+            if least_depth_unknown(feature) {
+                out.push(symbol("WRECKS07"));
             }
             out.push(sounding_text(v));
         }
@@ -374,21 +164,25 @@ pub fn wrecks02_instructions(
             // present — s52cnsy.cpp leaves the symbol empty otherwise.
             if let (Some(cw), Some(wl)) = (catwrk, watlev) {
                 let sym = match (cw, wl) {
-                    (1, 3) => WrecksSymbol::Wrecks04,
-                    (2, 3) => WrecksSymbol::Wrecks05,
-                    (4, _) | (5, _) => WrecksSymbol::Wrecks01,
-                    (_, 1) | (_, 2) | (_, 4) | (_, 5) => WrecksSymbol::Wrecks01,
-                    _ => WrecksSymbol::Wrecks05,
+                    (1, 3) => "WRECKS04",
+                    (2, 3) => "WRECKS05",
+                    (4, _) | (5, _) => "WRECKS01",
+                    (_, 1) | (_, 2) | (_, 4) | (_, 5) => "WRECKS01",
+                    _ => "WRECKS05",
                 };
-                out.push(RenderInstruction::Symbol {
-                    name: sym.symbol_name().to_string(),
-                    rotation: None,
-                });
+                out.push(symbol(sym));
             }
         }
     }
 
     out
+}
+
+fn symbol(name: &str) -> RenderInstruction {
+    RenderInstruction::Symbol {
+        name: name.to_string(),
+        rotation: None,
+    }
 }
 
 fn line(pattern: LinePattern, color: &str) -> RenderInstruction {
@@ -418,11 +212,6 @@ fn sounding_text(depth: f64) -> RenderInstruction {
         space: 2,
         dis: 11,
     }
-}
-
-/// Get the symbol name for a wreck feature
-pub fn wrecks02_symbol(feature: &Feature, settings: &MarinerSettings) -> &'static str {
-    wrecks02(feature, settings, CsContext::EMPTY).symbol.symbol_name()
 }
 
 #[cfg(test)]
@@ -497,9 +286,6 @@ mod tests {
             line_drval2: vec![],
             ..Default::default()
         };
-        let result = wrecks02(&feature, &settings, &ctx);
-        assert_eq!(result.symbol, WrecksSymbol::Isodgr51);
-        assert!(result.is_isolated_danger);
         // A point isolated danger is ISODGR51 alone.
         assert_eq!(s52(&wrecks02_instructions(&feature, &settings, &ctx)), ["SY(ISODGR51)"]);
     }
@@ -551,8 +337,6 @@ mod tests {
             AttributeValue::String("7".to_string()),
         );
         let settings = test_contours();
-        let result = wrecks02(&feature, &settings, &deep_water());
-        assert!(!result.is_isolated_danger);
         assert_eq!(
             s52(&wrecks02_instructions(&feature, &settings, &deep_water())),
             [
@@ -572,7 +356,7 @@ mod tests {
     fn non_dangerous_wreck_counts_as_twenty_metres() {
         let wreck = make_wreck(None, Some(3), Some(1));
         let settings = test_contours();
-        assert!(!wrecks02(&wreck, &settings, &deep_water()).is_isolated_danger);
+        assert!(!wrecks02_danger(&wreck, &settings, &deep_water()));
 
         let deep_settings = MarinerSettings {
             safety_contour: 25.0,
@@ -583,11 +367,23 @@ mod tests {
             line_drval2: vec![],
             ..Default::default()
         };
-        assert!(wrecks02(&wreck, &deep_settings, &deeper).is_isolated_danger);
+        assert!(wrecks02_danger(&wreck, &deep_settings, &deeper));
 
         // A dangerous wreck (CATWRK 2) counts as 0 m: isolated in deep water.
         let dangerous = make_wreck(None, Some(3), Some(2));
-        assert!(wrecks02(&dangerous, &settings, &deep_water()).is_isolated_danger);
+        assert!(wrecks02_danger(&dangerous, &settings, &deep_water()));
+    }
+
+    /// "Distributed remains" (CATWRK 3) leaves the depth unknown to
+    /// s52cnsy.cpp, and an unknown depth is a danger in any water.
+    #[test]
+    fn distributed_remains_are_a_danger_anywhere() {
+        let mut wreck = make_wreck(None, Some(3), Some(3));
+        let draw = |f: &Feature, ctx: &CsContext| s52(&wrecks02_instructions(f, &test_contours(), ctx));
+        assert_eq!(draw(&wreck, &deep_water()), ["SY(ISODGR51)"]);
+        assert_eq!(draw(&wreck, CsContext::EMPTY), ["SY(ISODGR51)"]);
+        wreck.attributes.insert("EXPSOU", AttributeValue::Integer(1));
+        assert_eq!(draw(&wreck, &deep_water()), ["SY(WRECKS05)"]);
     }
 
     /// Continuation A without VALSOU: the pictorial symbol needs both CATWRK
