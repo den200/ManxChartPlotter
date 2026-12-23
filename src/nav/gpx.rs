@@ -73,9 +73,13 @@ pub fn parse(text: &str) -> Result<GpxDocument, GpxError> {
     let mut reader = Reader::from_str(text);
     reader.trim_text(true);
     let mut doc = GpxDocument::default();
+    // Read to its closing tag. A file of zeros, or one cut short, is not an
+    // empty document: what it held would be gone without a word.
+    let mut whole = false;
 
     loop {
         match reader.read_event() {
+            Ok(Event::End(e)) if e.name().as_ref() == b"gpx" => whole = true,
             Ok(Event::Start(e)) => match e.name().as_ref() {
                 b"gpx" => {
                     for attr in e.attributes().flatten() {
@@ -104,6 +108,7 @@ pub fn parse(text: &str) -> Result<GpxDocument, GpxError> {
             },
             // Self-closing points are legal GPX: all position, no children.
             Ok(Event::Empty(e)) => match e.name().as_ref() {
+                b"gpx" => whole = true,
                 b"wpt" => {
                     let wp = point_from_attrs(&e, "wpt")?;
                     doc.loose.push(wp.id);
@@ -117,6 +122,9 @@ pub fn parse(text: &str) -> Result<GpxDocument, GpxError> {
             Err(e) => return Err(GpxError::Xml(e.to_string())),
             _ => {}
         }
+    }
+    if !whole {
+        return Err(GpxError::Malformed("it is not a GPX file, or part of it is missing".into()));
     }
     Ok(doc)
 }

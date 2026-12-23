@@ -1019,6 +1019,29 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&bad).unwrap(), "<gpx><rte><rtept></rte>");
     }
 
+    /// A route's own file, damaged: the same route brought in again goes
+    /// beside it, not over it.
+    #[test]
+    fn an_unreadable_route_file_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let gpx = out.path().join("copy.gpx");
+        let (mut store, _) = RouteStore::open(dir.path()).unwrap();
+        let route = kattegat_route(&mut store);
+        let (id, name) = (route.id, route.name.clone());
+        store.upsert_route(route).unwrap();
+        store.export_route(id, &gpx).unwrap();
+        let file = store.routes[0].path.clone();
+        std::fs::write(&file, "half a fi").unwrap();
+
+        let (mut store, problems) = RouteStore::open(dir.path()).unwrap();
+        assert_eq!(problems.len(), 1);
+        store.import(&gpx).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "half a fi");
+        let (store, _) = RouteStore::open(dir.path()).unwrap();
+        assert_eq!(store.routes().map(|r| r.name.as_str()).collect::<Vec<_>>(), [name]);
+    }
+
     #[test]
     fn slugs_are_tame() {
         assert_eq!(slug("Grenaa – Anholt"), "grenaa-anholt");
