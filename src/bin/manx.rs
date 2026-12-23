@@ -329,7 +329,7 @@ fn main() {
         // iOS moves an app's folders with every install, so a remembered
         // path is worth nothing there.
         None if cfg!(target_os = "ios") => first_run_folder(),
-        None => match RenderState::remembered_chart_folder() {
+        None => match manx::core::Core::remembered_chart_folder() {
             Some(dir) => {
                 println!("Opening the remembered chart folder: {}", dir.display());
                 ChartSource::Directory(dir)
@@ -414,7 +414,7 @@ pub fn android_start(android: winit::platform::android::activity::AndroidApp) {
         env::set_var("OEXSERVERD_BIN", dir.join("liboexserverd.so"));
     }
 
-    let source = match RenderState::remembered_chart_folder() {
+    let source = match manx::core::Core::remembered_chart_folder() {
         Some(dir) => ChartSource::Directory(dir),
         None => first_run_folder(),
     };
@@ -2076,7 +2076,7 @@ fn finger_angle([a, b]: [PhysicalPosition<f64>; 2]) -> f32 {
 /// on the boat while the chart is following her — zooming anywhere else
 /// would be undone by the next position report.
 fn zoom_anchor(state: &RenderState, pointer: PhysicalPosition<f64>) -> (f32, f32) {
-    if state.follow_on() {
+    if state.core.follow_on() {
         (state.camera.viewport_width * 0.5, state.camera.viewport_height * 0.5)
     } else {
         (pointer.x as f32, pointer.y as f32)
@@ -2144,7 +2144,7 @@ impl App {
                     Arc::clone(&self.keys),
                     CachedDecryptor::open("license"),
                 );
-                state.start_chart_folder_load(dir, false);
+                state.core.start_chart_folder_load(dir, false);
             }
             return;
         }
@@ -2188,10 +2188,10 @@ impl App {
         if let Some(ref mut state) = self.state {
             // A downloaded set is unpacked beside the ones already here, so
             // the catalogue picks it up the same way.
-            state.set_chart_root(dir.clone());
+            state.core.set_chart_root(dir.clone());
             state.load_catalog(catalog, Arc::clone(&self.keys), decryptor);
             if let Some(why) = failed {
-                state.chart_folder_failed(&dir, &why);
+                state.core.chart_folder_failed(&dir, &why);
             }
         }
     }
@@ -2323,10 +2323,10 @@ impl ApplicationHandler for App {
                     if self.frame_count >= warmup
                         && size_ready
                         && state.pending_tiles_empty()
-                        && !state.routing_busy()
+                        && !state.core.routing_busy()
                     {
                         // No picture of o-charts is written to disk.
-                        if state.licensed_charts_loaded() {
+                        if state.core.licensed_charts_loaded() {
                             eprintln!("MANX_SHOT: {}", manx::shop::eula::NO_COPIES);
                             std::process::exit(2);
                         }
@@ -2387,7 +2387,7 @@ impl ApplicationHandler for App {
         }
 
         if self.suspended {
-            if let Some(state) = self.state.as_mut().filter(|s| s.watch_active() || s.signalk_live()) {
+            if let Some(state) = self.state.as_mut().filter(|s| s.core.watch_active() || s.core.signalk_live()) {
                 state.keep_watch();
                 let next = std::time::Instant::now() + std::time::Duration::from_millis(500);
                 event_loop.set_control_flow(ControlFlow::WaitUntil(next));
@@ -2410,17 +2410,17 @@ impl ApplicationHandler for App {
                     std::time::Instant::now() + std::time::Duration::from_millis(16),
                 ));
                 state.window().request_redraw();
-            } else if let Some(period_ms) = if state.routing_busy() {
+            } else if let Some(period_ms) = if state.core.routing_busy() {
                 // A worker's answer is drained during a frame, and nothing
                 // else would ask for one: a fetched route or a finished plan
                 // would otherwise sit in its channel until the user happened
                 // to touch the screen. Slow poll — these take seconds.
                 Some(150)
-            } else if state.watch_active() {
+            } else if state.core.watch_active() {
                 // An alarm, a man overboard or an anchor watch keeps time
                 // on its own: twice a second, data or no data.
                 Some(500)
-            } else if state.signalk_live() {
+            } else if state.core.signalk_live() {
                 // Live data arrives on its own schedule, not the user's.
                 // Four frames a second is enough for a plotter and cheap.
                 Some(250)
@@ -2535,7 +2535,7 @@ impl ApplicationHandler for App {
                 self.panning = false;
                 self.gesture_on_ui = false;
                 if std::mem::take(&mut self.waypoint_in_hand) {
-                    state.route_drag_end();
+                    state.core.route_drag_end();
                 }
             }
             WindowEvent::Touch(Touch { id, phase: TouchPhase::Ended | TouchPhase::Cancelled, .. })
@@ -2656,7 +2656,7 @@ impl ApplicationHandler for App {
                         true
                     }
                     Key::Character("h" | "H") => {
-                        state.set_chart_up(state.chart_up().next());
+                        state.set_chart_up(state.core.chart_up().next());
                         true
                     }
                     Key::Named(NamedKey::Escape) => state.escape(),
@@ -2694,7 +2694,7 @@ impl ApplicationHandler for App {
                         // never moved, the press was a tap on it, and falls
                         // through to be one.
                         if std::mem::take(&mut self.waypoint_in_hand) {
-                            state.route_drag_end();
+                            state.core.route_drag_end();
                             state.mark_dirty();
                         }
                         // A click identifies what is under it; a drag pans. The
@@ -2809,7 +2809,7 @@ impl ApplicationHandler for App {
                             // A second finger makes it a pinch: whatever
                             // waypoint was in hand is put down where it is.
                             if std::mem::take(&mut self.waypoint_in_hand) {
-                                state.route_drag_end();
+                                state.core.route_drag_end();
                             }
                         }
                         if self.touches.len() == 2 {
@@ -2838,7 +2838,7 @@ impl ApplicationHandler for App {
                             if let Some(sd) = self.pinch_start_distance {
                                 if sd > 10.0 {
                                     let factor = new_distance / sd;
-                                    if state.follow_on() {
+                                    if state.core.follow_on() {
                                         // Following: zoom about the boat,
                                         // which is where the chart keeps her.
                                         let (w, h) = (
@@ -2909,7 +2909,7 @@ impl ApplicationHandler for App {
                         // pans. Ten pixels of slop, because a finger on glass
                         // never lifts from exactly where it landed.
                         if std::mem::take(&mut self.waypoint_in_hand) {
-                            state.route_drag_end();
+                            state.core.route_drag_end();
                             state.mark_dirty();
                         }
                         if phase == TouchPhase::Ended {

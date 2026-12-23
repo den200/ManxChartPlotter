@@ -2,7 +2,7 @@
 //! the sailor's notes, and the way out to GPX and CSV.
 //!
 //! The renderer reads the files and hands this module rows already summed
-//! (see `RenderState::logbook_view`); nothing here touches the disk.
+//! (see `Core::logbook_view`); nothing here touches the disk.
 
 use crate::render::ui::ShowWindow as _;
 use chrono::{Local, NaiveDate, TimeZone};

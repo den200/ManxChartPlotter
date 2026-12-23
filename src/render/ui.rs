@@ -65,7 +65,8 @@ pub enum UiAction {
     RouteShow { route_id: uuid::Uuid },
     /// Plan a passage from the boat (or the planner's start, if one is
     /// set) to this position — "go here", from a tap on the chart.
-    PlanTo { lat: f64, lon: f64, sail: bool },
+    /// `name`: the place was looked up by it.
+    PlanTo { lat: f64, lon: f64, sail: bool, name: Option<String> },
     /// Read the names off the charts, for the search to look in.
     PlacesRead,
     /// What is typed in the search changed.

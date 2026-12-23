@@ -288,7 +288,8 @@ fn logbook() {
 }
 
 fn settings() {
-    use crate::render::{state::section_of, ui, ui_logbook::LogView, ui_safety::SafetyView};
+    use crate::core::settings::section_of;
+    use crate::render::{ui, ui_logbook::LogView, ui_safety::SafetyView};
     let good = serde_json::to_string_pretty(&serde_json::json!({
         "instruments": ui::InstrumentView::default(),
         "weather": ui::WeatherView::default(),

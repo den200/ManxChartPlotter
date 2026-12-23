@@ -3,7 +3,7 @@
 //!
 //! Everything here is drawn over the chart or in its own window; the
 //! renderer, which owns the camera and the boat, hands over positions already
-//! projected and alarms already decided (see `RenderState::update_watch`).
+//! projected and alarms already decided (see `Core::update_watch`).
 
 use crate::render::ui::ShowWindow as _;
 use crate::geo::LatLon;

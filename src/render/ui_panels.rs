@@ -676,14 +676,14 @@ fn pick_card(
                         .on_hover_text("Weather-routed passage to this place")
                         .clicked()
                     {
-                        actions.push(UiAction::PlanTo { lat, lon, sail: true });
+                        actions.push(UiAction::PlanTo { lat, lon, sail: true, name: name.map(str::to_string) });
                     }
                     if ui
                         .add_enabled(!planning, egui::Button::new("Motor here"))
                         .on_hover_text("Shortest safe route to this place")
                         .clicked()
                     {
-                        actions.push(UiAction::PlanTo { lat, lon, sail: false });
+                        actions.push(UiAction::PlanTo { lat, lon, sail: false, name: name.map(str::to_string) });
                     }
                     let add = if editing_route { "Add to route" } else { "Start a route here" };
                     if ui.button(add).clicked() {

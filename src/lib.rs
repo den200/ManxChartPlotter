@@ -25,6 +25,7 @@
 //! ```
 
 pub mod cache;
+pub mod core;
 pub mod decrypt;
 pub mod export;
 pub mod geo;
