@@ -1224,6 +1224,7 @@ fn goto_window(
                 to: plan.to.clone(),
                 sail,
             };
+            leave_row(ui, &mut plan.leave);
             ui.add_space(4.0);
             if ui.checkbox(&mut weather.use_canals, "Use canals and locks").changed() {
                 actions.push(UiAction::SettingsChanged);
@@ -1258,6 +1259,41 @@ fn goto_window(
     // outlive the fix.
     if changed && !weather.busy && weather.planned.is_none() {
         weather.status.clear();
+    }
+}
+
+/// When to leave: now, or an hour of today or the three days after. Further
+/// off, the wind models are guessing.
+fn leave_row(ui: &mut egui::Ui, leave: &mut Option<chrono::DateTime<chrono::Local>>) {
+    let now = chrono::Local::now();
+    *leave = leave.filter(|t| *t > now);
+    let last = now + chrono::TimeDelta::days(4);
+    ui.horizontal_wrapped(|ui| {
+        ui.add_sized([44.0, 32.0], egui::Label::new(RichText::new("Leave").weak()));
+        if ui.selectable_label(leave.is_none(), "Now").clicked() {
+            *leave = None;
+        }
+        for days_on in 0..4 {
+            let day = now.date_naive() + chrono::Days::new(days_on);
+            let label = if days_on == 0 { "Today".to_string() } else { day.format("%a").to_string() };
+            if ui.selectable_label(leave.is_some_and(|t| t.date_naive() == day), label).clicked() {
+                *leave = crate::render::ui::hour_to_leave(now, days_on);
+            }
+        }
+    });
+    if let Some(at) = *leave {
+        ui.horizontal(|ui| {
+            ui.add_space(52.0);
+            let hour = chrono::TimeDelta::hours(1);
+            if ui.add_enabled(at - hour > now, egui::Button::new("−")).on_hover_text("An hour earlier").clicked() {
+                *leave = Some(at - hour);
+            }
+            ui.label(RichText::new(at.format("%a %-d %b %H:%M").to_string()).strong());
+            if ui.add_enabled(at + hour < last, egui::Button::new("+")).on_hover_text("An hour later").clicked() {
+                *leave = Some(at + hour);
+            }
+            ui.label(RichText::new("Sail compares later hours too").small().weak());
+        });
     }
 }
 

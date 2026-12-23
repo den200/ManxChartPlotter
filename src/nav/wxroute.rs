@@ -983,12 +983,13 @@ pub fn motor_plan_from_chart_dir(
     chart_dir: &std::path::Path,
     start: LatLon,
     finish: LatLon,
+    leave: Option<DateTime<Utc>>,
     cache_dir: &std::path::Path,
     safety: &SafetyConfig,
     mut progress: impl FnMut(String),
     under_cables: &mut Option<autoroute::CableWay>,
 ) -> Result<autoroute::Planned, String> {
-    let hours = hours_for(start, finish, 4.0, 0);
+    let hours = hours_for(start, finish, 4.0, hours_until(leave, Utc::now()));
     let corridor =
         find_corridor(chart_dir, start, finish, hours, cache_dir, safety, &mut progress, under_cables)?;
     Ok(autoroute::route_from_corridor(&corridor, start, finish))
@@ -999,7 +1000,9 @@ pub struct PlanRequest<'a> {
     pub chart_dir: &'a std::path::Path,
     pub start: LatLon,
     pub finish: LatLon,
-    /// How far ahead to fetch the forecast.
+    /// When to leave; now, if that is not given or has gone by.
+    pub leave: Option<DateTime<Utc>>,
+    /// How far ahead of leaving to fetch the forecast.
     pub hours: u32,
     pub cache_dir: &'a std::path::Path,
     pub polar_text: &'a str,
@@ -1009,6 +1012,11 @@ pub struct PlanRequest<'a> {
     pub use_waves: bool,
     pub use_currents: bool,
     pub name: &'a str,
+}
+
+/// Hours from now until `leave`, rounded up.
+pub fn hours_until(leave: Option<DateTime<Utc>>, now: DateTime<Utc>) -> u32 {
+    leave.map_or(0, |t| ((t - now).num_minutes().max(0) as u32).div_ceil(60))
 }
 
 /// Everything fetched and found for a passage, before it is sailed.
@@ -1051,7 +1059,7 @@ impl Passage {
 /// no safe water should say so before downloading a forecast for it. The
 /// forecast is then fetched for the corridor's own area, which may be far
 /// wider than the straight line between the ends. `wait` is how many hours
-/// the boat may stay before leaving.
+/// the boat may stay beyond the hour she was to leave.
 fn prepare(
     ask: &PlanRequest<'_>,
     wait: u32,
@@ -1060,7 +1068,9 @@ fn prepare(
 ) -> Result<Passage, String> {
     let polar = Polar::parse(ask.polar_text).map_err(|e| e.to_string())?;
     progress("loading charts".into());
-    let wet = hours_for(ask.start, ask.finish, 4.0, wait);
+    let until = hours_until(ask.leave, Utc::now());
+    let hours = ask.hours + until;
+    let wet = hours_for(ask.start, ask.finish, 4.0, wait + until);
     let corridor = find_corridor(
         ask.chart_dir, ask.start, ask.finish, wet, ask.cache_dir, ask.safety, progress, under_cables,
     )?;
@@ -1072,7 +1082,7 @@ fn prepare(
     progress("fetching the wind from all weather models".into());
     let near = super::grib::GeoBox::around(&corridor_ll, 0.3);
     let mut wind_warning = None;
-    let (forecast, members) = match super::ensemble::Ensemble::fetch(near, ask.hours, ask.cache_dir) {
+    let (forecast, members) = match super::ensemble::Ensemble::fetch(near, hours, ask.cache_dir) {
         Ok(e) => (e.plan, e.members),
         Err(why) => {
             log::warn!("wxroute: no ensemble: {why}");
@@ -1080,7 +1090,7 @@ fn prepare(
             let one = GribForecast::fetch(
                 super::grib::GribSource::NoaaGfs025,
                 area,
-                ask.hours,
+                hours,
                 ask.cache_dir,
                 &mut *progress,
             )
@@ -1098,7 +1108,7 @@ fn prepare(
         match WaveForecast::fetch(
             super::grib::GribSource::NoaaGfs025,
             area,
-            ask.hours,
+            hours,
             ask.cache_dir,
             &mut *progress,
         ) {
@@ -1115,7 +1125,7 @@ fn prepare(
     let mut current_warning = None;
     let currents = if ask.use_currents {
         progress("fetching currents".into());
-        match super::currents::CurrentForecast::fetch(area, ask.hours) {
+        match super::currents::CurrentForecast::fetch(area, hours) {
             Ok(c) => Some(c),
             Err(e) => {
                 current_warning = Some(format!("currents unavailable: neither they nor wind against current are allowed for ({e})"));
@@ -1134,7 +1144,7 @@ fn prepare(
     Ok(Passage { corridor, polar, forecast, members, waves, currents, warnings })
 }
 
-/// Hours from now at which leaving is tried.
+/// Hours after the one asked for at which leaving is tried.
 const LEAVE_IN_H: [i64; 9] = [0, 3, 6, 9, 12, 15, 18, 21, 24];
 
 /// The passage begun at one hour, or why it cannot be.
@@ -1145,8 +1155,8 @@ pub struct Departure {
 
 /// The whole job from a chart directory — what both the CLI and the UI
 /// button run, on whatever thread they own: the passage if the boat leaves
-/// now, and every three hours for a day after. The first is always now;
-/// later ones the forecast does not see to their end are left out. An error
+/// at the hour asked for, and every three hours for a day after. The first
+/// is always that hour; later ones the forecast does not see to their end are left out. An error
 /// if none can be sailed.
 pub fn plan_from_chart_dir(
     ask: &PlanRequest<'_>,
@@ -1160,7 +1170,11 @@ pub fn plan_from_chart_dir(
         return Err("cancelled".into());
     }
     if out.iter().all(|d| d.plan.is_err()) {
-        let first = out.first().and_then(|d| d.plan.as_ref().err().cloned()).unwrap_or_default();
+        let mut first = out.first().and_then(|d| d.plan.as_ref().err().cloned()).unwrap_or_default();
+        if let Some(t) = ask.leave.filter(|t| out.first().is_some_and(|d| d.at == *t)) {
+            let why = first.trim_end_matches('.');
+            first = format!("No route if you leave {}: {why}.", local_time(t.timestamp_millis()));
+        }
         return Err(match out.last().filter(|_| out.len() > 1) {
             Some(last) => format!("{first} Leaving at any hour up to {} is no better.", local_time(last.at.timestamp_millis())),
             None => first,
@@ -1170,6 +1184,8 @@ pub fn plan_from_chart_dir(
 }
 
 fn departures(passage: &Passage, ask: &PlanRequest<'_>, now: DateTime<Utc>) -> Vec<Departure> {
+    let chosen = ask.leave.filter(|t| *t > now);
+    let now = chosen.unwrap_or(now);
     let times: Vec<DateTime<Utc>> = LEAVE_IN_H.iter().map(|h| now + chrono::Duration::hours(*h)).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let under = isochrone::plan_of_this_thread();
@@ -1201,7 +1217,7 @@ fn departures(passage: &Passage, ask: &PlanRequest<'_>, now: DateTime<Utc>) -> V
             at: times[i],
             plan: plan.map_err(|e| match over_limit(&e) {
                 // Its own words are about leaving now.
-                Some(why) if i > 0 => why,
+                Some(why) if i > 0 || chosen.is_some() => why,
                 _ => e.to_string(),
             }),
         })
@@ -2143,6 +2159,7 @@ mod tests {
             chart_dir: std::path::Path::new(""),
             start: p.corridor.start,
             finish: p.corridor.finish,
+            leave: None,
             hours: 48,
             cache_dir: std::path::Path::new(""),
             polar_text: "",
@@ -2179,6 +2196,13 @@ mod tests {
         assert!(engine > 4.5 && wind < 1.0, "{wind} {engine}");
         assert_eq!(d[2].wind_and_engine().1, 0.0);
         assert!(d.iter().all(|d| count(&d.plan.as_ref().unwrap().warnings, "said for every departure") == 1));
+        // Asked to leave at 09:00, she is offered that hour first and later
+        // ones after it, none before; an hour gone by means now.
+        let first = |leave: i64, now: i64| {
+            departures(&p, &PlanRequest { leave: Some(epoch(leave)), ..asking(&p, &config, &safety) }, epoch(now))[0].at
+        };
+        assert_eq!(first(9, 0), epoch(9));
+        assert_eq!(first(9, 12), epoch(12));
         // The same wind all day: nothing to wait for.
         let p = passage(20.0, vec![(12.0, 15.0); 25]);
         assert_eq!(best_to_leave(&departures(&p, &asking(&p, &config, &safety), epoch(0))), None);
@@ -2196,6 +2220,9 @@ mod tests {
         for d in &d[..3] {
             assert!(d.plan.as_ref().err().unwrap().contains("gusts 34 kn"));
         }
+        let at_three = PlanRequest { leave: Some(epoch(3)), ..asking(&p, &config, &safety) };
+        let refused = departures(&p, &at_three, epoch(0)).remove(0).plan.err().unwrap();
+        assert!(refused.starts_with("gusts 34 kn"), "{refused}");
         assert_eq!(best_to_leave(&d), None, "the first that can be sailed is not worth waiting past");
     }
 

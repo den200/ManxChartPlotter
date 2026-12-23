@@ -398,17 +398,27 @@ fn local_hour(t: chrono::DateTime<chrono::Utc>) -> String {
 
 /// The departures as the card shows them, and which to show first: the
 /// earliest that can be sailed.
-fn ready_plans(departures: Vec<crate::nav::wxroute::Departure>, assumed: Option<String>) -> (Vec<ReadyPlan>, usize) {
+///
+/// `now`: the first of them is to leave at once, not at an hour the crew chose.
+fn ready_plans(
+    departures: Vec<crate::nav::wxroute::Departure>,
+    assumed: Option<String>,
+    now: bool,
+) -> (Vec<ReadyPlan>, usize) {
     use crate::render::ui::{duration_text, DepartureView};
     let best = crate::nav::wxroute::best_to_leave(&departures);
     let show = departures.iter().position(|d| d.plan.is_ok()).unwrap_or(0);
-    let not_now = departures.first().and_then(|d| d.plan.as_ref().err().cloned());
+    let refused = departures.first().and_then(|d| {
+        let when = if now { "NOW".to_string() } else { local_hour(d.at) };
+        d.plan.as_ref().err().map(|why| format!("NOT {when}: {why}"))
+    });
     let plans = departures
         .into_iter()
         .enumerate()
         .map(|(i, d)| {
-            let when = if i == 0 { "Now".to_string() } else { local_hour(d.at) };
-            let leave = (i > 0).then_some(d.at);
+            let at_once = now && i == 0;
+            let when = if at_once { "Now".to_string() } else { local_hour(d.at) };
+            let leave = (!at_once).then_some(d.at);
             let (wind, engine) = d.wind_and_engine();
             let mut p = match d.plan {
                 Ok(p) => p,
@@ -418,8 +428,8 @@ fn ready_plans(departures: Vec<crate::nav::wxroute::Departure>, assumed: Option<
                 }
             };
             p.warnings.extend(assumed.clone());
-            if let (Some(why), true) = (&not_now, i == show) {
-                p.warnings.insert(0, format!("NOT NOW: {why}"));
+            if let (Some(refused), true) = (&refused, i == show) {
+                p.warnings.insert(0, refused.clone());
             }
             if leave.is_some() {
                 p.route.name = format!("{} (leave {})", p.route.name, d.at.with_timezone(&chrono::Local).format("%a %H:%M"));
@@ -7765,6 +7775,7 @@ impl RenderState {
                         chart_dir: &dir,
                         start: at,
                         finish,
+                        leave: None,
                         hours: set.hours,
                         cache_dir: &forecast_cache(),
                         polar_text: &polar_text,
@@ -7887,6 +7898,7 @@ impl RenderState {
         }
         let (mut safety, assumed) = self.safety_from_boat();
         safety.allow_unknown_overhead = under_cables;
+        let leave = self.ui.as_mut().and_then(|u| u.plan.leaving(chrono::Utc::now()));
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -7905,6 +7917,7 @@ impl RenderState {
                     chart_dir: &dir,
                     start: a,
                     finish: b,
+                    leave,
                     hours: set.hours,
                     cache_dir: &forecast_cache(),
                     polar_text: &polar_text,
@@ -7932,7 +7945,7 @@ impl RenderState {
             }
             let _ = tx.send(match result {
                 Ok(departures) => {
-                    let (plans, show) = ready_plans(departures, assumed);
+                    let (plans, show) = ready_plans(departures, assumed, leave.is_none());
                     RouteNetEvent::WxPlanned { plans, show }
                 }
                 Err(e) => RouteNetEvent::WxFailed(e),
@@ -7965,13 +7978,14 @@ impl RenderState {
         }
         let (mut safety, assumed) = self.safety_from_boat();
         safety.allow_unknown_overhead = under_cables;
+        let leave = self.ui.as_mut().and_then(|u| u.plan.leaving(chrono::Utc::now()));
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
             let generation = crate::nav::isochrone::begin_cancellable();
             let progress_tx = tx.clone();
             let mut cable_way = None;
-            let result = crate::nav::wxroute::motor_plan_from_chart_dir(&dir, a, b, &forecast_cache(), &safety, |msg| {
+            let result = crate::nav::wxroute::motor_plan_from_chart_dir(&dir, a, b, leave, &forecast_cache(), &safety, |msg| {
                 if !crate::nav::isochrone::plan_cancelled(generation) {
                     let _ = progress_tx.send(RouteNetEvent::WxProgress(msg));
                 }

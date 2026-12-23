@@ -610,6 +610,26 @@ pub struct PlanView {
     pub picking: Option<PlanPickTarget>,
     /// The Go to window is open.
     pub open: bool,
+    /// When to leave, if not now.
+    pub leave: Option<chrono::DateTime<chrono::Local>>,
+}
+
+impl PlanView {
+    /// The hour to leave, if that is not now. One gone by is forgotten.
+    pub fn leaving(&mut self, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.leave = self.leave.filter(|t| *t > now);
+        self.leave.map(|t| t.to_utc())
+    }
+}
+
+/// Eight in the morning of a day to come, or the next whole hour of today.
+pub fn hour_to_leave<Tz: chrono::TimeZone>(now: chrono::DateTime<Tz>, days_on: u64) -> Option<chrono::DateTime<Tz>> {
+    use chrono::{DurationRound, TimeDelta};
+    if days_on == 0 {
+        return (now + TimeDelta::hours(1)).duration_trunc(TimeDelta::hours(1)).ok();
+    }
+    let morning = (now.date_naive() + chrono::Days::new(days_on)).and_hms_opt(8, 0, 0)?;
+    now.timezone().from_local_datetime(&morning).earliest()
 }
 
 /// A planner endpoint, projected for drawing: the pin that shows where the
@@ -1631,6 +1651,22 @@ mod display_tests {
         assert_eq!(UiSize::Medium.factor(), 1.0);
         let f: Vec<f32> = UiSize::ALL.iter().map(|s| s.factor()).collect();
         assert!(f.windows(2).all(|w| w[0] < w[1]), "{f:?}");
+    }
+
+    #[test]
+    fn the_hour_to_leave_is_the_next_one_today_and_eight_on_other_days() {
+        use chrono::TimeZone;
+        let cet = chrono::FixedOffset::east_opt(3600).unwrap();
+        let at = |d, h, m| cet.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap();
+        assert_eq!(hour_to_leave(at(23, 14, 20), 0), Some(at(23, 15, 0)));
+        assert_eq!(hour_to_leave(at(23, 23, 20), 0), Some(at(24, 0, 0)));
+        assert_eq!(hour_to_leave(at(23, 14, 20), 2), Some(at(25, 8, 0)));
+
+        let leave = at(24, 8, 0).with_timezone(&chrono::Local);
+        let mut plan = PlanView { leave: Some(leave), ..Default::default() };
+        assert_eq!(plan.leaving(at(24, 7, 59).to_utc()), Some(leave.to_utc()));
+        assert_eq!(plan.leaving(at(24, 8, 0).to_utc()), None, "an hour gone by is now");
+        assert_eq!(plan.leave, None);
     }
 
     #[test]
