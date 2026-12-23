@@ -65,26 +65,18 @@ pressed the button.
 
 ## o-charts' conditions
 
-Their letter speaks of "all members of client/server architectures", so the
-shape is foreseen, but **they must say yes in writing before anything is
-shipped**.
+Their letter (October 2026) covers "all members of client/server
+architectures". Its conditions are the requirements here: a release that
+misses one is not shipped.
 
 | Condition | How it is kept |
 |---|---|
 | No unencrypted chart or rendering remains anywhere | Pictures in memory only, on both sides; no disk cache; TLS on the Wi-Fi. iOS photographs every app that goes to the background, onto disk: the app covers the chart first |
 | Agreement always on hand | Manx sends its text; the app has it in its menu and shows it before the first licensed picture |
-| Number of installs respected | The charts stay installed once, on the Pi. Whether a paired iPad counts is their call |
+| Number of installs respected | The charts and their keys are installed once, on the Pi. The iPad holds neither |
 | No web service for third parties | Local network only, paired devices only, a small fixed number |
-| "Derived from OpenCPN" | True of Manx. The app is not, and only shows Manx's pictures |
-
-Ask them:
-
-1. May the owner's iPad show pictures that the owner's Pi has drawn, on the boat's own network, kept
-   in memory only?
-2. Does a paired device count as an install? How many are allowed?
-3. Is TLS with pairing enough, or do you require something like AvNav's
-   token scheme?
-4. May an app that is not GPL and not derived from OpenCPN show these pictures?
+| Users know the charts are not official | The app says so with the agreement, as Manx does |
+| Programs "derived from OpenCPN" | Manx is, and it alone opens and draws the charts. The app only shows its pictures |
 
 ## Safety
 
@@ -124,13 +116,12 @@ server**, with Manx on a Pi 5 or a tablet.
 
 ## Steps
 
-1. **Ask o-charts** the four questions. Nothing else depends on so little work.
-2. **Try the idea at no cost:** Raspberry Pi OS has VNC built in. Manx on
+1. **Try the idea at no cost:** Raspberry Pi OS has VNC built in. Manx on
    the Pi, any VNC app on the iPad. Same interface, one shared screen.
-   Use the free NOAA charts until o-charts has answered.
-3. **Server in Manx,** with a bare test page. Measure on the Pi 5, with
+   Free NOAA charts only: VNC apps may keep a picture of the last screen on disk.
+2. **Server in Manx,** with a bare test page. Measure on the Pi 5, with
    an iPad's 2732 × 2048 pixels: time to a new picture, target under half a second.
    If it is missed, tiles or smaller pictures; decide then.
-4. **App, first release:** pairing, chart, boat, AIS, "what is here?", man
+3. **App, first release:** pairing, chart, boat, AIS, "what is here?", man
    overboard, alarms, the agreement.
-5. **Routes, then weather,** as the first release proves itself.
+4. **Routes, then weather,** as the first release proves itself.
