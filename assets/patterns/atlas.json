@@ -25,6 +25,7 @@
         452
       ],
       "fill_type": "S",
+      "colour": "LANDF",
       "min_dist": 2000,
       "max_dist": 10000
     },
@@ -48,6 +49,7 @@
         93
       ],
       "fill_type": "L",
+      "colour": "DEPCN",
       "min_dist": 0,
       "max_dist": 0
     },
@@ -71,6 +73,7 @@
         856
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 1400,
       "max_dist": 10000
     },
@@ -94,6 +97,7 @@
         856
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 1400,
       "max_dist": 10000
     },
@@ -117,6 +121,7 @@
         856
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 1400,
       "max_dist": 10000
     },
@@ -140,6 +145,7 @@
         837
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 1600,
       "max_dist": 10000
     },
@@ -163,6 +169,7 @@
         843
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 1600,
       "max_dist": 10000
     },
@@ -186,6 +193,7 @@
         841
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 1600,
       "max_dist": 10000
     },
@@ -209,6 +217,7 @@
         1300
       ],
       "fill_type": "L",
+      "colour": "CHGRD",
       "min_dist": 150,
       "max_dist": 0
     },
@@ -232,6 +241,7 @@
         850
       ],
       "fill_type": "L",
+      "colour": "CHGRD",
       "min_dist": 150,
       "max_dist": 10000
     },
@@ -255,6 +265,7 @@
         2173
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 2000,
       "max_dist": 10000
     },
@@ -278,6 +289,7 @@
         416
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 2000,
       "max_dist": 10000
     },
@@ -301,6 +313,7 @@
         1335
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 2000,
       "max_dist": 10000
     },
@@ -324,6 +337,7 @@
         815
       ],
       "fill_type": "L",
+      "colour": "CHGRD",
       "min_dist": 0,
       "max_dist": 0
     },
@@ -347,6 +361,7 @@
         568
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 2000,
       "max_dist": 10000
     },
@@ -370,6 +385,7 @@
         499
       ],
       "fill_type": "S",
+      "colour": "CHBRN",
       "min_dist": 1500,
       "max_dist": 15000
     },
@@ -393,6 +409,7 @@
         645
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 100,
       "max_dist": 10000
     },
@@ -416,6 +433,7 @@
         1227
       ],
       "fill_type": "S",
+      "colour": "CHMGD",
       "min_dist": 2000,
       "max_dist": 10000
     },
@@ -439,6 +457,7 @@
         814
       ],
       "fill_type": "L",
+      "colour": "LANDF",
       "min_dist": 0,
       "max_dist": 0
     },
@@ -462,6 +481,7 @@
         316
       ],
       "fill_type": "S",
+      "colour": "CHGRD",
       "min_dist": 2000,
       "max_dist": 10000
     },
@@ -485,6 +505,7 @@
         250
       ],
       "fill_type": "L",
+      "colour": "TRFCF",
       "min_dist": 0,
       "max_dist": 0
     },
@@ -508,6 +529,7 @@
         348
       ],
       "fill_type": "S",
+      "colour": "LANDF",
       "min_dist": 1000,
       "max_dist": 10000
     },
@@ -531,8 +553,129 @@
         450
       ],
       "fill_type": "S",
+      "colour": "LANDF",
       "min_dist": 1000,
       "max_dist": 10000
+    },
+    "NODATA04": {
+      "rect": [
+        2412,
+        2,
+        144,
+        72
+      ],
+      "tile_size": [
+        1440,
+        720
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "origin": [
+        0,
+        0
+      ],
+      "fill_type": "S",
+      "colour": "CHGRD",
+      "min_dist": 0,
+      "max_dist": 0
+    },
+    "FOULAR02": {
+      "rect": [
+        2558,
+        2,
+        219,
+        426
+      ],
+      "tile_size": [
+        2190,
+        4260
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "origin": [
+        0,
+        0
+      ],
+      "fill_type": "L",
+      "colour": "CHGRD",
+      "min_dist": 0,
+      "max_dist": 0
+    },
+    "FOULAR01": {
+      "rect": [
+        2779,
+        2,
+        96,
+        96
+      ],
+      "tile_size": [
+        960,
+        960
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "origin": [
+        0,
+        0
+      ],
+      "fill_type": "L",
+      "colour": "CHGRD",
+      "min_dist": 0,
+      "max_dist": 0
+    },
+    "CROSSX01": {
+      "rect": [
+        2877,
+        2,
+        48,
+        48
+      ],
+      "tile_size": [
+        480,
+        480
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "origin": [
+        0,
+        0
+      ],
+      "fill_type": "L",
+      "colour": "CHBRN",
+      "min_dist": 0,
+      "max_dist": 0
+    },
+    "CROSSX02": {
+      "rect": [
+        2927,
+        2,
+        48,
+        48
+      ],
+      "tile_size": [
+        480,
+        480
+      ],
+      "pivot": [
+        0,
+        0
+      ],
+      "origin": [
+        0,
+        0
+      ],
+      "fill_type": "L",
+      "colour": "CHBRN",
+      "min_dist": 0,
+      "max_dist": 0
     }
   }
 }

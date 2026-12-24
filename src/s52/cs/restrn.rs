@@ -70,7 +70,7 @@ fn restriction_symbol(feature: &Feature) -> &'static str {
         } else if has_other {
             "ACHRES71" // Anchoring + other
         } else {
-            "RESTRN51" // Anchoring only
+            "ACHRES51" // Anchoring only
         }
     } else if has_fishing {
         if has_other {
@@ -118,7 +118,7 @@ mod tests {
             ("8,1", "ENTRES61"),
             ("14,6", "ENTRES61"),
             ("7,9", "ENTRES71"),
-            ("1", "RESTRN51"),
+            ("1", "ACHRES51"),
             ("2,3", "ACHRES61"),
             ("1,13", "ACHRES71"),
             ("4", "FSHRES51"),

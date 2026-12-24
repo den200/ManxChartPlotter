@@ -4,14 +4,13 @@ Render S-52 area patterns from HPGL commands to PNG tiles.
 
 This script:
 1. Parses chartsymbols.xml to extract pattern definitions
-2. Renders HPGL commands to PNG tiles
+2. Renders HPGL commands, or cuts picture patterns from OpenCPN's sheet
 3. Creates a pattern atlas (patterns.png + patterns.json)
 
 Usage:
     python3 tools/render_patterns.py
 
 HPGL Commands supported:
-- SP (Select Pen/Color)
 - SW (Select Width)
 - PU (Pen Up - move to)
 - PD (Pen Down - draw line to)
@@ -23,7 +22,6 @@ HPGL Commands supported:
 import xml.etree.ElementTree as ET
 import json
 import os
-import re
 from pathlib import Path
 from PIL import Image, ImageDraw
 
@@ -32,64 +30,33 @@ CHARTSYMBOLS_PATH = "assets/s52/chartsymbols.xml"
 OUTPUT_ATLAS_PNG = "assets/patterns/atlas.png"
 OUTPUT_ATLAS_JSON = "assets/patterns/atlas.json"
 
-# S-52 color palette (Day_Bright scheme) - subset for patterns
-# Color tokens from chartsymbols.xml color-ref
-S52_COLORS = {
-    # Land/Shore
-    "LANDF": (201, 185, 122),    # Land fill
-    "ALANDF": (201, 185, 122),   # LANDA fill - same as land
-    "CHGRD": (156, 142, 106),    # Chart ground
-    "ACHGRD": (156, 142, 106),
-    "CHGRF": (156, 142, 106),    # Chart ground fill
+# Patterns that chartsymbols.xml defines as a picture only (`definition` R) are
+# cut from OpenCPN's sheet, as tools/render_symbols.py does for its symbols.
+RASTERSHEET = "doc/reference projects/OpenCPN/data/s57data/rastersymbols-day.png"
+# The sheet is drawn at 3.125 px/mm and the atlas at 10 px/mm.
+RASTER_SCALE = 3
 
-    # Water/Depth
-    "DEPVS": (129, 194, 236),    # Very shallow
-    "DEPDW": (255, 255, 255),    # Deep water
-    "DEPMD": (201, 226, 245),    # Medium depth
-    "DEPMS": (164, 210, 241),    # Medium shallow
 
-    # Features
-    "CHMGD": (136, 96, 81),      # Chart magenta dark
-    "CHMGF": (214, 163, 185),    # Chart magenta fill
-    "CHBRN": (136, 96, 81),      # Chart brown
-    "DNGHL": (255, 0, 0),        # Danger highlight (red)
-    "TRFCD": (214, 163, 185),    # Traffic separation (magenta)
-    "RESBL": (200, 200, 255),    # Restricted blue
-    "RADHI": (0, 255, 0),        # Radar high
+def day_palette(xml_path: str) -> dict:
+    """The day colours by token, from the same table Manx draws with."""
+    for table in ET.parse(xml_path).getroot().iter('color-table'):
+        if table.get('name') == 'DAY_BRIGHT':
+            return {c.get('name'): tuple(int(c.get(k)) for k in 'rgb')
+                    for c in table.iter('color')}
+    raise SystemExit("no DAY_BRIGHT table")
 
-    # Special
-    "NODTA": (178, 178, 178),    # No data
-    "CHBLK": (0, 0, 0),          # Black
-    "CHRED": (255, 0, 0),        # Red
-    "CHYLW": (255, 255, 0),      # Yellow
-    "CHGRN": (0, 200, 0),        # Green
 
-    # Default fallback
-    "DEFAULT": (128, 128, 128),
-}
-
-# Color reference mapping: single letter in HPGL -> color token
-# Format in chartsymbols.xml: "A" -> lookup in color-ref attribute
-# The color-ref contains comma-separated letter:TOKEN pairs
-def parse_color_ref(color_ref_str: str) -> dict:
-    """Parse color reference string like 'ALANDF' or 'A:CHBLK,B:CHRED'."""
-    result = {}
-    if ':' in color_ref_str:
-        # New format: A:TOKEN,B:TOKEN
-        for pair in color_ref_str.split(','):
-            if ':' in pair:
-                letter, token = pair.split(':')
-                result[letter.strip()] = token.strip()
-    else:
-        # Old format: single token applies to 'A'
-        result['A'] = color_ref_str
-    return result
+def colour_token(color_ref: str) -> str:
+    """'ACHGRD' -> 'CHGRD': a pen letter, then the token. Every pattern has one."""
+    if len(color_ref) != 6:
+        raise SystemExit(f"unexpected colour reference {color_ref!r}")
+    return color_ref[1:]
 
 
 class HPGLRenderer:
     """Simple HPGL renderer for S-52 patterns."""
 
-    def __init__(self, width: int, height: int, scale: float = 1.0):
+    def __init__(self, width: int, height: int, scale: float, colour: tuple):
         """
         Initialize renderer.
 
@@ -97,6 +64,7 @@ class HPGLRenderer:
             width: Canvas width in pixels
             height: Canvas height in pixels
             scale: Scale factor from HPGL units to pixels
+            colour: The pattern's one colour, RGB
         """
         self.width = width
         self.height = height
@@ -107,7 +75,7 @@ class HPGLRenderer:
         self.draw = ImageDraw.Draw(self.image)
 
         # Current state
-        self.pen_color = (0, 0, 0, 255)
+        self.pen_color = (*colour, 255)
         self.pen_width = 1
         self.pos = (0, 0)
         self.polygon_points = []
@@ -129,12 +97,6 @@ class HPGLRenderer:
         # Flip Y (HPGL is Y-up, image is Y-down)
         py = self.height - 1 - py
         return (px, py)
-
-    def set_color(self, color_letter: str, color_refs: dict):
-        """Set pen color from color letter and reference mapping."""
-        token = color_refs.get(color_letter, color_refs.get('A', 'DEFAULT'))
-        rgb = S52_COLORS.get(token, S52_COLORS['DEFAULT'])
-        self.pen_color = (*rgb, 255)
 
     def set_width(self, width: int):
         """Set pen width."""
@@ -176,13 +138,12 @@ class HPGLRenderer:
             self.draw.polygon(self.polygon_points, fill=self.pen_color, outline=self.pen_color)
         self.polygon_points = []
 
-    def render_hpgl(self, hpgl: str, color_refs: dict):
+    def render_hpgl(self, hpgl: str):
         """
         Render HPGL command string.
 
         Args:
             hpgl: HPGL command string (semicolon-separated)
-            color_refs: Color reference mapping {letter: token}
         """
         # Parse commands (semicolon-separated)
         commands = [cmd.strip() for cmd in hpgl.split(';') if cmd.strip()]
@@ -196,12 +157,8 @@ class HPGLRenderer:
             op = cmd[:2].upper()
             args = cmd[2:]
 
-            if op == 'SP':
-                # Select Pen (color)
-                if args:
-                    self.set_color(args[0], color_refs)
-
-            elif op == 'SW':
+            # SP (select pen) changes nothing: a pattern has a single colour.
+            if op == 'SW':
                 # Select Width
                 if args:
                     try:
@@ -345,7 +302,16 @@ def parse_patterns(xml_path: str) -> list:
                 min_dist = int(dist_elem.get('min', 0))
                 max_dist = int(dist_elem.get('max', 0))
 
-        if hpgl is None or width == 0 or height == 0:
+        bitmap = None
+        if def_type == 'R':
+            # Its tile is the picture itself, edge to edge.
+            b = pattern.find('bitmap')
+            loc = b.find('graphics-location')
+            bw, bh = int(b.get('width')), int(b.get('height'))
+            bitmap = (int(loc.get('x')), int(loc.get('y')), bw, bh)
+            # In the vector patterns' unit, a tenth of an atlas pixel.
+            width, height = bw * RASTER_SCALE * 10, bh * RASTER_SCALE * 10
+        elif hpgl is None or width == 0 or height == 0:
             continue
 
         patterns.append({
@@ -358,7 +324,8 @@ def parse_patterns(xml_path: str) -> list:
             'pivot_y': pivot_y,
             'origin_x': origin_x,
             'origin_y': origin_y,
-            'color_ref': color_ref,
+            'colour': colour_token(color_ref),
+            'bitmap': bitmap,
             'hpgl': hpgl,
             'min_dist': min_dist,
             'max_dist': max_dist,
@@ -367,12 +334,24 @@ def parse_patterns(xml_path: str) -> list:
     return patterns
 
 
-def render_pattern(pattern: dict, scale: float = 0.1) -> Image.Image:
+def render_raster(pattern: dict, sheet: Image.Image, colour: tuple) -> Image.Image:
+    """A picture pattern's shape from the sheet, in the pattern's own colour."""
+    x, y, w, h = pattern['bitmap']
+    # Below a fifth is scanning dirt in the day sheet; dusk and night lack it.
+    alpha = sheet.crop((x, y, x + w, y + h)).getchannel('A').point(lambda a: a if a >= 51 else 0)
+    img = Image.new('RGBA', (w * RASTER_SCALE, h * RASTER_SCALE), (*colour, 0))
+    img.putalpha(alpha.resize(img.size, Image.NEAREST))
+    # The shader reads tiles bottom up, as the vector patterns are drawn.
+    return img.transpose(Image.FLIP_TOP_BOTTOM)
+
+
+def render_pattern(pattern: dict, colour: tuple, scale: float = 0.1) -> Image.Image:
     """
     Render a pattern to an image.
 
     Args:
         pattern: Pattern definition dict
+        colour: RGB
         scale: Scale from HPGL units to pixels (100 HPGL units = 1mm)
                At 96 DPI, 1mm = ~3.78 pixels, so scale ~0.0378
                We use 0.1 for clearer patterns (~10x)
@@ -390,16 +369,13 @@ def render_pattern(pattern: dict, scale: float = 0.1) -> Image.Image:
     canvas_w = max(canvas_w, 4)
     canvas_h = max(canvas_h, 4)
 
-    renderer = HPGLRenderer(canvas_w, canvas_h, scale)
+    renderer = HPGLRenderer(canvas_w, canvas_h, scale, colour)
 
     # Set offset: HPGL origin is at pattern origin
     renderer.set_offset(pattern['origin_x'] - padding, pattern['origin_y'] - padding)
 
-    # Parse color reference
-    color_refs = parse_color_ref(pattern['color_ref'])
-
     # Render HPGL
-    renderer.render_hpgl(pattern['hpgl'], color_refs)
+    renderer.render_hpgl(pattern['hpgl'])
 
     return renderer.get_image()
 
@@ -447,6 +423,7 @@ def pack_atlas(patterns: list, images: list, padding: int = 2) -> tuple:
             'pivot': [pattern['pivot_x'], pattern['pivot_y']],
             'origin': [pattern['origin_x'], pattern['origin_y']],
             'fill_type': pattern['fill_type'],
+            'colour': pattern['colour'],
             'min_dist': pattern['min_dist'],
             'max_dist': pattern['max_dist'],
         }
@@ -472,7 +449,7 @@ def main():
     # Parse patterns
     print(f"Parsing {CHARTSYMBOLS_PATH}...")
     patterns = parse_patterns(CHARTSYMBOLS_PATH)
-    print(f"Found {len(patterns)} vector patterns")
+    print(f"Found {len(patterns)} patterns")
 
     if not patterns:
         print("ERROR: No patterns found!")
@@ -482,10 +459,16 @@ def main():
     print("Rendering patterns...")
     scale = 0.1  # 100 HPGL units = 10 pixels
     images = []
+    day = day_palette(CHARTSYMBOLS_PATH)
+    sheet = Image.open(RASTERSHEET).convert('RGBA')
 
     for pattern in patterns:
         print(f"  Rendering {pattern['name']}...", end='')
-        img = render_pattern(pattern, scale)
+        colour = day[pattern['colour']]
+        if pattern['bitmap']:
+            img = render_raster(pattern, sheet, colour)
+        else:
+            img = render_pattern(pattern, colour, scale)
         images.append(img)
         print(f" {img.width}x{img.height}px")
 

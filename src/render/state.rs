@@ -1864,11 +1864,7 @@ impl RenderState {
                             .get_color_f32(token)
                             .map(|c| [0, 1, 2].map(|i| (c[i].clamp(0.0, 1.0) * 255.0).round() as u8))
                     };
-                    let day = matches!(palette_name, "DAY" | "DAY_BRIGHT");
-                    patterns.switch_palette(
-                        &self.queue,
-                        (!day).then_some(&colour_of as &dyn Fn(&str) -> Option<[u8; 3]>),
-                    );
+                    patterns.switch_palette(&self.queue, colour_of);
                 }
                 if let Some(ref mut symbol_renderer) = self.symbol_renderer {
                     if let Err(err) = symbol_renderer.switch_palette(&self.queue, palette_name) {
