@@ -1,7 +1,7 @@
 //! Runs the IHO's portrayal rules (Lua) over the objects of a chart.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use mlua::{Lua, Table, Value};
 
 use crate::adapter::{adapt, Feature};
 use crate::catalogue::{Binding, Catalogue};
-use crate::drawing::{parse, Item};
+use crate::drawing::{parse, Draw, Item};
 use crate::{Chart, Primitive, Settings};
 
 pub struct Rules {
@@ -52,15 +52,30 @@ impl Rules {
             out.objects[i] = parse(&without_class(&chart.objects()[i].class, chart.objects()[i].primitive, settings));
         }
         let features = Rc::new(features);
+        let model = models(&features);
+        let alike = Rc::new(alike_edges(chart, &features));
         let emitted = Rc::new(RefCell::new(Vec::new()));
         let complaints = Rc::new(RefCell::new(Vec::new()));
         // The rules keep what they read of a chart, so each chart gets a new
         // Lua.
         let lua = Lua::new();
-        self.run(&lua, chart, &features, settings, &emitted, &complaints).map_err(lua_error)?;
+        // It lives for a tenth of a second: tidying up costs more than the
+        // 20 MB it would save.
+        lua.gc_stop();
+        self.run(&lua, chart, &features, &model, &alike, settings, &emitted, &complaints).map_err(lua_error)?;
         drop(lua);
+        let mut drawn: HashMap<usize, Vec<Item>> = HashMap::new();
         for (id, stream) in emitted.take() {
-            out.objects[features[id].object].extend(parse(&stream));
+            let mut items = parse(&stream);
+            for item in &mut items {
+                if let Draw::Stroke { edges, .. } = &mut item.draw {
+                    *edges = edges.iter().flat_map(|e| alike[id].get(e)).flatten().copied().collect();
+                }
+            }
+            drawn.entry(id).or_default().extend(items);
+        }
+        for (feature, model) in features.iter().zip(model) {
+            out.objects[feature.object].extend(drawn.get(&model).into_iter().flatten().cloned());
         }
         out.complaints = complaints.take();
         Ok(out)
@@ -71,6 +86,8 @@ impl Rules {
         lua: &Lua,
         chart: &dyn Chart,
         features: &Rc<Vec<Feature>>,
+        model: &[usize],
+        alike: &Rc<Vec<AlikeEdges>>,
         settings: &Settings,
         emitted: &Rc<RefCell<Vec<(usize, String)>>>,
         complaints: &Rc<RefCell<Vec<String>>>,
@@ -95,7 +112,6 @@ impl Rules {
         let types = Arc::clone(c);
         host.set("value_type", lua.create_function(move |_, code: String| Ok(types.simple.get(&code).cloned()))?)?;
 
-        host.set("ids", lua.create_sequence_from((0..features.len()).map(|i| i.to_string()))?)?;
         // One question about one object.
         macro_rules! ask {
             ($name:literal, |$lua:ident, $f:ident, ($($arg:ident: $ty:ty),*)| $answer:expr) => {{
@@ -131,24 +147,35 @@ impl Rules {
             lua.create_sequence_from(values(value, &code, kind, path.is_empty()))
         });
 
-        let edges: Vec<Vec<u32>> = features.iter().map(|f| chart.objects()[f.object].edges.clone()).collect();
-        let mut at_place: HashMap<String, Vec<String>> = HashMap::new();
+        let mut at_place: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, f) in features.iter().enumerate() {
-            for e in &edges[i] {
-                at_place.entry(format!("E{e}")).or_default().push(i.to_string());
+            for e in &chart.objects()[f.object].edges {
+                at_place.entry(format!("E{e}")).or_default().push(i);
             }
             if let Some(p) = f.point {
-                at_place.entry(format!("{:?}", p.map(f64::to_bits))).or_default().push(i.to_string());
+                at_place.entry(format!("{:?}", p.map(f64::to_bits))).or_default().push(i);
             }
         }
+        // The rules read the objects to draw, and those that these touch.
+        let mut read: BTreeSet<usize> = BTreeSet::new();
+        let to_draw = || model.iter().enumerate().filter(|(i, m)| i == *m).map(|(i, _)| i);
+        for i in to_draw() {
+            let edges = alike[i].keys().map(|e| format!("E{e}"));
+            let point = features[i].point.map(|p| format!("{:?}", p.map(f64::to_bits)));
+            read.insert(i);
+            read.extend(edges.chain(point).filter_map(|key| at_place.get(&key)).flatten().copied());
+        }
+        host.set("ids", lua.create_sequence_from(read.iter().map(usize::to_string))?)?;
+        host.set("to_draw", lua.create_sequence_from(to_draw().map(|i| i.to_string()))?)?;
+        let alike = Rc::clone(alike);
         host.set("edges", lua.create_function(move |lua, id: String| {
-            lua.create_sequence_from(id.parse::<usize>().ok().and_then(|i| edges.get(i)).cloned().unwrap_or_default())
+            lua.create_sequence_from(id.parse::<usize>().ok().and_then(|i| alike.get(i)).into_iter().flat_map(|a| a.keys().copied()))
         })?)?;
         let points = Rc::clone(features);
         host.set("features_at", lua.create_function(move |lua, spatial: String| {
             let point = spatial.strip_suffix("#P").and_then(|id| points.get(id.parse::<usize>().ok()?)?.point);
             let key = point.map_or(spatial, |p| format!("{:?}", p.map(f64::to_bits)));
-            lua.create_sequence_from(at_place.get(&key).cloned().unwrap_or_default())
+            lua.create_sequence_from(at_place.get(&key).into_iter().flatten().map(usize::to_string))
         })?)?;
 
         let sink = Rc::clone(emitted);
@@ -172,6 +199,61 @@ impl Rules {
         lua.load("require 'main'").set_name("=s101").exec()?;
         lua.load(include_str!("host.lua")).set_name("=host.lua").call::<()>(Value::Table(host))
     }
+}
+
+/// Of an object that is drawn by its edges: an edge, and all those that have
+/// the same on their other side. The rules need to look at one of them.
+type AlikeEdges = BTreeMap<u32, Vec<u32>>;
+
+fn alike_edges(chart: &dyn Chart, features: &[Feature]) -> Vec<AlikeEdges> {
+    let mut along: HashMap<u32, Vec<usize>> = HashMap::new();
+    let edges = |f: &Feature| &chart.objects()[f.object].edges;
+    for (i, f) in features.iter().enumerate() {
+        for &e in edges(f) {
+            along.entry(e).or_default().push(i);
+        }
+    }
+    let of = |(i, f): (usize, &Feature)| {
+        let mut out = AlikeEdges::new();
+        let mut first = HashMap::new();
+        for &e in edges(f).iter().filter(|_| is_by_edge(f)) {
+            let others: Vec<_> =
+                along[&e].iter().filter(|&&o| o != i).map(|&o| (&features[o].class, &features[o].attributes)).collect();
+            out.entry(*first.entry(others).or_insert(e)).or_default().push(e);
+        }
+        out
+    };
+    features.iter().enumerate().map(of).collect()
+}
+
+/// For each object the first one that is drawn the same: a chart has hundreds
+/// of rocks and pieces of coast that differ only in their place. The rules
+/// need to look at one of them.
+///
+/// They look beyond the object itself in two cases. A depth area is drawn by
+/// what lies across each edge, so each stands for itself. A light is turned
+/// when another one stands at the same point (LightFlareAndDescription), so
+/// what stands there counts too.
+fn models(features: &[Feature]) -> Vec<usize> {
+    let mut at_point: HashMap<[u64; 2], Vec<&str>> = HashMap::new();
+    let place = |f: &Feature| f.point.map(|p| p.map(f64::to_bits));
+    for f in features {
+        if let Some(p) = place(f) {
+            at_point.entry(p).or_default().push(&f.class);
+        }
+    }
+    let mut first = HashMap::new();
+    features
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            if is_by_edge(f) {
+                return i;
+            }
+            let there = place(f).map(|p| &at_point[&p]);
+            *first.entry((&f.class, f.primitive, &f.attributes, f.quality, there)).or_insert(i)
+        })
+        .collect()
 }
 
 pub(crate) fn is_by_edge(f: &Feature) -> bool {
@@ -259,7 +341,7 @@ fn without_class(class: &str, primitive: Primitive, settings: &Settings) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Draw, Object};
+    use crate::Object;
 
     #[derive(Default)]
     struct Sea {
@@ -375,6 +457,44 @@ mod tests {
     }
 
     /// S-52 PresLib 10.1.1: what has no rule is a question mark, not a gap.
+    /// LightFlareAndDescription: a white light leans the other way when an
+    /// all-round light stands at the same point. Objects that are alike are
+    /// drawn once, and these two whites are alike in all but that.
+    #[test]
+    #[ignore = "needs the IHO files: tools/fetch_s101.sh"]
+    fn alike_objects_share_a_drawing_only_with_the_same_company() {
+        let mut sea = Sea::default();
+        let white = [("COLOUR", "1"), ("LITCHR", "2")];
+        for (x, light) in [(0.0, white), (50.0, white), (50.0, [("COLOUR", "3"), ("LITCHR", "2")]), (90.0, white)] {
+            sea.add("LIGHTS", Primitive::Point, &light, &[], vec![[x, 0.0]]);
+        }
+        let turns: Vec<_> = sea
+            .draw()
+            .iter()
+            .map(|items| items.iter().find_map(|i| if let Draw::Symbol { rotation, .. } = &i.draw { Some(*rotation) } else { None }).unwrap())
+            .collect();
+        assert_eq!(turns[0], 135.0);
+        assert_eq!(turns[1], 45.0);
+        assert_eq!(turns[3], 135.0);
+    }
+
+    /// Two edges with the same deep water behind them are both drawn.
+    #[test]
+    #[ignore = "needs the IHO files: tools/fetch_s101.sh"]
+    fn alike_edges_are_all_drawn() {
+        let mut sea = Sea::default();
+        for (column, (from, to)) in [("10", "20"), ("0", "3"), ("10", "20")].into_iter().enumerate() {
+            sea.water(column as u32, from, to);
+        }
+        let mut edges: Vec<u32> = Vec::new();
+        for item in &sea.draw()[1] {
+            if let Draw::Stroke { edges: along, .. } = &item.draw {
+                edges.extend(along);
+            }
+        }
+        assert_eq!(edges, [2, 4]);
+    }
+
     #[test]
     #[ignore = "needs the IHO files: tools/fetch_s101.sh"]
     fn an_unknown_object_is_a_question_mark() {

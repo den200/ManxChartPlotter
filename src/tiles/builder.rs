@@ -1259,12 +1259,8 @@ impl<'a> TileBuilder<'a> {
                 }
             }
 
-            // A free chart by the IHO's S-101 rules, if the user wants that.
-            // Its soundings are drawn as in every chart.
-            let s101 = self
-                .s52_engine
-                .filter(|_| ChartCatalog::is_s57(&ctx.info.path))
-                .and_then(|engine| crate::iho::drawn(ctx.info.id, &ctx.chart, engine));
+            // The soundings are drawn as in every chart.
+            let s101 = self.s52_engine.and_then(|engine| self.by_iho_rules(ctx.info, &ctx.chart, engine));
             if let Some(drawn) = s101 {
                 self.build_drawn(
                     &drawn,
@@ -1642,6 +1638,12 @@ impl<'a> TileBuilder<'a> {
                 self.unread.lock().unwrap().insert(name);
             })
             .ok()
+    }
+
+    /// What to draw for a free chart by the IHO's S-101 rules, if the user
+    /// wants that. Kept, so the first call for a chart does the work.
+    pub fn by_iho_rules(&self, info: &ChartInfo, chart: &ChartData, engine: &S52Engine) -> Option<Arc<crate::iho::Drawn>> {
+        ChartCatalog::is_s57(&info.path).then(|| crate::iho::drawn(info.id, chart, engine)).flatten()
     }
 
     pub fn load_chart(&self, info: &ChartInfo) -> Result<Arc<ChartData>, BuildError> {

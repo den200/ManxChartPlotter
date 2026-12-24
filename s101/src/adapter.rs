@@ -7,11 +7,11 @@
 use std::collections::HashMap;
 
 use crate::catalogue::Catalogue;
-use crate::geometry::{representative_point, Area, Shape};
+use crate::geometry::{representative_point, Area, Outline, Shape};
 use crate::{Chart, Object, Primitive};
 
 /// Attributes: simple ones, and complex ones that hold attributes again.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Node {
     pub simple: Vec<(&'static str, String)>,
     pub named: Vec<(String, String)>,
@@ -420,8 +420,8 @@ pub(crate) fn adapt(chart: &dyn Chart, catalogue: &Catalogue) -> (Vec<Feature>, 
         let point = (o.primitive == Primitive::Point).then(|| parts().first()?.first().copied()).flatten();
         let shape = || match o.primitive {
             Primitive::Point => Shape::Point(point.unwrap_or_default()),
-            Primitive::Line => Shape::Line(parts()),
-            Primitive::Area => Shape::Area(parts()),
+            Primitive::Line => Shape::Line(Outline::new(parts())),
+            Primitive::Area => Shape::Area(Outline::new(parts())),
         };
         let mut a = Node { named: named_attributes(o, &class, catalogue), ..Default::default() };
         names_and_notes(o, &mut a);

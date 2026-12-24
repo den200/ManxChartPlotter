@@ -86,4 +86,4 @@ for i, p in ipairs(host.settings) do
 	parameters[i] = PortrayalCreateContextParameter(p[1], p[2], p[3])
 end
 PortrayalInitializeContextParameters(parameters)
-PortrayalMain()
+PortrayalMain(host.to_draw)

@@ -296,7 +296,10 @@ fn worker_loop(
                             return;
                         }
                         if let Some(info) = catalog.charts.iter().find(|c| c.id == id) {
-                            warmer.load_or_report(info);
+                            let chart = warmer.load_or_report(info);
+                            if let (Some(chart), Some(engine)) = (chart, s52_engine.as_ref()) {
+                                warmer.by_iho_rules(info, &chart, engine);
+                            }
                         }
                     });
                     unread = warmer.unread;

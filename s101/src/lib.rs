@@ -32,7 +32,7 @@ pub struct Settings {
     pub simplified_symbols: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Primitive {
     Point,
     Line,
