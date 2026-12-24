@@ -779,6 +779,12 @@ fn dump_ir_mode(chart_path: &str, out_prefix: &str, limit: Option<usize>) {
         let depth_index =
             DepthAreaIndex::build(&chart.features, chart.header.ref_lat, chart.header.ref_lon);
         let chart_safety = engine.chart_safety_contour(&chart.features);
+        let s101 = engine.settings.s101.then(|| manx::iho::draw(&chart, &engine)).flatten();
+        if let Some(drawn) = &s101 {
+            for complaint in &drawn.complaints {
+                eprintln!("{name}: {complaint}");
+            }
+        }
 
         for (fi, feature) in chart.features.iter().enumerate() {
             // Stable across chart ordering, filtering and single-chart runs, so
@@ -906,6 +912,10 @@ fn dump_ir_mode(chart_path: &str, out_prefix: &str, limit: Option<usize>) {
                 irec["light_arc"] = manx::s52::light_sector_info(feature)
                     .map(|s| serde_json::json!([s.arc_color_token, s.sectr1, s.sectr2, s.arc_radius_mm, s.faint]))
                     .into();
+            }
+            // MANX_S101=1: what the IHO's own rules say, beside it.
+            if let Some(drawn) = &s101 {
+                irec["s101"] = drawn.features[fi].iter().map(manx::iho::to_s52).collect::<Vec<_>>().into();
             }
             writeln!(ir_out, "{}", irec).ok();
             total += 1;

@@ -32,6 +32,7 @@ pub mod geo;
 pub mod guard;
 #[cfg(test)]
 mod hostile;
+pub mod iho;
 pub mod nav;
 pub mod paths;
 pub mod pick;

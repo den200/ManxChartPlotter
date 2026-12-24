@@ -409,6 +409,9 @@ fn display_window(
             });
             ui.checkbox(&mut display.show_text, "Names and light descriptions");
             ui.checkbox(&mut display.show_soundings, "Soundings");
+            if crate::iho::available() {
+                ui.checkbox(&mut display.s101, "Free charts by the new S-101 rules (test)");
+            }
             ui.separator();
             ui.label(RichText::new("Interface size").strong());
             ui.horizontal_wrapped(|ui| {

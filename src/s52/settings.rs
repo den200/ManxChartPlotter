@@ -100,6 +100,9 @@ pub struct MarinerSettings {
     /// depth data: the shading follows the real polygon boundaries, which are
     /// the surveyed contours, and says nothing about the seabed between them.
     pub depth_relief: bool,
+    /// Draw free S-57 charts by the IHO's S-101 rules (`crate::iho`), to
+    /// compare them with this engine. Does nothing without the IHO files.
+    pub s101: bool,
 }
 
 impl Default for MarinerSettings {
@@ -143,6 +146,7 @@ impl Default for MarinerSettings {
             use_super_scamin: false,
             show_meta_objects: false,
             depth_relief: false,
+            s101: false,
         }
     }
 }
@@ -204,6 +208,9 @@ impl MarinerSettings {
         }
         if on("MANX_DEPTH_RELIEF") {
             s.depth_relief = true;
+        }
+        if on("MANX_S101") {
+            s.s101 = true;
         }
         if let Ok(style) = std::env::var("MANX_SYMBOLS") {
             match style.to_ascii_lowercase().as_str() {

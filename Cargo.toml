@@ -9,13 +9,15 @@ license = "GPL-3.0-or-later"
 default-run = "manx"
 
 [workspace]
-members = ["android"]
+members = ["android", "s101"]
 
 [[bin]]
 name = "manx"
 path = "src/bin/manx.rs"
 
 [dependencies]
+# The IHO's S-101 rules, for free charts (a test: src/iho.rs).
+s101 = { path = "s101" }
 # Existing
 anyhow = "1.0"
 log = "0.4"

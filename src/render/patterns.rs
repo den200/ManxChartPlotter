@@ -3,7 +3,6 @@
 //! Renders tiled patterns on area polygons using a texture atlas.
 //! Supports both linear (grid) and staggered (brick) pattern layouts.
 
-use image::GenericImageView;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -15,9 +14,7 @@ static PATTERN_LOOKUP: OnceLock<HashMap<String, u32>> = OnceLock::new();
 /// Get the global pattern lookup table, loading it on first access
 pub fn get_pattern_lookup() -> &'static HashMap<String, u32> {
     PATTERN_LOOKUP.get_or_init(|| {
-        let atlas_json = include_str!("../../assets/patterns/atlas.json");
-        let atlas_data: PatternAtlasJson =
-            serde_json::from_str(atlas_json).expect("Failed to parse patterns atlas.json");
+        let (atlas_data, _) = atlas().expect("Failed to read the pattern atlas");
 
         // Sorted, not HashMap iteration order: the GPU metadata array in
         // PatternRenderer::new() is built from a *separate* parse of the same
@@ -93,6 +90,7 @@ struct PatternMetaGpu {
 struct PatternAtlasJson {
     #[allow(dead_code)]
     version: u32,
+    #[allow(dead_code)]
     atlas_size: [u32; 2],
     patterns: HashMap<String, PatternEntry>,
 }
@@ -117,6 +115,47 @@ struct PatternEntry {
     min_dist: u32,
     #[allow(dead_code)]
     max_dist: u32,
+}
+
+/// Atlas pixels to a unit of S-52 drawings, 0.01 mm.
+const HPGL_SCALE: f32 = 0.1;
+
+/// The atlas, with the IHO's S-101 patterns, where they are there, below the
+/// S-52 ones.
+fn atlas() -> Result<(PatternAtlasJson, image::RgbaImage), Box<dyn std::error::Error>> {
+    let mut data: PatternAtlasJson = serde_json::from_str(include_str!("../../assets/patterns/atlas.json"))?;
+    let mut sheet = image::load_from_memory(include_bytes!("../../assets/patterns/atlas.png"))?.to_rgba8();
+    if let Some(drawings) = crate::iho::drawings() {
+        let colours = crate::iho::palette("DAY_BRIGHT");
+        let drawn: Vec<_> = drawings
+            .patterns
+            .iter()
+            .filter_map(|(name, p)| Some((name, p, drawings.symbol(&p.symbol)?)))
+            .map(|(name, p, symbol)| {
+                let mut picture = crate::iho::picture(symbol, &colours, HPGL_SCALE as f64 * 100.0, 1).2;
+                // This atlas has its first row at the bottom of the glyph.
+                let row = picture.size[0] as usize * 4;
+                picture.rgba = picture.rgba.chunks_exact(row).rev().flatten().copied().collect();
+                (name, p, symbol, picture)
+            })
+            .collect();
+        let places = crate::iho::extend_sheet(&mut sheet, &drawn.iter().map(|d| &d.3).collect::<Vec<_>>());
+        for ((name, pattern, symbol, _), rect) in drawn.iter().zip(places) {
+            let colour = symbol.shapes.iter().find_map(|s| s.fill.clone().or(s.stroke.as_ref().map(|s| s.0.clone())));
+            let entry = PatternEntry {
+                rect,
+                tile_size: [pattern.across[0], pattern.down[1]].map(|mm| (mm * 100.0).round() as u32),
+                pivot: [0; 2],
+                origin: [0; 2],
+                fill_type: if pattern.down[0] == 0.0 { "L" } else { "S" }.into(),
+                colour: colour.unwrap_or_default(),
+                min_dist: 0,
+                max_dist: 0,
+            };
+            data.patterns.insert(format!("{}{name}", crate::iho::PREFIX), entry);
+        }
+    }
+    Ok((data, sheet))
 }
 
 /// Maximum number of pattern types
@@ -196,17 +235,8 @@ impl PatternRenderer {
         surface_format: wgpu::TextureFormat,
         _camera_bind_group_layout: &wgpu::BindGroupLayout,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        // Load atlas PNG
-        let atlas_png = include_bytes!("../../assets/patterns/atlas.png");
-        let atlas_json = include_str!("../../assets/patterns/atlas.json");
-
-        // Parse JSON
-        let atlas_data: PatternAtlasJson = serde_json::from_str(atlas_json)?;
-
-        // Load PNG
-        let img = image::load_from_memory(atlas_png)?;
-        let rgba = img.to_rgba8();
-        let (width, height) = img.dimensions();
+        let (atlas_data, rgba) = atlas()?;
+        let (width, height) = rgba.dimensions();
 
         // Create texture
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -259,8 +289,7 @@ impl PatternRenderer {
         });
 
         // Build metadata array indexed by pattern index
-        let atlas_w = atlas_data.atlas_size[0] as f32;
-        let atlas_h = atlas_data.atlas_size[1] as f32;
+        let (atlas_w, atlas_h) = (width as f32, height as f32);
 
         // Must match get_pattern_lookup()'s ordering exactly — see the note there.
         let mut pattern_names: Vec<_> = atlas_data.patterns.keys().collect();
@@ -275,9 +304,6 @@ impl PatternRenderer {
             };
             MAX_PATTERN_TYPES
         ];
-
-        // HPGL scale used by the rasterized pattern atlas.
-        const HPGL_SCALE: f32 = 0.1;
 
         for (idx, name) in pattern_names.iter().enumerate() {
             if idx >= MAX_PATTERN_TYPES {

@@ -61,6 +61,7 @@ fn settings_hash(settings: &MarinerSettings) -> u64 {
     settings.show_quality_of_data.hash(&mut hasher);
     settings.use_super_scamin.hash(&mut hasher);
     settings.depth_relief.hash(&mut hasher);
+    settings.s101.hash(&mut hasher);
     hasher.finish()
 }
 

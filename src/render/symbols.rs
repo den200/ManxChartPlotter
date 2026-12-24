@@ -6,7 +6,6 @@
 //! Supports 1000+ S-52 symbols via dynamic atlas lookup.
 
 use crate::render::debug_render_mode;
-use image::GenericImageView;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -52,9 +51,7 @@ static SYMBOL_LOOKUP: OnceLock<HashMap<String, u32>> = OnceLock::new();
 /// Get the global symbol lookup table, loading it on first access
 pub fn get_symbol_lookup() -> &'static HashMap<String, u32> {
     SYMBOL_LOOKUP.get_or_init(|| {
-        let atlas_json = include_str!("../../assets/symbols/atlas.json");
-        let atlas_data: AtlasJson =
-            serde_json::from_str(atlas_json).expect("Failed to parse atlas.json");
+        let (atlas_data, _) = atlas("DAY_BRIGHT").expect("Failed to read the symbol atlas");
 
         // Build lookup from symbol name to index
         let mut lookup = HashMap::with_capacity(atlas_data.symbols.len());
@@ -198,6 +195,30 @@ fn atlas_png_for_palette(palette_name: &str) -> (&'static [u8], &'static str) {
     }
 }
 
+/// Texture pixels for each pixel an IHO symbol is shown at.
+const OVERSAMPLE: u32 = 4;
+
+/// The atlas in the colours of a palette. The IHO's S-101 symbols, where they
+/// are there, stand below the S-52 ones.
+fn atlas(palette_name: &str) -> Result<(AtlasJson, image::RgbaImage), Box<dyn std::error::Error>> {
+    let mut data: AtlasJson = serde_json::from_str(include_str!("../../assets/symbols/atlas.json"))?;
+    let mut sheet = image::load_from_memory(atlas_png_for_palette(palette_name).0)?.to_rgba8();
+    if let Some(drawings) = crate::iho::drawings() {
+        let colours = crate::iho::palette(palette_name);
+        // Depths and clearances are written as text.
+        let wanted = drawings.symbols.iter().filter(|(name, _)| !name.starts_with("SOUND") && !name.starts_with("SAFCON"));
+        let mut drawn: Vec<_> =
+            wanted.map(|(name, s)| (name, crate::iho::picture(s, &colours, 3.125, OVERSAMPLE))).collect();
+        drawn.sort_by_key(|(_, (size, ..))| std::cmp::Reverse(size[1]));
+        let places = crate::iho::extend_sheet(&mut sheet, &drawn.iter().map(|(_, (.., p))| p).collect::<Vec<_>>());
+        for ((name, (size, pivot, _)), rect) in drawn.iter().zip(places) {
+            let entry = SymbolEntry { rect: Some(rect), cell: None, size: Some(*size), pivot: *pivot, description: None };
+            data.symbols.insert(format!("{}{name}", crate::iho::PREFIX), entry);
+        }
+    }
+    Ok((data, sheet))
+}
+
 impl SymbolRenderer {
     pub fn new(
         device: &wgpu::Device,
@@ -205,17 +226,8 @@ impl SymbolRenderer {
         surface_format: wgpu::TextureFormat,
         _camera_bind_group_layout: &wgpu::BindGroupLayout,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        // Load atlas PNG
-        let (atlas_png, _) = atlas_png_for_palette("DAY_BRIGHT");
-        let atlas_json = include_str!("../../assets/symbols/atlas.json");
-
-        // Parse JSON
-        let atlas_data: AtlasJson = serde_json::from_str(atlas_json)?;
-
-        // Load PNG
-        let img = image::load_from_memory(atlas_png)?;
-        let rgba = img.to_rgba8();
-        let (width, height) = img.dimensions();
+        let (atlas_data, rgba) = atlas("DAY_BRIGHT")?;
+        let (width, height) = rgba.dimensions();
 
         // Create texture
         let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -539,10 +551,9 @@ impl SymbolRenderer {
         queue: &wgpu::Queue,
         palette_name: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let (atlas_png, atlas_label) = atlas_png_for_palette(palette_name);
-        let img = image::load_from_memory(atlas_png)?;
-        let rgba = img.to_rgba8();
-        let (width, height) = img.dimensions();
+        let (_, atlas_label) = atlas_png_for_palette(palette_name);
+        let (_, rgba) = atlas(palette_name)?;
+        let (width, height) = rgba.dimensions();
 
         if [width, height] != self.atlas_size {
             return Err(format!(

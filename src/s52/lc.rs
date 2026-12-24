@@ -464,6 +464,10 @@ impl LineStyleTable {
         self.by_name.get(name)
     }
 
+    pub fn add(&mut self, symbols: Vec<LineStyleSymbol>) {
+        self.by_name.extend(symbols.into_iter().map(|s| (s.name.clone(), s)));
+    }
+
     /// Get all symbol names
     pub fn names(&self) -> impl Iterator<Item = &String> {
         self.by_name.keys()

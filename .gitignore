@@ -70,3 +70,7 @@ __pycache__/
 
 # Xcode, per user
 xcuserdata/
+
+# The IHO catalogues that tools/fetch_s101.sh downloads: not ours to pass on.
+/s101/iho/
+/s101/iho.new/

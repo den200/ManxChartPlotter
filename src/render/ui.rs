@@ -832,6 +832,8 @@ pub struct DisplayView {
     pub deep_contour_m: f32,
     pub show_text: bool,
     pub show_soundings: bool,
+    /// Draw free charts by the IHO's S-101 rules, to compare.
+    pub s101: bool,
     /// Which way up the chart is drawn.
     pub chart_up: ChartUp,
     /// How opaque the weather colour wash is, 0..1. Enough to read the
@@ -994,6 +996,7 @@ impl Default for DisplayView {
             deep_contour_m: m.deep_contour,
             show_text: m.show_text,
             show_soundings: m.show_soundings,
+            s101: m.s101,
             chart_up: ChartUp::North,
             weather_opacity: DEFAULT_WEATHER_OPACITY,
             size: UiSize::Medium,
@@ -1060,6 +1063,9 @@ impl DisplayView {
         s.deep_contour = s.deep_contour.max(s.safety_contour);
         s.show_text = self.show_text;
         s.show_soundings = self.show_soundings;
+        if !pinned("MANX_S101") {
+            s.s101 = self.s101;
+        }
         s
     }
 }

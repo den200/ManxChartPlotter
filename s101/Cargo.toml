@@ -1,0 +1,14 @@
+# S-57 charts drawn by the IHO's own S-101 rules. Knows nothing of Manx or
+# OpenCPN, so it carries its own licence.
+[package]
+name = "s101"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+quick-xml = "0.31"
+# S-100 Part 13 defines the rules' language as Lua 5.1. Built from its bundled
+# C source, so nothing has to be installed.
+mlua = { version = "0.12", default-features = false, features = ["lua51", "vendored"] }

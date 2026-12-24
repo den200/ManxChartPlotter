@@ -1,0 +1,465 @@
+//! Free S-57 charts drawn by the IHO's own S-101 rules (the `s101` crate),
+//! beside Manx's S-52 engine, to compare the two.
+//!
+//! Needs the IHO files that `tools/fetch_s101.sh` downloads. The o-charts
+//! never come here: their licence is for software derived from OpenCPN.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use s101::symbols::{colours, Colours, Drawings, Symbol};
+use s101::{Draw, Item, Object, Primitive, Rules, Settings};
+
+use crate::s52::settings::{metres, DepthShadeMode};
+use crate::s52::{DisplayCategory, S52Engine};
+use crate::senc::{s57_code_to_acronym, AttributeValue, ChartData, FeatureType};
+
+const FOLDER: &str = "s101/iho";
+
+/// The bridge clearance that is safe, in metres: S-101's own default. Manx
+/// has no setting for it.
+const SAFETY_HEIGHT: f64 = 20.0;
+
+/// Charts whose drawing is kept. A screen shows a few.
+const KEPT: usize = 64;
+
+/// What to draw for a chart.
+pub struct Drawn {
+    /// By the number of the feature in the chart.
+    pub features: Vec<Vec<Item>>,
+    /// Chart edge → the highest priority of a line along it. S-100 9-11.1.7:
+    /// where objects share an edge, only that line is drawn.
+    edges: HashMap<u32, u8>,
+    /// What the rules complained of.
+    pub complaints: Vec<String>,
+}
+
+impl Drawn {
+    /// Whether a line of this priority gives way to another along `edge`.
+    pub fn gives_way(&self, edge: u32, priority: u8) -> bool {
+        self.edges.get(&edge).is_some_and(|&p| p > priority)
+    }
+}
+
+fn rules() -> Option<&'static Rules> {
+    static RULES: OnceLock<Option<Rules>> = OnceLock::new();
+    RULES
+        .get_or_init(|| Rules::load(Path::new(FOLDER)).map_err(|e| log::warn!("no S-101 drawing: {e}")).ok())
+        .as_ref()
+}
+
+/// Whether the IHO files are there.
+pub fn available() -> bool {
+    static THERE: OnceLock<bool> = OnceLock::new();
+    *THERE.get_or_init(|| Path::new(FOLDER).join("feature_catalogue.xml").is_file())
+}
+
+/// Before the name of an IHO drawing, which often has an S-52 namesake.
+pub const PREFIX: &str = "s101/";
+
+/// The IHO's symbols, line styles and patterns.
+pub fn drawings() -> Option<&'static Drawings> {
+    static DRAWINGS: OnceLock<Option<Drawings>> = OnceLock::new();
+    DRAWINGS
+        .get_or_init(|| {
+            let load = || Drawings::load(Path::new(FOLDER)).map_err(|e| log::warn!("no S-101 symbols: {e}")).ok();
+            available().then(load).flatten()
+        })
+        .as_ref()
+}
+
+/// The colours of the IHO's symbols in one of Manx's palettes.
+pub fn palette(name: &str) -> Colours {
+    let name = match name {
+        "DUSK" => "dusk",
+        "NIGHT" => "night",
+        _ => "day",
+    };
+    colours(Path::new(FOLDER), name).map_err(|e| log::warn!("no S-101 colours: {e}")).unwrap_or_default()
+}
+
+/// One millimetre in the units of S-52 drawings.
+const HPGL_PER_MM: f64 = 100.0;
+
+/// The IHO's line styles in the form of the S-52 ones: strokes of a pen, in
+/// hundredths of a millimetre.
+pub fn line_styles() -> Vec<crate::s52::lc::LineStyleSymbol> {
+    let Some(drawings) = drawings() else { return Vec::new() };
+    let convert = |(name, style): &(String, s101::symbols::LineStyle)| {
+        let (interval, symbols) = shortest_repeat(style);
+        let mut hpgl = String::new();
+        let mut run = |points: &[[f64; 2]], width: f64| {
+            let at = |p: &[f64; 2]| p.map(|v| (v * HPGL_PER_MM).round() as i32);
+            for (i, [x, y]) in points.iter().map(at).enumerate() {
+                match i {
+                    0 => hpgl += &format!("SW{};PU{x},{y};", (width / 0.32).round().max(1.0)),
+                    _ => hpgl += &format!("PD{x},{y};"),
+                }
+            }
+        };
+        for [start, length] in &style.dashes {
+            run(&[[*start, 0.0], [start + length, 0.0]], style.width);
+        }
+        for (symbol, place) in symbols {
+            for shape in drawings.symbol(symbol).iter().flat_map(|s| &s.shapes) {
+                let width = shape.stroke.as_ref().map_or(0.32, |s| s.1);
+                for path in &shape.paths {
+                    let moved = |p: &[f64; 2]| [p[0] + place, p[1]];
+                    let points: Vec<_> = path.iter().map(moved).collect();
+                    // A circle is eight strokes, or one dot when it is full.
+                    match (points.len(), &shape.fill) {
+                        (33, Some(_)) => {
+                            let dot = [(points[0][0] + points[16][0]) / 2.0, points[0][1]];
+                            run(&[dot, [dot[0] + 0.01, dot[1]]], points[0][0] - points[16][0]);
+                        }
+                        (33, None) => run(&points.iter().step_by(4).copied().collect::<Vec<_>>(), width),
+                        _ => run(&points, width),
+                    }
+                }
+            }
+        }
+        crate::s52::lc::LineStyleSymbol {
+            name: format!("{PREFIX}{name}"),
+            rcid: 0,
+            width: (interval * HPGL_PER_MM).round() as u32,
+            height: 0,
+            origin_x: 0,
+            origin_y: 0,
+            pivot_x: 0,
+            pivot_y: 0,
+            description: String::new(),
+            hpgl,
+            color_ref: style.colour.clone(),
+        }
+    };
+    drawings.line_styles.iter().map(convert).collect()
+}
+
+/// A line made only of symbols often lists many rounds of the same few: the
+/// first round says it all.
+fn shortest_repeat(style: &s101::symbols::LineStyle) -> (f64, &[(String, f64)]) {
+    let all = &style.symbols;
+    for n in 1..=all.len() / 2 {
+        let step = all[n].1 - all[0].1;
+        let repeats = |i: usize| all[i].0 == all[i - n].0 && (all[i].1 - all[i - n].1 - step).abs() < 0.01;
+        if style.dashes.is_empty() && step > 0.0 && (n..all.len()).all(repeats) {
+            return (step, &all[..n]);
+        }
+    }
+    (style.interval, all)
+}
+
+/// A picture of an IHO symbol, `oversampled` pixels for each of the
+/// `pixels_per_mm` it is shown at: size as shown, pivot from the lower left
+/// corner in parts of the size, and the pixels.
+pub fn picture(
+    symbol: &Symbol,
+    colours: &Colours,
+    pixels_per_mm: f64,
+    oversampled: u32,
+) -> ([u32; 2], [f32; 2], s101::symbols::Picture) {
+    let [left, top, right, bottom] = symbol.bounds();
+    // Whole pixels, with a little room for the soft edge.
+    let size = [right - left, bottom - top].map(|mm| (mm * pixels_per_mm + 0.5).ceil().max(1.0) as u32);
+    let corner = [
+        (left + right - size[0] as f64 / pixels_per_mm) / 2.0,
+        (top + bottom - size[1] as f64 / pixels_per_mm) / 2.0,
+    ];
+    let pivot = [
+        (-corner[0] * pixels_per_mm / size[0] as f64) as f32,
+        (1.0 + corner[1] * pixels_per_mm / size[1] as f64) as f32,
+    ];
+    let scale = pixels_per_mm * oversampled as f64;
+    (size, pivot, symbol.picture(colours, corner, size.map(|s| s * oversampled), scale))
+}
+
+/// Puts pictures below what `sheet` holds, in rows, and says where each went.
+pub fn extend_sheet(sheet: &mut image::RgbaImage, pictures: &[&s101::symbols::Picture]) -> Vec<[u32; 4]> {
+    let (width, height) = sheet.dimensions();
+    let (mut x, mut y, mut row) = (0, height, 0);
+    let places: Vec<[u32; 4]> = pictures
+        .iter()
+        .map(|p| {
+            let [w, h] = p.size;
+            if x + w > width {
+                (x, y, row) = (0, y + row, 0);
+            }
+            let place = [x, y, w, h];
+            // A pixel between two pictures, so that neither shows in the other.
+            (x, row) = (x + w + 1, row.max(h + 1));
+            place
+        })
+        .collect();
+    let mut larger = std::mem::take(sheet).into_raw();
+    larger.resize((width * (y + row) * 4) as usize, 0);
+    for (picture, [x, y, w, _]) in pictures.iter().zip(&places) {
+        for (i, line) in picture.rgba.chunks_exact((w * 4) as usize).enumerate() {
+            let at = (((y + i as u32) * width + x) * 4) as usize;
+            larger[at..at + line.len()].copy_from_slice(line);
+        }
+    }
+    *sheet = image::RgbaImage::from_raw(width, y + row, larger).expect("the size was made to fit");
+    places
+}
+
+pub fn category(item: &Item) -> DisplayCategory {
+    match item.groups.first().map(|g| g / 10_000) {
+        Some(1) => DisplayCategory::Displaybase,
+        Some(2) => DisplayCategory::Standard,
+        _ => DisplayCategory::Other,
+    }
+}
+
+/// S-101 has priorities of 0 to 30, three to each one of S-52.
+pub fn priority(item: &Item) -> u8 {
+    (item.priority / 3).min(9)
+}
+
+/// An item as S-52 writes it, for `manx --dump-ir`.
+pub fn to_s52(item: &Item) -> String {
+    let line = |s: &s101::Stroke| format!("LS({:?},{:.0},{})", s.kind, s.width / 0.32, s.colour);
+    match &item.draw {
+        Draw::Fill { colour, .. } => format!("AC({colour})"),
+        Draw::Pattern(name) => format!("AP({name})"),
+        Draw::Stroke { stroke, edges } if edges.is_empty() => line(stroke),
+        Draw::Stroke { stroke, .. } => format!("{} on some edges", line(stroke)),
+        Draw::LineStyle(name) => format!("LC({name})"),
+        Draw::Symbol { name, .. } => format!("SY({name})"),
+        Draw::Text(text) => format!("TX('{}')", text.text),
+        Draw::Ray { stroke, .. } | Draw::Arc { stroke, .. } => format!("CA({})", line(stroke)),
+    }
+}
+
+/// Whether the mariner has this switched on.
+fn is_shown(item: &Item, class: &str, engine: &S52Engine) -> bool {
+    let s = &engine.settings;
+    // Extras that S-52 leaves off until asked for, and Manx has no switch
+    // for: the shallow water pattern, "more information", "has a date", and
+    // the labels of contours.
+    if item.groups.iter().any(|g| matches!(g, 90000 | 90020 | 90021 | 90022 | 90030 | 90031)) {
+        return false;
+    }
+    match class {
+        "M_QUAL" => s.show_quality_of_data,
+        _ if class.starts_with("M_") && category(item) == DisplayCategory::Other => s.show_meta_objects,
+        _ => s.should_show(category(item)),
+    }
+}
+
+/// A chart as the rules read it.
+struct Cell<'a> {
+    chart: &'a ChartData,
+    objects: Vec<Object>,
+}
+
+impl<'a> Cell<'a> {
+    fn new(chart: &'a ChartData) -> Self {
+        let objects = chart
+            .features
+            .iter()
+            .map(|f| {
+                let refs = match f.feature_type {
+                    FeatureType::Area => f.area_geometry.as_ref().map(|g| &g.edge_refs),
+                    FeatureType::Line => f.line_geometry.as_ref().map(|g| &g.edge_refs),
+                    _ => None,
+                };
+                Object {
+                    class: s57_code_to_acronym(f.type_code).into(),
+                    primitive: match f.feature_type {
+                        FeatureType::Point | FeatureType::Multipoint => Primitive::Point,
+                        FeatureType::Line => Primitive::Line,
+                        FeatureType::Area => Primitive::Area,
+                    },
+                    attributes: f
+                        .attributes
+                        .iter()
+                        .map(|(name, value)| {
+                            let value = match value {
+                                AttributeValue::Integer(v) => v.to_string(),
+                                AttributeValue::Float(v) => v.to_string(),
+                                AttributeValue::String(v) => v.clone(),
+                            };
+                            (name.to_owned(), value)
+                        })
+                        .collect(),
+                    edges: refs.into_iter().flatten().map(|e| e.index()).collect(),
+                }
+            })
+            .collect();
+        Self { chart, objects }
+    }
+}
+
+impl s101::Chart for Cell<'_> {
+    fn objects(&self) -> &[Object] {
+        &self.objects
+    }
+
+    fn parts(&self, object: usize) -> Vec<Vec<[f64; 2]>> {
+        let f = &self.chart.features[object];
+        let edges = &self.chart.edge_table;
+        if let Some(p) = &f.point_geometry {
+            let (rx, ry) = crate::tiles::latlon_to_mercator(self.chart.header.ref_lat, self.chart.header.ref_lon);
+            let (x, y) = crate::tiles::latlon_to_mercator(p.x, p.y);
+            return vec![vec![[x - rx, y - ry]]];
+        }
+        let lines = match (&f.area_geometry, &f.line_geometry) {
+            (Some(g), _) => g.resolve_closed_rings(edges),
+            (_, Some(g)) => g.resolve(edges),
+            _ => Vec::new(),
+        };
+        lines.into_iter().map(|line| line.into_iter().map(|p| p.map(f64::from)).collect()).collect()
+    }
+}
+
+fn settings_for(engine: &S52Engine) -> Settings {
+    let s = &engine.settings;
+    Settings {
+        safety_depth: metres(s.safety_depth),
+        // S-52 and S-101 both take the next deeper contour that the chart has.
+        // The rules find the line in the chart that bounds the water of this depth.
+        safety_contour: metres(s.safety_contour),
+        shallow_contour: metres(s.shallow_contour),
+        deep_contour: metres(s.deep_contour),
+        safety_height: SAFETY_HEIGHT,
+        four_shades: s.depth_shade_mode == DepthShadeMode::FourShades,
+        plain_boundaries: !s.symbolized_boundaries,
+        simplified_symbols: s.simplified_points,
+    }
+}
+
+/// Runs the rules over a chart.
+pub fn draw(chart: &ChartData, engine: &S52Engine) -> Option<Drawn> {
+    let cell = Cell::new(chart);
+    let drawn = crate::guard::caught("the S-101 rules", || rules()?.draw(&cell, &settings_for(engine)).map_err(|e| log::warn!("{e}")).ok());
+    let mut drawn = drawn.ok().flatten()?;
+    let mut edges: HashMap<u32, u8> = HashMap::new();
+    for (i, items) in drawn.objects.iter_mut().enumerate() {
+        let object = &cell.objects[i];
+        items.retain(|item| is_shown(item, &object.class, engine));
+        for item in items.iter() {
+            let along = match &item.draw {
+                Draw::Stroke { edges, .. } if !edges.is_empty() => edges,
+                Draw::Stroke { .. } | Draw::LineStyle(_) => &object.edges,
+                _ => continue,
+            };
+            // A line that goes away when zoomed out must not take the one
+            // below it along.
+            if item.at_every_scale || chart.features[i].scamin().is_none() {
+                for &e in along {
+                    let highest = edges.entry(e).or_default();
+                    *highest = (*highest).max(item.priority);
+                }
+            }
+        }
+    }
+    Some(Drawn { features: drawn.objects, edges, complaints: drawn.complaints })
+}
+
+type Slot = Arc<OnceLock<Option<Arc<Drawn>>>>;
+
+/// What to draw for a chart, kept for the next tile. `None` leaves the chart
+/// to the S-52 engine.
+pub fn drawn(id: u64, chart: &ChartData, engine: &S52Engine) -> Option<Arc<Drawn>> {
+    static KEPT_CHARTS: Mutex<Vec<(u64, String, Slot)>> = Mutex::new(Vec::new());
+    if !engine.settings.s101 || !available() {
+        return None;
+    }
+    let settings = format!("{:?}", engine.settings);
+    let slot = {
+        let mut kept = KEPT_CHARTS.lock().unwrap();
+        let found = kept.iter().position(|(i, s, _)| *i == id && *s == settings);
+        let entry = found.map(|i| kept.remove(i)).unwrap_or_else(|| (id, settings, Slot::default()));
+        let slot = Arc::clone(&entry.2);
+        // The least recently used is first.
+        kept.push(entry);
+        if kept.len() > KEPT {
+            kept.remove(0);
+        }
+        slot
+    };
+    slot.get_or_init(|| draw(chart, engine).map(Arc::new)).clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_of_the_same_symbols_is_cut_to_one_round() {
+        use s101::symbols::LineStyle;
+        let symbols = |all: &[(&str, f64)]| all.iter().map(|(n, p)| (n.to_string(), *p)).collect::<Vec<_>>();
+        let style = LineStyle {
+            interval: 30.2,
+            symbols: symbols(&[("A", 2.0), ("B", 4.0), ("A", 6.0), ("B", 8.0), ("A", 10.0)]),
+            ..Default::default()
+        };
+        assert_eq!(shortest_repeat(&style), (4.0, &style.symbols[..2]));
+        let uneven = LineStyle { symbols: symbols(&[("A", 2.0), ("A", 4.0), ("A", 7.0)]), ..style };
+        assert_eq!(shortest_repeat(&uneven).0, 30.2);
+    }
+
+    /// The point of the symbol that stands on the chart must be where the
+    /// pivot says: a dot there, and a bar far off to the upper right.
+    #[test]
+    fn the_pivot_is_the_origin_of_the_drawing() {
+        let svg = r#"<svg><circle class="fCHBLK" cx="0" cy="0" r="0.5"/><path d="M 1,-9 L 4,-9" class="sCHRED"/></svg>"#;
+        let colours = [("CHBLK".to_string(), [0, 0, 0]), ("CHRED".to_string(), [255, 0, 0])].into();
+        let (size, pivot, picture) = picture(&Symbol::parse(svg).unwrap(), &colours, 3.125, 4);
+        assert_eq!(picture.size, size.map(|s| s * 4));
+        let [w, h] = picture.size.map(|s| s as f32);
+        let (x, y) = ((pivot[0] * w) as u32, ((1.0 - pivot[1]) * h) as u32);
+        let at = ((y * picture.size[0] + x) * 4) as usize;
+        assert_eq!(picture.rgba[at..at + 4], [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn pictures_go_below_the_sheet_and_not_over_each_other() {
+        let mut sheet = image::RgbaImage::from_pixel(10, 4, image::Rgba([9; 4]));
+        let picture = |w: u32, h: u32, c: u8| s101::symbols::Picture { size: [w, h], rgba: vec![c; (w * h * 4) as usize] };
+        let all = [picture(6, 3, 1), picture(3, 2, 2), picture(5, 1, 3)];
+        let places = extend_sheet(&mut sheet, &all.iter().collect::<Vec<_>>());
+        assert_eq!(sheet.get_pixel(9, 3).0, [9; 4], "the old part stays");
+        for (i, [x, y, w, h]) in places.into_iter().enumerate() {
+            for (px, py) in (x..x + w).flat_map(|px| (y..y + h).map(move |py| (px, py))) {
+                assert_eq!(sheet.get_pixel(px, py).0, [i as u8 + 1; 4]);
+            }
+        }
+    }
+
+    /// Every drawing the rules can name must be there. A part of the lines
+    /// would be lost past the shader's limit.
+    #[test]
+    #[ignore = "needs the IHO files: tools/fetch_s101.sh"]
+    fn the_iho_drawings_all_fit() {
+        let drawings = drawings().unwrap();
+        assert!(drawings.symbols.len() > 700 && drawings.patterns.len() == 25);
+        for (name, pattern) in &drawings.patterns {
+            assert!(drawings.symbol(&pattern.symbol).is_some(), "{name}");
+        }
+        for (name, style) in &drawings.line_styles {
+            assert!(style.symbols.iter().all(|(s, _)| drawings.symbol(s).is_some()), "{name}");
+        }
+        for style in line_styles() {
+            let strokes = style.parse_hpgl().segments.len();
+            assert!((1..=crate::render::lc_pattern::MAX_LC_SEGMENTS as usize).contains(&strokes), "{}: {strokes}", style.name);
+        }
+    }
+
+    /// The rules must take every object of real charts. Needs
+    /// `tools/fetch_s101.sh`: run with `--ignored`.
+    #[test]
+    #[ignore = "needs the IHO files: tools/fetch_s101.sh"]
+    fn the_rules_draw_a_real_chart_without_complaint() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/s57-harbour/US5BOSBE.000");
+        let cell = crate::s57::cell::Cell::open(&path).unwrap();
+        let chart = ChartData::parse(crate::s57::senc_encode::encode(&cell)).unwrap();
+        let engine = S52Engine::load("assets/s52/chartsymbols.xml").unwrap();
+        let start = std::time::Instant::now();
+        let drawn = draw(&chart, &engine).expect("the IHO files are there");
+        eprintln!("{} features in {:?}", chart.features.len(), start.elapsed());
+        assert_eq!(drawn.complaints, Vec::<String>::new());
+        assert!(drawn.features.iter().filter(|f| !f.is_empty()).count() > chart.features.len() / 2);
+    }
+}

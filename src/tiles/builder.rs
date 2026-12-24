@@ -26,6 +26,8 @@ use super::{LineBatchKey, TileBounds, TileId};
 use crate::senc::BBoxTileRelation;
 use crate::senc::{ChartCatalog, ChartData, ChartInfo, Feature, ObjectClass, SencError, s57_code_to_acronym};
 
+mod iho;
+
 // ============================================================
 // Shared S-52 Line Lookup Table
 // ============================================================
@@ -41,7 +43,8 @@ static LINE_STYLE_TABLE: OnceLock<Option<LineStyleTable>> = OnceLock::new();
 pub(crate) fn get_line_style_table() -> Option<&'static LineStyleTable> {
     LINE_STYLE_TABLE
         .get_or_init(|| match LineStyleTable::load_from_xml(CHARTSYMBOLS_PATH) {
-            Ok(table) => {
+            Ok(mut table) => {
+                table.add(crate::iho::line_styles());
                 log::info!("Loaded S-52 line style table: {} LC symbols", table.len());
                 Some(table)
             }
@@ -1254,6 +1257,34 @@ impl<'a> TileBuilder<'a> {
                     ));
                     continue;
                 }
+            }
+
+            // A free chart by the IHO's S-101 rules, if the user wants that.
+            // Its soundings are drawn as in every chart.
+            let s101 = self
+                .s52_engine
+                .filter(|_| ChartCatalog::is_s57(&ctx.info.path))
+                .and_then(|engine| crate::iho::drawn(ctx.info.id, &ctx.chart, engine));
+            if let Some(drawn) = s101 {
+                self.build_drawn(
+                    &drawn,
+                    ctx,
+                    &bounds,
+                    &detailed_coverages,
+                    is_background,
+                    &mut iho::Lists {
+                        packet: &mut packet,
+                        areas: &mut all_area_ranges,
+                        lines: &mut polylines_by_key,
+                        styled_lines: &mut lc_polylines,
+                        symbols: &mut all_symbol_priorities,
+                        labels: &mut label_candidates,
+                    },
+                );
+                self.build_soundings(
+                    &ctx.chart, ctx.info, tile_id, &bounds, &mut packet, ctx.ref_mx, ctx.ref_my, &detailed_coverages,
+                );
+                continue;
             }
 
             // Process area features with spatial prefilter
@@ -2638,7 +2669,7 @@ impl<'a> TileBuilder<'a> {
                     push_area_and_pattern_vertex(
                         packet,
                         local,
-                        color_index,
+                        Some(color_index),
                         pattern_id,
                         priority,
                     );
@@ -2652,7 +2683,7 @@ impl<'a> TileBuilder<'a> {
             }
             for vertex in triangulate_fan(&clipped) {
                 let local = self.global_to_vertex(vertex, bounds);
-                push_area_and_pattern_vertex(packet, local, color_index, pattern_id, priority);
+                push_area_and_pattern_vertex(packet, local, Some(color_index), pattern_id, priority);
             }
         }
     }
@@ -4447,16 +4478,18 @@ fn triangle_area_abs(tri: [[f64; 2]; 3]) -> f64 {
 fn push_area_and_pattern_vertex(
     packet: &mut TilePacket,
     position: [f32; 2],
-    color_index: u32,
+    color_index: Option<u32>,
     pattern_id: Option<u32>,
     priority: u8,
 ) {
-    packet.area_vertices.push(AreaVertex {
-        position,
-        color_index,
-        disp_prio: priority as u32,
-        shade: 0.0,
-    });
+    if let Some(color_index) = color_index {
+        packet.area_vertices.push(AreaVertex {
+            position,
+            color_index,
+            disp_prio: priority as u32,
+            shade: 0.0,
+        });
+    }
     if let Some(pattern_id) = pattern_id {
         packet.pattern_vertices.push(crate::render::PatternVertex {
             position,
