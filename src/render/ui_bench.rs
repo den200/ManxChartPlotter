@@ -1,0 +1,304 @@
+//! The interface on a screen of any size, without one: what is written
+//! where, and what a tap on it does. For the tests.
+
+use super::ui::{UiAction, UiState, Views};
+use super::{camera::Camera, chart_view::ChartView};
+use egui::{pos2, vec2, Event, PointerButton, Pos2, Rect};
+
+pub const TABLET: [f32; 2] = [1280.0, 800.0];
+pub const PHONE: [f32; 2] = [390.0, 844.0];
+pub const PHONE_SIDEWAYS: [f32; 2] = [844.0, 390.0];
+
+pub struct Bench {
+    ctx: egui::Context,
+    screen: Rect,
+    pub views: Views,
+    /// The words of the last frame, where they stand, and the part of the
+    /// screen they may show in.
+    words: Vec<(String, Rect, Rect)>,
+}
+
+impl Bench {
+    /// A screen this big, the notice of the first start accepted.
+    pub fn new(size: [f32; 2]) -> Self {
+        let ctx = egui::Context::default();
+        super::ui::style(&ctx);
+        let mut views = Views::default();
+        views.safety.notice_accepted = u32::MAX;
+        Self { ctx, screen: Rect::from_min_size(Pos2::ZERO, size.into()), views, words: Vec::new() }
+    }
+
+    fn state(&self) -> UiState<'static> {
+        let at = crate::geo::LatLon::new(42.34, -70.95);
+        let (x, y) = super::Projection::to_mercator(at.lat, at.lon);
+        let camera = Camera::new(x, y, 10.0, self.screen.width(), self.screen.height());
+        UiState::empty(ChartView { camera, ppp: 1.0 })
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> Vec<UiAction> {
+        let state = self.state();
+        self.show(&state, events)
+    }
+
+    /// One frame with these events.
+    pub fn show(&mut self, state: &UiState<'_>, events: Vec<Event>) -> Vec<UiAction> {
+        let input = egui::RawInput { screen_rect: Some(self.screen), events, ..Default::default() };
+        let mut actions = Vec::new();
+        let (views, fleet) = (&mut self.views, crate::signalk::Fleet::default());
+        let output = self.ctx.run(input, |ctx| super::ui_panels::build(ctx, state, views, &fleet, &mut actions));
+        self.words.clear();
+        for shape in &output.shapes {
+            collect(&shape.shape, shape.clip_rect, &mut self.words);
+        }
+        actions
+    }
+
+    /// Frames enough for windows to have found their size.
+    pub fn settle(&mut self) {
+        for _ in 0..4 {
+            self.frame(Vec::new());
+        }
+    }
+
+    pub fn tap_at(&mut self, at: Pos2) -> Vec<UiAction> {
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        // As a finger does it: there and down at once, and gone afterwards.
+        let mut actions = self.frame(vec![Event::PointerMoved(at), button(true)]);
+        actions.extend(self.frame(vec![button(false), Event::PointerGone]));
+        self.settle();
+        actions
+    }
+
+    /// Where these words can be seen.
+    pub fn find(&self, text: &str) -> Option<Rect> {
+        self.words.iter().find(|(t, r, clip)| t.trim() == text && clip.contains(r.center())).map(|(_, r, _)| *r)
+    }
+
+    pub fn tap(&mut self, text: &str) -> Vec<UiAction> {
+        let at = self.find(text).unwrap_or_else(|| panic!("no \"{text}\" on the screen: {:?}", self.seen()));
+        self.tap_at(at.center())
+    }
+
+    /// Scroll what is under these words until those come into sight.
+    pub fn scroll_to(&mut self, over: &str, text: &str) {
+        let at = self.find(over).unwrap_or_else(|| panic!("no \"{over}\" on the screen: {:?}", self.seen())).center();
+        for _ in 0..40 {
+            if self.find(text).is_some() {
+                return;
+            }
+            let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -30.0), modifiers: Default::default() };
+            self.frame(vec![Event::PointerMoved(at), wheel]);
+            self.settle();
+        }
+        panic!("no \"{text}\" below \"{over}\"");
+    }
+
+    pub fn type_text(&mut self, text: &str) -> Vec<UiAction> {
+        let actions = self.frame(vec![Event::Text(text.into())]);
+        self.settle();
+        actions
+    }
+
+    pub fn seen(&self) -> Vec<&str> {
+        self.words.iter().filter(|(_, r, clip)| clip.contains(r.center())).map(|w| w.0.as_str()).collect()
+    }
+
+    /// What is cut off at a side, and the windows that reach past the screen.
+    pub fn cut_off(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .words
+            .iter()
+            .filter(|(_, r, clip)| clip.is_positive() && r.intersects(clip.expand2(vec2(1e4, 0.0))))
+            .filter(|(_, r, clip)| {
+                let shown = clip.intersect(self.screen);
+                r.left() < shown.left() - 1.0 || r.right() > shown.right() + 1.0
+            })
+            .map(|(t, r, _)| format!("\"{t}\" at {:.0}–{:.0}", r.left(), r.right()))
+            .collect();
+        self.ctx.memory(|m| {
+            for layer in m.layer_ids().filter(|l| m.areas().is_visible(l)) {
+                if let Some(r) = m.area_rect(layer.id).filter(|r| !self.screen.expand(1.0).contains_rect(*r)) {
+                    out.push(format!("a window at {r:?}"));
+                }
+            }
+        });
+        out
+    }
+
+    pub fn corner(&self) -> Pos2 {
+        pos2(self.screen.left() + 3.0, self.screen.top() + 3.0)
+    }
+}
+
+fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+    match shape {
+        egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), clip)),
+        egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SCREENS: [[f32; 2]; 4] = [TABLET, [800.0, 480.0], PHONE, PHONE_SIDEWAYS];
+
+    fn place() -> super::super::ui::PlaceRow {
+        super::super::ui::PlaceRow {
+            name: "Marblehead Harbor".into(),
+            about: "Sea area · 12.3 NM from the boat".into(),
+            at: crate::geo::LatLon::new(42.5, -70.85),
+        }
+    }
+
+    /// Search, type, tap: no tap on the field first, and the whole row is
+    /// the place.
+    #[test]
+    fn a_place_is_typed_at_once_and_its_whole_row_opens_it() {
+        for size in SCREENS {
+            let mut b = Bench::new(size);
+            b.views.search.started = true;
+            b.settle();
+            b.tap("Where to?");
+            assert_eq!(b.type_text("marble"), [UiAction::PlaceSearch], "{size:?}");
+            assert_eq!(b.views.search.query, "marble");
+            b.views.search.results = vec![place()];
+            b.settle();
+            let row = b.find("Marblehead Harbor\nSea area · 12.3 NM from the boat").expect("the row");
+            let actions = b.tap_at(row.right_bottom() - vec2(2.0, 2.0));
+            assert_eq!(actions, [UiAction::PlaceShow { index: 0 }], "{size:?}");
+        }
+    }
+
+    /// The answer to "where to?": when, two warnings and Follow. What can
+    /// sink the boat is never folded away, however much of it there is.
+    #[test]
+    fn a_plan_is_short_until_its_details_are_asked_for() {
+        let grave = "THIS ROUTE GOES AGAINST THE TRAFFIC IN A SHIPPING LANE, near 42°21.0'N 70°54.0'W";
+        let warnings = [grave, "A bridge must open for you", "Goes through a lock", "Too little wind to sail part of the route"];
+        for size in SCREENS {
+            let mut b = Bench::new(size);
+            let route_id = uuid::Uuid::from_u128(7);
+            b.views.weather.planned = Some(super::super::ui::PlannedView {
+                route_id,
+                headline: "Arrive 18:57 · 25 min".into(),
+                warnings: warnings.map(String::from).to_vec(),
+                about: "3.2 NM, 5 waypoints".into(),
+                details: false,
+                name: "Sail to Marblehead".into(),
+                suggested: "Sail to Marblehead".into(),
+            });
+            b.settle();
+            assert!(b.find("Arrive 18:57 · 25 min").is_some(), "{size:?}: {:?}", b.seen());
+            assert!(b.find(warnings[1]).is_some() && b.find(warnings[2]).is_none(), "{size:?}");
+            assert!(b.find("Save").is_none());
+            assert_eq!(b.cut_off(), Vec::<String>::new(), "{size:?}");
+            b.tap("Details (2 more warnings)");
+            assert!(b.find(warnings[3]).is_some(), "{size:?}: {:?}", b.seen());
+            assert!(b.find("Save").is_some(), "{size:?}: {:?}", b.seen());
+            assert_eq!(b.cut_off(), Vec::<String>::new(), "{size:?}");
+            let follow = b.tap("Follow");
+            assert_eq!(follow, [UiAction::RouteActivate { route_id }, UiAction::PlanDismiss], "{size:?}");
+        }
+        let capitals = super::super::ui::PlannedView {
+            route_id: uuid::Uuid::nil(),
+            headline: String::new(),
+            warnings: vec![grave.into(), grave.into(), grave.into(), "A lock".into()],
+            about: String::new(),
+            details: false,
+            name: String::new(),
+            suggested: String::new(),
+        };
+        assert_eq!(capitals.first_warnings(), 3);
+    }
+
+    /// Tapping the chart instead: the window makes way and the next tap is
+    /// the answer.
+    #[test]
+    fn where_to_can_be_answered_on_the_chart() {
+        let mut b = Bench::new(PHONE);
+        b.views.search.started = true;
+        b.settle();
+        b.tap("Where to?");
+        assert_eq!(b.tap("Tap it on the chart"), [UiAction::DismissPick]);
+        assert!(!b.views.search.open);
+        assert!(b.find("Tap where you want to go").is_some(), "{:?}", b.seen());
+    }
+
+    /// What the weather has to say is read in full: the MOB button does not
+    /// stand on it.
+    #[test]
+    fn the_mob_button_does_not_cover_the_weather_message() {
+        for size in SCREENS {
+            let mut b = Bench::new(size);
+            b.views.sheet.show = true;
+            b.settle();
+            let mob = b.find("MOB").expect("the button").expand2(vec2(10.0, 12.0));
+            let text = b.find("No forecast here yet. Press \"Update here\".").expect("the message");
+            assert!(!mob.intersects(text), "{size:?}: {mob:?} on {text:?}");
+        }
+    }
+
+    #[test]
+    fn the_first_notice_can_be_accepted_on_any_screen_whatever_was_tapped_first() {
+        for size in SCREENS {
+            let mut b = Bench::new(size);
+            b.views.safety.notice_accepted = 0;
+            b.settle();
+            b.tap_at(b.corner());
+            assert_eq!(b.views.safety.notice_accepted, 0);
+            let actions = b.tap("I understand");
+            assert_eq!(actions, [UiAction::SafetyChanged], "{size:?}");
+            assert!(b.find("I understand").is_none(), "{size:?}");
+        }
+    }
+
+    /// Every window, on every screen: nothing past a side, where no finger
+    /// can bring it back.
+    #[test]
+    fn no_window_is_cut_off_at_the_side() {
+        let windows: [(&str, fn(&mut Views)); 13] = [
+            ("chart", |_| {}),
+            ("charts", |v| v.shop.open = true),
+            ("connection", |v| v.instruments.open = true),
+            ("boat", |v| v.boat.open = true),
+            ("display", |v| v.display.open = true),
+            ("alarms", |v| v.safety.open = true),
+            ("anchor", |v| v.safety.anchor_open = true),
+            ("guide", |v| v.safety.guide_open = true),
+            ("log", |v| v.logbook.open = true),
+            ("routes", |v| v.routes.open = true),
+            ("weather", |v| v.sheet.show = true),
+            ("weather with news", |v| {
+                v.sheet.show = true;
+                v.sheet.status = "The forecast could not be fetched just now: the server is busy. Try again in a minute.".into();
+                v.wind.status = "The wind forecast could not be fetched".into();
+            }),
+            ("where to", |v| {
+                v.search.open = true;
+                v.search.results = vec![place()];
+            }),
+        ];
+        let mut bad = Vec::new();
+        for size in SCREENS {
+            for (name, open) in windows {
+                let mut b = Bench::new(size);
+                open(&mut b.views);
+                b.settle();
+                if name == "where to" {
+                    b.tap("From the boat, now");
+                }
+                if name == "boat" {
+                    b.scroll_to("Draft", "Advanced");
+                    b.tap("Advanced");
+                }
+                let cut = b.cut_off();
+                if !cut.is_empty() {
+                    bad.push(format!("{name} on {size:?}: {}", cut.join(", ")));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+}

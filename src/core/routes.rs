@@ -84,12 +84,13 @@ impl Core {
     /// Answers whether the tap was claimed.
     pub(crate) fn plan_pick_fill(&mut self, at: crate::geo::LatLon) -> bool {
         let ui = &mut self.views;
-        let Some(target) = ui.plan.picking.take() else { return false };
-        let text = crate::geo::format_latlon(at.lat, at.lon);
-        match target {
-            crate::render::ui::PlanPickTarget::From => ui.plan.from = text,
-            crate::render::ui::PlanPickTarget::To => ui.plan.to = text,
+        match ui.plan.picking.take() {
+            Some(crate::render::ui::PlanPickTarget::From) => ui.plan.from = crate::geo::format_latlon(at.lat, at.lon),
+            // Any tap on the chart asks what is there, and its card is where
+            // to go there from.
+            Some(crate::render::ui::PlanPickTarget::To) | None => return false,
         }
+        ui.search.open = true;
         self.needs_redraw = true;
         true
     }

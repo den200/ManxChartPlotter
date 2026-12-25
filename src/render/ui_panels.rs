@@ -100,7 +100,6 @@ pub fn build(
         shop,
         instruments,
         routes,
-        plan,
         search,
         boat,
         display,
@@ -162,11 +161,8 @@ pub fn build(
     if instruments.open {
         super::ui_instruments::settings(ctx, instruments, sources, actions);
     }
-    if plan.open {
-        goto_window(ctx, plan, weather, &boat.name, actions);
-    }
     if search.open {
-        search_window(ctx, search, actions);
+        where_window(ctx, search, plan, weather, &boat.name, actions);
     }
     if routes.open {
         super::ui_routes::window(ctx, routes, weather, actions);
@@ -450,7 +446,7 @@ fn tap_mode_chip(
     let (text, button) = if let Some(target) = plan.picking {
         let text = match target {
             PlanPickTarget::From => "Tap the chart to set the start",
-            PlanPickTarget::To => "Tap the chart to set the destination",
+            PlanPickTarget::To => "Tap where you want to go",
         };
         (text, "Cancel")
     } else {
@@ -672,7 +668,7 @@ fn pick_card(
                 ui.label(RichText::new(place).weak());
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(!planning, egui::Button::new("Sail here"))
+                        .add_enabled(!planning, crate::render::ui::main_button("Sail here"))
                         .on_hover_text("Weather-routed passage to this place")
                         .clicked()
                     {
@@ -745,61 +741,7 @@ fn plan_card(ctx: &Context, weather: &mut crate::render::ui::WeatherView, action
                         actions.push(UiAction::PlanCancel);
                     }
                 } else if let Some(planned) = weather.planned.as_mut() {
-                    ui.add(egui::Label::new(RichText::new(&weather.status).strong()).wrap());
-                    if let Some(arrival) = &planned.arrival {
-                        ui.label(arrival);
-                    }
-                    if weather.departures.len() > 1 {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Leave").weak());
-                            for (index, d) in weather.departures.iter().enumerate() {
-                                let mut text = RichText::new(&d.label);
-                                if d.best {
-                                    text = text.color(crate::render::theme::current().green).strong();
-                                }
-                                let chip = egui::SelectableLabel::new(index == weather.departure, text);
-                                let answer = ui.add_enabled(d.possible, chip);
-                                let hint = if d.best { format!("Quickest. {}", d.hint) } else { d.hint.clone() };
-                                if answer.on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
-                                    actions.push(UiAction::PlanDeparture { index });
-                                }
-                            }
-                        });
-                    }
-                    let route_id = planned.route_id;
-                    let mut save = false;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Save it as").weak());
-                        let field = ui.add(egui::TextEdit::singleline(&mut planned.name).desired_width(260.0));
-                        save = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        save |= ui
-                            .button("Save")
-                            .on_hover_text("Keep the route under Routes, by this name")
-                            .clicked();
-                    });
-                    let rename = planned.given_name().map(|name| UiAction::RouteRename { route_id, name });
-                    if save {
-                        actions.extend(rename.clone());
-                        actions.push(UiAction::PlanDismiss);
-                    }
-                    ui.horizontal(|ui| {
-                        if ui.button("Follow").on_hover_text("Steer by this route now, and save it").clicked() {
-                            actions.extend(rename);
-                            actions.push(UiAction::RouteActivate { route_id });
-                            actions.push(UiAction::PlanDismiss);
-                        }
-                        if ui
-                            .button("Look at it")
-                            .on_hover_text("Put the whole route on the screen")
-                            .clicked()
-                        {
-                            actions.push(UiAction::RouteShow { route_id });
-                        }
-                        if ui.button("Discard").on_hover_text("Delete this route").clicked() {
-                            actions.push(UiAction::RouteDelete { route_id });
-                            actions.push(UiAction::PlanDismiss);
-                        }
-                    });
+                    planned_card(ui, planned, &weather.departures, weather.departure, actions);
                 } else {
                     ui.add(egui::Label::new(&weather.status).wrap());
                     if ui.button("OK").clicked() {
@@ -819,6 +761,88 @@ fn plan_card(ctx: &Context, weather: &mut crate::render::ui::WeatherView, action
             });
         });
         ui.add_space(4.0);
+    });
+}
+
+/// A finished plan: when she gets there, what to know of it, and Follow.
+/// The other departures, its name and the rest are under Details.
+fn planned_card(
+    ui: &mut egui::Ui,
+    planned: &mut crate::render::ui::PlannedView,
+    departures: &[crate::render::ui::DepartureView],
+    departure: usize,
+    actions: &mut Vec<UiAction>,
+) {
+    let theme = crate::render::theme::current();
+    let route_id = planned.route_id;
+    let rename = planned.given_name().map(|name| UiAction::RouteRename { route_id, name });
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.button("×").on_hover_text("Drop this route").clicked() {
+                actions.push(UiAction::RouteDelete { route_id });
+                actions.push(UiAction::PlanDismiss);
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(&planned.headline).heading().strong()).wrap());
+            });
+        });
+    });
+    let first = planned.first_warnings();
+    let shown = if planned.details { planned.warnings.len() } else { first };
+    for w in &planned.warnings[..shown] {
+        let colour = if crate::render::ui::is_grave(w) { theme.red } else { theme.amber };
+        ui.add(egui::Label::new(RichText::new(w).color(colour)).wrap());
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add(crate::render::ui::main_button("Follow"))
+            .on_hover_text("Steer by this route now, and save it")
+            .clicked()
+        {
+            actions.extend(rename.clone());
+            actions.push(UiAction::RouteActivate { route_id });
+            actions.push(UiAction::PlanDismiss);
+        }
+        let more = match planned.warnings.len() - first {
+            0 => "Details".to_string(),
+            1 => "Details (1 more warning)".to_string(),
+            n => format!("Details ({n} more warnings)"),
+        };
+        if ui.selectable_label(planned.details, more).clicked() {
+            planned.details = !planned.details;
+        }
+    });
+    if !planned.details {
+        return;
+    }
+    ui.label(RichText::new(&planned.about).weak());
+    if departures.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Leave").weak());
+            for (index, d) in departures.iter().enumerate() {
+                let mut text = RichText::new(&d.label);
+                if d.best {
+                    text = text.color(theme.green).strong();
+                }
+                let chip = egui::SelectableLabel::new(index == departure, text);
+                let answer = ui.add_enabled(d.possible, chip);
+                let hint = if d.best { format!("Quickest. {}", d.hint) } else { d.hint.clone() };
+                if answer.on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
+                    actions.push(UiAction::PlanDeparture { index });
+                }
+            }
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        let field = ui.add(crate::render::ui::text_field(&mut planned.name).desired_width(200.0));
+        let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if ui.button("Save").on_hover_text("Keep the route under Routes, by this name").clicked() || entered {
+            actions.extend(rename);
+            actions.push(UiAction::PlanDismiss);
+        }
+        if ui.button("Show all of it").on_hover_text("Put the whole route on the screen").clicked() {
+            actions.push(UiAction::RouteShow { route_id });
+        }
     });
 }
 
@@ -1103,10 +1127,6 @@ fn draw_pin(ctx: &Context, at: [f32; 2], color: egui::Color32) {
     painter.circle_filled(head, 2.5, on_signal);
 }
 
-/// What the position fields accept, for their hover.
-const POSITION_FORMATS: &str = "Press \"Tap the chart\" and then the chart, or type a position:\n\
-    56°24.6'N 10°58.8'E  ·  56 24.6N 10 58.8E  ·  56.41, 10.98";
-
 /// A thin strip along the top. Deliberately thin: the chart is the instrument,
 /// and every row of pixels the interface takes is a row of sea it does not show.
 ///
@@ -1122,7 +1142,6 @@ fn menu_bar(
     shop: &mut ShopView,
     instruments: &mut crate::render::ui::InstrumentView,
     routes: &crate::render::ui::RoutesView,
-    plan: &mut crate::render::ui::PlanView,
     search: &mut crate::render::ui::SearchView,
     boat: &mut crate::render::ui::BoatView,
     display: &mut crate::render::ui::DisplayView,
@@ -1135,18 +1154,11 @@ fn menu_bar(
     egui::TopBottomPanel::top("menu").show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(search.open, "Search")
-                .on_hover_text("Find a marina, a harbour or a town by name")
+                .selectable_label(search.open, "Where to?")
+                .on_hover_text("Find a place by name, or tap it on the chart, and sail or motor there")
                 .clicked()
             {
-                search.open = !search.open;
-            }
-            if ui
-                .selectable_label(plan.open, "Go to…")
-                .on_hover_text("Plan a passage: where from, where to, sail or motor")
-                .clicked()
-            {
-                plan.open = !plan.open;
+                search.toggle();
             }
             if ui.selectable_label(routes.open, "Routes").clicked() {
                 actions.push(UiAction::RoutesOpen);
@@ -1230,123 +1242,46 @@ fn menu_bar(
     });
 }
 
-/// The Go to window: where from, where to, sail or motor — and what the
-/// router should allow for.
+/// The Where to? window: a name off the charts, a position or a tap on the
+/// chart. Whichever it is, the chart goes there with the card any tap opens:
+/// "Sail here", "Motor here".
 ///
-/// The planner's two fields and two verbs used to live in the menu bar,
-/// always on show; its options were at the foot of the Routes list. Most
-/// passages now start from a tap on the chart ("Sail here"), so this is
-/// for the rest: a position typed in, a start that is not the boat, the
-/// options.
-fn goto_window(
+/// The start, the hour and what the router allows for are folded under one
+/// line that says how they stand: most passages are from the boat, now.
+fn where_window(
     ctx: &Context,
+    search: &mut crate::render::ui::SearchView,
     plan: &mut crate::render::ui::PlanView,
     weather: &mut crate::render::ui::WeatherView,
     boat_name: &str,
     actions: &mut Vec<UiAction>,
 ) {
     use crate::render::ui::PlanPickTarget;
-    let mut open = plan.open;
-    let mut changed = false;
-    Window::new("Go to")
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .constrain_to(ctx.available_rect())
-        .default_width(380.0)
-        .show_fitted(ctx, |ui| {
-            let field = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str, target: PlanPickTarget, picking: &mut Option<PlanPickTarget>| {
-                let mut edited = None;
-                ui.horizontal(|ui| {
-                    ui.add_sized([44.0, 32.0], egui::Label::new(RichText::new(label).weak()));
-                    let edit = ui
-                        .add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(190.0))
-                        .on_hover_text(POSITION_FORMATS);
-                    let armed = *picking == Some(target);
-                    if ui
-                        .selectable_label(armed, "Tap the chart")
-                        .on_hover_text("Then tap the place on the chart")
-                        .clicked()
-                    {
-                        *picking = (!armed).then_some(target);
-                    }
-                    edited = Some(edit);
-                });
-                edited.expect("the row was drawn")
-            };
-            let from = field(ui, "From", &mut plan.from, "the boat", PlanPickTarget::From, &mut plan.picking);
-            let to = field(ui, "To", &mut plan.to, "56°24.6'N 10°58.8'E", PlanPickTarget::To, &mut plan.picking);
-            changed = from.changed() || to.changed();
-            // Enter in the destination field is the promise the layout makes:
-            // type where you are going, press enter, sail.
-            let entered = to.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let go = |sail: bool| UiAction::PlanRoute {
-                from: plan.from.clone(),
-                to: plan.to.clone(),
-                sail,
-            };
-            leave_row(ui, &mut plan.leave);
-            ui.add_space(4.0);
-            if ui.checkbox(&mut weather.use_canals, "Use canals and locks").changed() {
-                actions.push(UiAction::SettingsChanged);
-            }
-            ui.horizontal(|ui| {
-                // Greyed while a plan runs rather than looking ready and
-                // ignoring the tap.
-                if (ui
-                    .add_enabled(!weather.busy, egui::Button::new("Sail"))
-                    .on_hover_text("Weather-routed passage on the forecast and the boat's sailing speeds")
-                    .clicked()
-                    || entered)
-                    && !weather.busy
-                {
-                    actions.push(go(true));
-                }
-                if ui
-                    .add_enabled(!weather.busy, egui::Button::new("Motor"))
-                    .on_hover_text("Shortest safe route, no weather")
-                    .clicked()
-                {
-                    actions.push(go(false));
-                }
-            });
-            ui.separator();
-            ui.label(RichText::new("When sailing").strong());
-            super::ui_routes::routing_options(ui, weather, boat_name, actions);
-        });
-    plan.open = open;
-    // A message about the last plan stops being true once the plan's
-    // fields change — an error about a malformed destination must not
-    // outlive the fix.
-    if changed && !weather.busy && weather.planned.is_none() {
-        weather.status.clear();
-    }
-}
-
-/// The Search window: type a name on the charts, pick the place, and the chart goes there
-/// with the same card a tap on it opens — "Sail here", "Motor here".
-fn search_window(ctx: &Context, search: &mut crate::render::ui::SearchView, actions: &mut Vec<UiAction>) {
     if !search.started {
         actions.push(UiAction::PlacesRead);
     }
     let mut open = search.open;
-    Window::new("Search")
+    let mut to_chart = None;
+    Window::new("Where to?")
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
-        .constrain_to(ctx.available_rect())
         .default_width(380.0)
         .show_fitted(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut search.query)
-                        .hint_text("Marina, harbour, town, island…")
-                        .desired_width(340.0),
-                );
-                if field.changed() {
-                    actions.push(UiAction::PlaceSearch);
-                }
-            });
+            let field = ui.add(
+                crate::render::ui::text_field(&mut search.query)
+                    .hint_text("Marina, harbour, town or position")
+                    .desired_width(f32::INFINITY),
+            );
+            if std::mem::take(&mut search.focus) {
+                field.request_focus();
+            }
+            if field.changed() {
+                actions.push(UiAction::PlaceSearch);
+            }
+            // Enter takes the first of them.
+            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !search.results.is_empty() {
+                actions.push(UiAction::PlaceShow { index: 0 });
+            }
             if let Some((done, total)) = search.reading {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -1360,17 +1295,46 @@ fn search_window(ctx: &Context, search: &mut crate::render::ui::SearchView, acti
             } else if search.results.is_empty() && !search.query.trim().is_empty() {
                 ui.label("No place of that name on your charts");
             }
+            if search.query.trim().is_empty() {
+                let size = egui::vec2(ui.available_width(), 44.0);
+                if ui.add(egui::Button::new("Tap it on the chart").min_size(size)).clicked() {
+                    to_chart = Some(PlanPickTarget::To);
+                }
+            }
             ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                 for (index, place) in search.results.iter().enumerate() {
-                    if ui.selectable_label(false, RichText::new(&place.name).strong()).clicked() {
+                    if crate::render::ui::list_row(ui, &place.name, &place.about).clicked() {
                         actions.push(UiAction::PlaceShow { index });
                     }
-                    ui.indent(("place", index), |ui| {
-                        ui.add(egui::Label::new(RichText::new(&place.about).small().weak()).wrap());
-                    });
                 }
             });
+            ui.add_space(4.0);
+            let from = if plan.from.trim().is_empty() { "the boat" } else { plan.from.trim() };
+            let when = plan.leave.map_or("now".to_string(), |t| t.format("%a %H:%M").to_string());
+            egui::CollapsingHeader::new(format!("From {from}, {when}")).id_salt("passage").show_unindented(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_sized([44.0, 32.0], egui::Label::new(RichText::new("From").weak()));
+                    ui.add(crate::render::ui::text_field(&mut plan.from).hint_text("the boat").desired_width(180.0));
+                    if ui.button("On the chart").on_hover_text("Then tap the start on the chart").clicked() {
+                        to_chart = Some(PlanPickTarget::From);
+                    }
+                });
+                leave_row(ui, &mut plan.leave);
+                if ui.checkbox(&mut weather.use_canals, "Use canals and locks").changed() {
+                    actions.push(UiAction::SettingsChanged);
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new("When sailing").strong());
+                super::ui_routes::routing_options(ui, weather, boat_name, actions);
+            });
         });
+    if let Some(target) = to_chart {
+        // Out of the way of the chart, and the card of an earlier tap with
+        // it: the next tap is the answer.
+        open = false;
+        plan.picking = Some(target);
+        actions.push(UiAction::DismissPick);
+    }
     search.open = open;
 }
 
@@ -1435,7 +1399,7 @@ fn free_charts(
     );
     ui.add_space(4.0);
     ui.add(
-        egui::TextEdit::singleline(&mut free.filter)
+        crate::render::ui::text_field(&mut free.filter)
             .hint_text("Find a state…")
             .desired_width(220.0),
     );
@@ -1846,14 +1810,14 @@ fn chart_shop(
                         .show(ui, |ui| {
                             ui.label("Email");
                             ui.add(
-                                egui::TextEdit::singleline(&mut shop.email)
+                                crate::render::ui::text_field(&mut shop.email)
                                     .hint_text("you@example.com")
                                     .desired_width(280.0),
                             );
                             ui.end_row();
                             ui.label("Password");
                             let pw = ui.add(
-                                egui::TextEdit::singleline(&mut shop.password)
+                                crate::render::ui::text_field(&mut shop.password)
                                     .password(true)
                                     .desired_width(280.0),
                             );
@@ -1974,7 +1938,7 @@ fn chart_shop(
                     ui.horizontal(|ui| {
                         ui.label("Name:");
                         let field = ui.add(
-                            egui::TextEdit::singleline(&mut shop.new_system_name)
+                            crate::render::ui::text_field(&mut shop.new_system_name)
                                 .hint_text(if cfg!(target_os = "android") {
                                     "e.g. odroid-manx"
                                 } else {

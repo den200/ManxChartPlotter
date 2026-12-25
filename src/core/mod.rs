@@ -414,9 +414,6 @@ impl Core {
                     }
                 }
             }
-            UiAction::PlanRoute { from, to, sail } => {
-                self.plan_passage(&from, &to, sail);
-            }
             UiAction::PlanCancel => {
                 // The workers notice at their next ring (or simply stay
                 // quiet when they finish); the UI is free at once.
@@ -1006,9 +1003,9 @@ impl Core {
         // `MANX_SAFETY=window|anchor|guide` opens the Alarms window,
         // the Anchor window or
         // the man overboard guide, for captures.
-        // `MANX_GOTO=1` opens the Go to window, for captures.
+        // `MANX_GOTO=1` opens the Where to? window, for captures.
         if std::env::var("MANX_GOTO").is_ok_and(|v| v != "0") {
-            self.views.plan.open = true;
+            self.views.search.open = true;
         }
         match std::env::var("MANX_SAFETY").as_deref() {
             Ok("anchor") => self.views.safety.anchor_open = true,

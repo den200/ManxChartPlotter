@@ -58,10 +58,10 @@ pub(crate) enum RouteNetEvent {
 /// A finished plan, not yet in the store.
 pub(crate) struct ReadyPlan {
     view: crate::render::ui::DepartureView,
-    /// When to leave, unless that is now.
-    leave: Option<chrono::DateTime<chrono::Utc>>,
     route: Option<(crate::nav::Route, Vec<crate::nav::model::Waypoint>)>,
-    summary: String,
+    headline: String,
+    warnings: Vec<String>,
+    about: String,
 }
 
 pub(crate) fn local_hour(t: chrono::DateTime<chrono::Utc>) -> String {
@@ -97,13 +97,14 @@ pub(crate) fn ready_plans(
                 Ok(p) => p,
                 Err(why) => {
                     let view = DepartureView { label: format!("{when}: no"), hint: why, possible: false, best: false };
-                    return ReadyPlan { view, leave, route: None, summary: String::new() };
+                    return ReadyPlan { view, route: None, headline: String::new(), warnings: Vec::new(), about: String::new() };
                 }
             };
-            p.warnings.extend(assumed.clone());
+            p.warnings.splice(0..0, assumed.clone());
             if let (Some(refused), true) = (&refused, i == show) {
                 p.warnings.insert(0, refused.clone());
             }
+            gravest_first(&mut p.warnings);
             if leave.is_some() {
                 p.route.name = format!("{} (leave {})", p.route.name, d.at.with_timezone(&chrono::Local).format("%a %H:%M"));
             }
@@ -116,19 +117,33 @@ pub(crate) fn ready_plans(
                     possible: true,
                     best: best == Some(i),
                 },
-                leave,
-                summary: format!(
-                    "{}: arrival {}{}{}",
-                    p.route.name,
-                    p.arrival.with_timezone(&chrono::Local).format("%a %d %b %H:%M"),
-                    p.agreement.as_ref().map(|a| format!(" — {a}")).unwrap_or_default(),
-                    warnings_suffix(&p.warnings)
+                headline: format!(
+                    "{}Arrive {} · {under_way}",
+                    leave.map(|t| format!("Leave {} · ", local_hour(t))).unwrap_or_default(),
+                    local_hour(p.arrival)
                 ),
+                about: about(&p.route, p.agreement.as_deref()),
+                warnings: p.warnings,
                 route: Some((p.route, p.waypoints)),
             }
         })
         .collect();
     (plans, show)
+}
+
+/// The warnings in capitals before the rest, each as a sentence.
+fn gravest_first(warnings: &mut [String]) {
+    warnings.sort_by_key(|w| !crate::render::ui::is_grave(w));
+    for w in warnings {
+        let mut c = w.chars();
+        *w = c.next().map_or(String::new(), |first| first.to_uppercase().chain(c).collect());
+    }
+}
+
+fn about(route: &crate::nav::Route, agreement: Option<&str>) -> String {
+    let nm: f64 = route.legs.iter().map(|l| l.distance_nm).sum();
+    let agreement = agreement.map(|a| format!(" · {a}")).unwrap_or_default();
+    format!("{nm:.1} NM, {} waypoints{agreement}", route.waypoints.len())
 }
 
 /// What a sailing plan needs of the settings.
@@ -181,17 +196,6 @@ pub(crate) struct JobGuard(pub(crate) std::sync::mpsc::Sender<RouteNetEvent>);
 impl Drop for JobGuard {
     fn drop(&mut self) {
         let _ = self.0.send(RouteNetEvent::JobDone);
-    }
-}
-
-/// The planner's warnings, spelled out after its summary. "(2 warnings)" on
-/// its own hid the ones that matter most — a passage that outruns the
-/// forecast looks exactly as trustworthy as one that does not.
-pub(crate) fn warnings_suffix(warnings: &[String]) -> String {
-    if warnings.is_empty() {
-        String::new()
-    } else {
-        format!(" — warning: {}", warnings.join("; "))
     }
 }
 
@@ -283,7 +287,7 @@ impl Core {
         if !(ui.wind.show || ui.wind.fill) || ui.wind.busy || ui.wind.failed || !loaded {
             return;
         }
-        let uncovered = "the wind field does not reach this view — press Here";
+        let uncovered = "No wind forecast for this part of the chart yet. Press \"Update here\"";
         let past_end = "the wind field ends at";
         if let Some(last) = ends {
             let at = chrono::DateTime::from_timestamp_millis(last)
@@ -399,9 +403,9 @@ impl Core {
         (safety, assumed)
     }
 
-    /// The menu bar's two fields, resolved and dispatched: an empty start
-    /// means the boat, both positions must parse, and the verb picks the
-    /// engine. Every refusal lands in the status line the bar shows.
+    /// Plan between two written positions: an empty start means the boat,
+    /// and `sail` picks the engine. Every refusal lands on the card under
+    /// the chart.
     pub(crate) fn plan_passage(&mut self, from: &str, to: &str, sail: bool) {
         // "From the boat" means from where she is now: a position last
         // heard some time ago would plan a passage from somewhere else.
@@ -430,26 +434,14 @@ impl Core {
                 }
                 // The window has done its job, and it sits where the route
                 // is about to be drawn: the card under the chart takes over.
-                self.views.plan.open = false;
+                self.views.search.open = false;
             }
             (None, _) if from.trim().is_empty() => {
-                // The card's own words: there is no pin by "from" any more;
-                // the start is set in the Go to window.
-                status(self, "No boat position yet. Connect to the boat, or open Go to… \
-                              and set where to start from.");
+                status(self, "Manx does not know where the boat is. Connect to her under More, \
+                              or set a start under Where to?");
             }
-            (None, _) => status(
-                self,
-                "can't read the start — try 56°24.6'N 10°58.8'E or 56.41, 10.98",
-            ),
-            (_, None) if to.trim().is_empty() => status(
-                self,
-                "Where to? Press \"Tap the chart\" beside To, or type a position.",
-            ),
-            (_, None) => status(
-                self,
-                "can't read the destination — try 56°24.6'N 10°58.8'E or 56.41, 10.98",
-            ),
+            (None, _) => status(self, "The start is not a position. Write it as 56°24.6'N 10°58.8'E or 56.41, 10.98"),
+            (_, None) => status(self, "The destination is not a position. Write it as 56°24.6'N 10°58.8'E or 56.41, 10.98"),
         }
     }
 
@@ -496,7 +488,7 @@ impl Core {
     pub(crate) fn show_plan(&mut self, index: usize) {
         let Some(plan) = self.ready_plans.get(index) else { return };
         let Some((route, waypoints)) = plan.route.clone() else { return };
-        let (leave, summary) = (plan.leave, plan.summary.clone());
+        let (headline, mut warnings, about) = (plan.headline.clone(), plan.warnings.clone(), plan.about.clone());
         self.ensure_route_store();
         let planned_id = route.id;
         let suggested = route.name.clone();
@@ -505,18 +497,7 @@ impl Core {
         // A name typed for one departure holds for the next one looked at.
         let name = asked.and_then(|p| p.given_name()).unwrap_or_else(|| suggested.clone());
         let followed = self.route_follow.as_ref().map(|f| f.route_id);
-        // Where the plan gives a time of arrival (the weather router's do),
-        // say it, and how long it takes.
-        let arrival = route.legs.last().and_then(|l| l.plan.as_ref()).map(|p| {
-            let minutes = (p.eta - leave.unwrap_or_else(chrono::Utc::now)).num_minutes();
-            format!(
-                "{}Arrive {} · {}",
-                leave.map(|t| format!("Leave {} · ", t.with_timezone(&chrono::Local).format("%a %H:%M"))).unwrap_or_default(),
-                p.eta.with_timezone(&chrono::Local).format("%a %H:%M"),
-                crate::render::ui::duration_text(minutes)
-            )
-        });
-        let mut summary = summary;
+        let details = asked.is_some_and(|p| p.details);
         if let Some(store) = self.route_store.as_mut() {
             if let Some(old) = before.filter(|id| *id != planned_id && Some(*id) != followed) {
                 let _ = store.delete_route(old);
@@ -526,13 +507,14 @@ impl Core {
             }
             if let Err(e) = store.upsert_route(route) {
                 log::warn!("wx: could not save: {e}");
-                summary = format!("THIS ROUTE COULD NOT BE SAVED and is lost when Manx closes: {e}. {summary}");
+                warnings.insert(0, format!("THIS ROUTE COULD NOT BE SAVED and is lost when Manx closes: {e}"));
             }
         }
         self.views.weather.busy = false;
-        self.views.weather.status = summary;
+        self.views.weather.status.clear();
         self.views.weather.departure = index;
-        self.views.weather.planned = Some(crate::render::ui::PlannedView { route_id: planned_id, arrival, name, suggested });
+        self.views.weather.planned =
+            Some(crate::render::ui::PlannedView { route_id: planned_id, headline, warnings, about, details, name, suggested });
         if let Some(old) = before {
             self.views.routes.visible.remove(&old);
         }
@@ -655,9 +637,13 @@ impl Core {
             Ok(Replanned::NoWay(text)) => {
                 self.views.weather.reroute = Some(RerouteView { text, route_id: None });
             }
-            Ok(Replanned::Better(p, why)) => {
+            Ok(Replanned::Better(mut p, why)) => {
                 let id = p.route.id;
-                let text = format!("{why}. Arrive {}{}", local_hour(p.arrival), warnings_suffix(&p.warnings));
+                gravest_first(&mut p.warnings);
+                let mut text = format!("{why}. Arrive {}", local_hour(p.arrival));
+                for w in &p.warnings {
+                    text += &format!(". {w}");
+                }
                 if let Some(store) = self.route_store.as_mut() {
                     for wp in p.waypoints {
                         store.waypoints.insert(wp);
@@ -780,6 +766,7 @@ impl Core {
         let (mut safety, assumed) = self.safety_from_boat();
         safety.allow_unknown_overhead = under_cables;
         let leave = self.views.plan.leaving(chrono::Utc::now());
+        let motor_kt = self.views.boat.motor_kt;
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -799,9 +786,13 @@ impl Core {
             }
             let _ = tx.send(match result {
                 Ok(mut p) => {
-                    p.warnings.extend(assumed);
+                    p.warnings.splice(0..0, assumed);
+                    gravest_first(&mut p.warnings);
                     p.route.name = name;
                     let nm: f64 = p.route.legs.iter().map(|l| l.distance_nm).sum();
+                    let time = (motor_kt > 0.0)
+                        .then(|| crate::render::ui::duration_text((nm / motor_kt * 60.0).round() as i64))
+                        .map(|t| format!(" · about {t} at {motor_kt:.1} kn"));
                     let plan = ReadyPlan {
                         view: crate::render::ui::DepartureView {
                             label: "Now".into(),
@@ -809,14 +800,9 @@ impl Core {
                             possible: true,
                             best: false,
                         },
-                        leave: None,
-                        summary: format!(
-                            "{}: {:.1} NM, {} waypoints{}",
-                            p.route.name,
-                            nm,
-                            p.route.waypoints.len(),
-                            warnings_suffix(&p.warnings)
-                        ),
+                        headline: format!("{nm:.1} NM{}", time.unwrap_or_default()),
+                        about: about(&p.route, None),
+                        warnings: p.warnings,
                         route: Some((p.route, p.waypoints)),
                     };
                     RouteNetEvent::WxPlanned { plans: vec![plan], show: 0 }

@@ -244,7 +244,7 @@ fn name_field(
     let mut text = ui
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| current.to_string());
-    let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(width));
+    let edit = ui.add(crate::render::ui::text_field(&mut text).desired_width(width));
     if edit.changed() {
         ui.data_mut(|d| d.insert_temp(id, text.clone()));
     }
@@ -767,7 +767,7 @@ pub fn guidance_strip(
 }
 
 /// What the weather router takes into account, in a sailor's words. In the
-/// Go to window, beside the two buttons it governs; it used to be at the
+/// Where to? window, beside the two buttons it governs; it used to be at the
 /// foot of the Routes list, named after its data sources.
 pub fn routing_options(
     ui: &mut egui::Ui,

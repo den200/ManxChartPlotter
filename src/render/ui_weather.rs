@@ -35,7 +35,7 @@ use crate::nav::pointfx::{self, Confidence, PointForecast, Sample};
 
 /// Time spans the axis offers. Twelve hours is "this watch"; three days is
 /// "this passage".
-const SPANS: [(i64, &str); 4] = [(12, "12h"), (24, "24h"), (48, "2d"), (72, "3d")];
+const SPANS: [(i64, &str); 4] = [(12, "12 hours"), (24, "1 day"), (48, "2 days"), (72, "3 days")];
 
 /// The gutter down the left where the lanes are named.
 const GUTTER: f32 = 58.0;
@@ -221,23 +221,19 @@ pub fn sheet(
                     ui.add_space(4.0);
                     lanes(ui, view, now);
                 } else if !view.busy {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(if view.status.is_empty() {
-                            "No forecast here yet — press Here."
-                        } else {
-                            &view.status
-                        })
-                        .small()
-                        .weak(),
-                    );
-                    ui.add_space(4.0);
+                    // Clear of the MOB button, which keeps its corner.
+                    ui.horizontal(|ui| {
+                        ui.add_space(super::ui_routes::MOB_CORNER);
+                        let text = if view.status.is_empty() { "No forecast here yet. Press \"Update here\"." } else { &view.status };
+                        ui.add(egui::Label::new(text).wrap());
+                    });
                 }
             }
         });
 }
 
-/// Title, place, where in time we are looking, and the controls.
+/// Title, place, where in time we are looking, and the controls: on one row
+/// where it holds them, on two where it does not.
 fn header(
     ui: &mut egui::Ui,
     view: &mut SheetView,
@@ -252,16 +248,34 @@ fn header(
     // and on a 7-inch panel the place, the field's status line and the span
     // buttons all printed on top of one another. Reserving the right side
     // first is the only ordering in which the leftover is honest.
+    let narrow = ui.available_width() < NARROW;
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            controls(ui, view, field, now, actions);
-            // Back to reading order for what is left of the row.
+            if ui.button("×").on_hover_text("Close the weather").clicked() {
+                view.show = false;
+            }
+            if !narrow {
+                // Right to left: the last of them first.
+                choices(ui, view, field, actions);
+                time_buttons(ui, view, now, true);
+            }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 title(ui, view, field);
             });
         });
     });
+    if narrow {
+        ui.horizontal(|ui| {
+            time_buttons(ui, view, now, false);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                choices(ui, view, field, actions);
+            });
+        });
+    }
 }
+
+/// Narrower than this the header takes two rows.
+const NARROW: f32 = 620.0;
 
 /// The collapse triangle, the name, the place, and whatever the fetches are
 /// saying. Given a bounded width, so every part of it must be able to shrink.
@@ -333,87 +347,63 @@ fn title(ui: &mut egui::Ui, view: &mut SheetView, field: &crate::render::ui::Win
     }
 }
 
-/// Everything on the right of the header, in right-to-left order.
-fn controls(
-    ui: &mut egui::Ui,
-    view: &mut SheetView,
-    field: &crate::render::ui::WindView,
-    now: i64,
-    actions: &mut Vec<UiAction>,
-) {
+/// What the chart shows of the weather, how much time the sheet shows, and
+/// the forecast for the place on the screen.
+fn choices(ui: &mut egui::Ui, view: &mut SheetView, field: &crate::render::ui::WindView, actions: &mut Vec<UiAction>) {
+    if ui
+        .add_enabled(!view.busy && !field.busy, egui::Button::new("Update here"))
+        .on_hover_text("Get the forecast for the middle of the chart")
+        .clicked()
     {
-        {
-            if ui
-                .add(egui::Button::new("×").frame(false))
-                .on_hover_text("Hide the weather sheet")
-                .clicked()
-            {
-                view.show = false;
+        actions.push(UiAction::WeatherRefreshHere);
+    }
+    ui.menu_button("Show", |ui| {
+        ui.label(RichText::new("On the chart").weak());
+        for (on, name, action) in [
+            (field.fill, "Wind as colours", UiAction::WindFillToggle),
+            (field.show, "Wind as arrows", UiAction::WindToggle),
+            (view.current_field, "Current", UiAction::CurrentFieldToggle),
+        ] {
+            let mut on = on;
+            if ui.checkbox(&mut on, name).changed() {
+                actions.push(action);
             }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    !view.busy && !field.busy,
-                    egui::Button::new("Here"),
-                )
-                .on_hover_text(
-                    "Take the whole forecast for what is on screen now — \
-                     the point, and whichever fields are switched on",
-                )
-                .clicked()
-            {
-                actions.push(UiAction::WeatherRefreshHere);
+        }
+        ui.separator();
+        ui.label(RichText::new("Time across").weak());
+        for (hours, label) in SPANS {
+            if ui.selectable_label(view.span_hours == hours, label).clicked() {
+                view.span_hours = hours;
+                ui.close_menu();
             }
-            if ui
-                .selectable_label(field.show, "Barbs")
-                .on_hover_text("Draw the wind field over the chart as barbs")
-                .clicked()
-            {
-                actions.push(UiAction::WindToggle);
-            }
-            if ui
-                .selectable_label(field.fill, "Fill")
-                .on_hover_text("Wash the chart in the wind's own colour")
-                .clicked()
-            {
-                actions.push(UiAction::WindFillToggle);
-            }
-            if ui
-                .selectable_label(view.current_field, "Set")
-                .on_hover_text("Draw the surface current over the chart")
-                .clicked()
-            {
-                actions.push(UiAction::CurrentFieldToggle);
-            }
-            ui.separator();
+        }
+    });
+}
 
-            // The span picker, then the pan arrows: what you can see, then
-            // where you are looking.
-            for (hours, label) in SPANS.iter().rev() {
-                if ui
-                    .selectable_label(view.span_hours == *hours, *label)
-                    .clicked()
-                {
-                    view.span_hours = *hours;
-                }
-            }
-            let step = view.span_hours * 3_600_000 / 2;
-            if ui.button("▶").on_hover_text("Later").clicked() {
-                let (start, _) = view.window(now);
-                view.window_start_ms = Some(start + step);
-            }
+/// Earlier, now, later. `backwards`: into a row that fills from the right.
+fn time_buttons(ui: &mut egui::Ui, view: &mut SheetView, now: i64, backwards: bool) {
+    let step = view.span_hours * 3_600_000 / 2;
+    let mut order = [-1, 0, 1];
+    if backwards {
+        order.reverse();
+    }
+    for way in order {
+        if way == 0 {
             if ui
                 .add_enabled(!view.at_present(), egui::Button::new("Now"))
-                .on_hover_text("Put the cursor back on the present")
+                .on_hover_text("Back to the present")
                 .clicked()
             {
                 view.cursor_ms = None;
                 view.window_start_ms = None;
             }
-            if ui.button("◀").on_hover_text("Earlier").clicked() {
-                let (start, _) = view.window(now);
-                view.window_start_ms = Some(start - step);
-            }
+        } else if ui
+            .button(if way < 0 { "◀" } else { "▶" })
+            .on_hover_text(if way < 0 { "Earlier" } else { "Later" })
+            .clicked()
+        {
+            let (start, _) = view.window(now);
+            view.window_start_ms = Some(start + way * step);
         }
     }
 }
@@ -562,7 +552,7 @@ fn readout(
         let ended = view.data.as_ref().and_then(|d| d.span()).map(|s| s.1).filter(|end| *end < t);
         if let Some(end) = ended {
             ui.label(format!(
-                "The forecast ended {} {}. Press Here for a new one.",
+                "The forecast ended {} {}. Press \"Update here\" for a new one.",
                 pointfx::local_day(end),
                 pointfx::local_hhmm(end)
             ));

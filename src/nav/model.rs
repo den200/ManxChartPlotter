@@ -350,7 +350,9 @@ impl Route {
     }
 
     pub fn total_distance_nm(&self) -> f64 {
-        self.legs.iter().map(|l| l.distance_nm).sum()
+        // From plain zero: the sum of no legs at all is a negative zero,
+        // which printed as "-0.0 NM".
+        self.legs.iter().fold(0.0, |nm, l| nm + l.distance_nm)
     }
 }
 
@@ -418,6 +420,11 @@ mod tests {
         assert!(normal(8.0) < normal(12.0));
         assert_eq!(normal(12.0), normal(30.0));
         assert_eq!(normal(0.0), normal(10.0));
+    }
+
+    #[test]
+    fn a_route_without_legs_is_zero_long() {
+        assert_eq!(format!("{:.1}", Route::new("one mark").total_distance_nm()), "0.0");
     }
 
     fn set_of(points: &[(&str, f64, f64)]) -> (WaypointSet, Vec<Uuid>) {

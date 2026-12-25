@@ -13,6 +13,7 @@ this have failed if the code were wrong?*
 |---|---|---|---|
 | unit tests | logic, function by function, against spec values | `cargo test` | everywhere, CI |
 | property tests | invariants over random inputs (round-trips, conservation, never-panic) | part of `cargo test` | everywhere, CI |
+| interface bench | every window on a tablet, a 7-inch panel and a phone both ways up: nothing cut off, and what a tap does | part of `cargo test` (`src/render/ui_bench.rs`) | everywhere, CI |
 | OpenCPN oracles | S-52 symbology and S-57 reading, feature by feature | `tools/conformance.sh` | locally |
 | golden images | what actually reaches the screen | `tools/golden.sh` | locally |
 | stress | the suite passes in any time zone, thread count and HOME | `tools/test-stress.sh` | locally |

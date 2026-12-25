@@ -653,7 +653,6 @@ pub fn settings(
         // tap that leaves an empty title bar and no obvious way back.
         .collapsible(false)
         .open(&mut open)
-        .resizable(true)
         .default_width(460.0)
         .show_fitted(ctx, |ui| {
             // Scrolled: on a plotter-sized screen the pages and the tile
@@ -680,10 +679,10 @@ fn connection(ui: &mut egui::Ui, view: &mut InstrumentView, actions: &mut Vec<Ui
         .small()
         .weak(),
     );
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(&mut view.url)
-                .hint_text("openplotter.local  ·  192.168.1.50  ·  demo.signalk.org")
+            crate::render::ui::text_field(&mut view.url)
+                .hint_text("openplotter.local or 192.168.1.50")
                 .desired_width(260.0),
         );
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -819,7 +818,7 @@ fn pages(ui: &mut egui::Ui, view: &mut InstrumentView, actions: &mut Vec<UiActio
             ui.label("Name:");
             let page = view.page;
             changed |= ui
-                .add(egui::TextEdit::singleline(&mut view.pages[page].name).desired_width(140.0))
+                .add(crate::render::ui::text_field(&mut view.pages[page].name).desired_width(140.0))
                 .changed();
             // The last page stays: a bar with no pages has nowhere to put a tile.
             let removable = view.pages.len() > 1;

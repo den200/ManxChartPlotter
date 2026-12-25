@@ -997,7 +997,7 @@ fn search_corridor(
             Err(e) => return Err(e.to_string()),
         }
     }
-    let canals = if safety.use_canals { "" } else { ". Canals and locks are switched off under Go to" };
+    let canals = if safety.use_canals { "" } else { ". Canals and locks are switched off under Where to?" };
     if disconnected {
         return Err(format!("{}{canals}", autoroute::PlanError::Disconnected));
     }

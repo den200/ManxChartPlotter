@@ -172,14 +172,6 @@ pub enum UiAction {
     },
     /// Sail the route the other way round.
     RouteReverse { route_id: uuid::Uuid },
-    /// Plan a passage between two typed positions, straight from the menu
-    /// bar. `from` empty means "the boat, wherever she is"; `sail` picks the
-    /// weather router, otherwise the shortest safe (motor) route.
-    PlanRoute {
-        from: String,
-        to: String,
-        sail: bool,
-    },
     /// Load this folder of charts, replacing whatever is showing.
     ChartFolderOpen { path: String },
     /// Read the same folder again, the view left where it is.
@@ -470,10 +462,15 @@ pub struct CableWayOffer {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedView {
     pub route_id: uuid::Uuid,
-    /// When she gets there and how long it takes, where the plan says —
-    /// "Arrive Tue 16:40 · 4 h 50 min". Weather-routed plans do; the
-    /// shortest safe route is a distance and no more.
-    pub arrival: Option<String>,
+    /// The answer: "Arrive Tue 16:40 · 4 h 50 min" for a plan on the
+    /// weather, "12.3 NM" for the shortest safe route.
+    pub headline: String,
+    /// What to know before following it, the gravest first.
+    pub warnings: Vec<String>,
+    /// How long it is and how the weather models agree on it.
+    pub about: String,
+    /// The card shows everything there is to say and do.
+    pub details: bool,
     /// The name in the card's field, to save the route under.
     pub name: String,
     /// The name it was planned under, which the field starts with.
@@ -481,11 +478,22 @@ pub struct PlannedView {
 }
 
 impl PlannedView {
+    /// How many of the warnings the card shows before its details are asked
+    /// for: two, but every one written in capitals.
+    pub fn first_warnings(&self) -> usize {
+        self.warnings.iter().filter(|w| is_grave(w)).count().max(2).min(self.warnings.len())
+    }
+
     /// The name the crew gave it, if they gave it one.
     pub fn given_name(&self) -> Option<String> {
         let name = self.name.trim();
         (!name.is_empty() && name != self.suggested).then(|| name.to_string())
     }
+}
+
+/// The planner writes in capitals what can sink the boat.
+pub(crate) fn is_grave(warning: &str) -> bool {
+    warning.chars().filter(|c| c.is_alphabetic()).take(4).all(char::is_uppercase)
 }
 
 /// "50 min", "4 h 50 min", "2 d 3 h": a passage's length as a crew says it.
@@ -653,8 +661,8 @@ pub enum PlanPickTarget {
     To,
 }
 
-/// The passage-planning fields in the menu bar. Runtime only: half-typed
-/// coordinates are not worth persisting.
+/// The passage being planned. Runtime only: half-typed coordinates are not
+/// worth persisting.
 #[derive(Default)]
 pub struct PlanView {
     /// Departure, "lat, lon". Empty means the boat's own position.
@@ -664,8 +672,6 @@ pub struct PlanView {
     /// Armed pin: the next chart tap fills this field instead of running
     /// the object query. One tap, then it disarms itself.
     pub picking: Option<PlanPickTarget>,
-    /// The Go to window is open.
-    pub open: bool,
     /// When to leave, if not now.
     pub leave: Option<chrono::DateTime<chrono::Local>>,
 }
@@ -697,10 +703,12 @@ pub struct PlaceRow {
     pub at: crate::geo::LatLon,
 }
 
-/// The Search window: a place by its name on the charts.
+/// The Where to? window: a place by its name on the charts, or its position.
 #[derive(Default)]
 pub struct SearchView {
     pub open: bool,
+    /// The keys go to its field, once.
+    pub focus: bool,
     pub query: String,
     /// The charts' names have been read, or are being.
     pub started: bool,
@@ -709,6 +717,16 @@ pub struct SearchView {
     /// Why the charts could not be read.
     pub status: String,
     pub results: Vec<PlaceRow>,
+}
+
+impl SearchView {
+    /// Its button in the bar: a new question each time.
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+        self.focus = self.open;
+        self.query.clear();
+        self.results.clear();
+    }
 }
 
 /// The routes window and the state of following.
@@ -894,6 +912,32 @@ pub fn stepper(
     decimals: usize,
     suffix: &str,
 ) -> bool {
+    number(ui, value, step, range, decimals, suffix, None)
+}
+
+/// As [`stepper`], for a number that may not have been given: zero reads
+/// "not set", and the first press goes to `first` rather than up from zero.
+pub fn stepper_unset(
+    ui: &mut egui::Ui,
+    value: &mut f64,
+    step: f64,
+    range: std::ops::RangeInclusive<f64>,
+    decimals: usize,
+    suffix: &str,
+    first: f64,
+) -> bool {
+    number(ui, value, step, range, decimals, suffix, Some(first))
+}
+
+fn number(
+    ui: &mut egui::Ui,
+    value: &mut f64,
+    step: f64,
+    range: std::ops::RangeInclusive<f64>,
+    decimals: usize,
+    suffix: &str,
+    first: Option<f64>,
+) -> bool {
     let before = *value;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -902,15 +946,14 @@ pub fn stepper(
         if ui.add_sized([side, side], egui::Button::new("−")).clicked() {
             *value = step_value(*value, -step, lo, hi);
         }
-        ui.add(
-            egui::DragValue::new(value)
-                .speed(0.0)
-                .range(lo..=hi)
-                .fixed_decimals(decimals)
-                .suffix(suffix),
-        );
+        let unset = first.filter(|_| *value == 0.0);
+        let field = egui::DragValue::new(value).speed(0.0).range(lo..=hi);
+        ui.add(match unset {
+            Some(_) => field.custom_formatter(|_, _| "not set".into()),
+            None => field.fixed_decimals(decimals).suffix(suffix),
+        });
         if ui.add_sized([side, side], egui::Button::new("+")).clicked() {
-            *value = step_value(*value, step, lo, hi);
+            *value = unset.unwrap_or_else(|| step_value(*value, step, lo, hi));
         }
     });
     *value != before
@@ -1312,6 +1355,36 @@ pub struct UiState<'a> {
     pub depth_m: Option<f64>,
     /// The logbook window's rows, when it is open.
     pub logbook: super::ui_logbook::LogbookState,
+}
+
+#[cfg(test)]
+impl UiState<'_> {
+    /// A chart with nothing on it.
+    pub fn empty(view: super::chart_view::ChartView) -> Self {
+        Self {
+            picked: None,
+            no_charts: false,
+            view,
+            pick_geo: None,
+            pick_from_boat: None,
+            pick_name: None,
+            pick_id: 0,
+            own_ship: None,
+            ais: Vec::new(),
+            routes: Vec::new(),
+            wind: Vec::new(),
+            wind_fill: Default::default(),
+            current: Vec::new(),
+            alarms: Vec::new(),
+            mob: None,
+            anchor: None,
+            track: Vec::new(),
+            log_track: Vec::new(),
+            log_notes: Vec::new(),
+            depth_m: None,
+            logbook: Default::default(),
+        }
+    }
 }
 
 /// Everything the windows show that is not drawn on the chart, and what the
@@ -1717,18 +1790,50 @@ impl ShowWindow for egui::Window<'_> {
         // the menu bar, out of reach.
         let room = ctx.available_rect();
         let body = (room.height() - TITLE_BAR - 2.0 * margin).max(120.0);
-        let fitted = self.constrain_to(room).max_height(body).vscroll(true);
+        // Nor wider: on a phone its close button was past the right edge.
+        let width = (room.width() - 24.0).max(200.0);
+        // As high as what is in it, up to that.
+        let fitted = self.constrain_to(room).resizable(false).max_height(body);
         let shown = fitted.show(ctx, |ui| {
             ui.spacing_mut().interact_size = interact;
             ui.spacing_mut().icon_width = icon;
-            add_contents(ui)
+            ui.set_max_width(ui.available_width().min(width));
+            egui::ScrollArea::vertical().max_height(body).auto_shrink([false, true]).show(ui, add_contents).inner
         });
         ctx.style_mut(|s| s.spacing = usual);
         shown
     }
 }
 
-fn style(ctx: &egui::Context) {
+/// The one button a window is about, filled: "Follow", "Anchor here". One to
+/// a window, or it says nothing.
+pub(crate) fn main_button(text: &str) -> egui::Button<'static> {
+    let theme = super::theme::current();
+    egui::Button::new(egui::RichText::new(text).strong().color(theme.on_signal_for(theme.accent)))
+        .fill(theme.accent)
+        .min_size(egui::vec2(120.0, 48.0))
+}
+
+/// A line to type in, as high as a button.
+pub(crate) fn text_field(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).margin(egui::Margin::symmetric(8.0, 10.0)).vertical_align(egui::Align::Center)
+}
+
+/// A row of a list, tapped anywhere along it: a name, and under it what
+/// there is to say of it.
+pub(crate) fn list_row(ui: &mut egui::Ui, name: &str, about: &str) -> egui::Response {
+    let theme = super::theme::current();
+    let font = |style: egui::TextStyle| style.resolve(ui.style());
+    let mut text = egui::text::LayoutJob::default();
+    text.append(name, 0.0, egui::TextFormat::simple(font(egui::TextStyle::Button), theme.ink));
+    if !about.is_empty() {
+        text.append(&format!("\n{about}"), 0.0, egui::TextFormat::simple(font(egui::TextStyle::Small), theme.ink_dim));
+    }
+    let size = egui::vec2(ui.available_width(), 44.0);
+    ui.add(egui::Button::new(text).wrap().min_size(size))
+}
+
+pub(crate) fn style(ctx: &egui::Context) {
     use egui::{FontFamily, FontId, TextStyle};
     ctx.set_visuals(super::theme::current().visuals());
     let mut style = (*ctx.style()).clone();
@@ -1800,7 +1905,10 @@ mod display_tests {
     fn a_plan_is_renamed_only_when_the_crew_typed_a_name() {
         let named = |name: &str| PlannedView {
             route_id: uuid::Uuid::nil(),
-            arrival: None,
+            headline: String::new(),
+            warnings: Vec::new(),
+            about: String::new(),
+            details: false,
             name: name.into(),
             suggested: "Sail 42.34N to 42.03N".into(),
         };
