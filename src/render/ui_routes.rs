@@ -735,7 +735,9 @@ pub fn guidance_strip(
                     ahead += &format!(" · {ttg}{unit} to go");
                 }
                 ui.label(ahead);
-                ui.separator();
+                if !crate::render::ui::phone(ui.ctx()) {
+                    ui.separator();
+                }
                 // Off to starboard of the track, the track is to port.
                 let off = g.xte_nm.abs();
                 if off < 0.005 {
@@ -743,7 +745,8 @@ pub fn guidance_strip(
                 } else {
                     let (arrow, side) = if g.xte_nm > 0.0 { ("◀", "port") } else { ("▶", "starboard") };
                     let text = RichText::new(format!("{arrow} Steer to {side}, {off:.2} NM off track"));
-                    ui.label(if off > 0.1 { text.strong() } else { text });
+                    // Whole on one row: "Steer to" and, below it, "port" is misread.
+                    ui.add(egui::Label::new(if off > 0.1 { text.strong() } else { text }).extend());
                 }
                 if can_replan
                     && ui

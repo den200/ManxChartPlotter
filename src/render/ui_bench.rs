@@ -371,6 +371,8 @@ mod tests {
                 assert!(seen.contains(words), "{words} on {size:?}: {seen}");
             }
             assert_eq!(b.cut_off(), Vec::<String>::new(), "{size:?}");
+            let steer = b.find("◀ Steer to port, 0.12 NM off track").expect("the way to steer");
+            assert!(steer.height() < 30.0, "on one row on {size:?}: {steer:?}");
             assert_eq!(b.tap("Stop"), [UiAction::RouteDeactivate]);
         }
     }
