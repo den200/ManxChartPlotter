@@ -538,7 +538,7 @@ pub fn window(
                                     });
                                 }
                                 if row.active {
-                                    if ui.button("Deactivate").clicked() {
+                                    if ui.button("Stop").clicked() {
                                         actions.push(UiAction::RouteDeactivate);
                                     }
                                 } else if ui.button("Activate").clicked() {
@@ -603,7 +603,7 @@ pub fn edit_strip(ctx: &Context, view: &mut RoutesView, actions: &mut Vec<UiActi
     egui::TopBottomPanel::bottom("route-edit-strip").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.add_space(MOB_CORNER);
+            ui.add_space(mob_corner(ui.ctx()));
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&row.name).strong());
@@ -677,36 +677,46 @@ pub fn edit_strip(ctx: &Context, view: &mut RoutesView, actions: &mut Vec<UiActi
 }
 
 /// Room left at the strip's left end for the MOB button, which sits in
-/// that corner of the chart whether or not the strip is showing.
-pub(crate) const MOB_CORNER: f32 = 92.0;
+/// that corner of the chart whether or not the strip is showing. None on a
+/// phone, where the button is in the row at the bottom.
+pub(crate) fn mob_corner(ctx: &Context) -> f32 {
+    if crate::render::ui::phone(ctx) { 6.0 } else { 92.0 }
+}
 
-/// The strip above the instrument bar while a route is active.
 /// The strip, while a route is followed but cannot be steered yet.
 pub fn waiting_strip(ctx: &Context, why: &str) {
     egui::TopBottomPanel::bottom("guidance-strip")
         .exact_height(34.0)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.add_space(MOB_CORNER);
+                ui.add_space(mob_corner(ui.ctx()));
                 ui.label(RichText::new(why).weak());
             });
         });
 }
 
+/// The strip above the instrument bar while a route is active.
 pub fn guidance_strip(
     ctx: &Context,
     g: &Guidance,
-    units: &crate::signalk::UnitPrefs,
     can_replan: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    egui::TopBottomPanel::bottom("guidance-strip")
-        .exact_height(34.0)
-        .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.add_space(MOB_CORNER);
+    egui::TopBottomPanel::bottom("guidance-strip").show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(mob_corner(ui.ctx()));
+            // As many rows as a phone needs: never past its edge.
+            ui.horizontal_wrapped(|ui| {
+                // Last, not first: there it stood where Follow had been, and a
+                // second tap on Follow stopped the route.
+                let stop = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
+                    if ui.button("Stop").on_hover_text("Stop following this route").clicked() {
+                        actions.push(UiAction::RouteDeactivate);
+                    }
+                };
                 if g.finished {
                     ui.label(RichText::new("Route complete").strong());
+                    stop(ui, actions);
                     return;
                 }
                 // "→" is not in egui's default font and draws as a box;
@@ -716,54 +726,37 @@ pub fn guidance_strip(
                 if g.arrived {
                     ui.label(RichText::new("arrived").color(crate::render::theme::current().green));
                 }
-                ui.separator();
-
-                // The steer cue reads as an arrow toward the track: XTE
-                // positive = starboard of track = the track is to port.
-                let (arrow, side) = if g.xte_nm >= 0.0 {
-                    ("◀", "steer port")
-                } else {
-                    ("▶", "steer stbd")
-                };
-                let xte_text = format!("XTE {:.2} NM {arrow}", g.xte_nm.abs());
-                let xte = if g.xte_nm.abs() > 0.1 {
-                    RichText::new(xte_text).strong()
-                } else {
-                    RichText::new(xte_text)
-                };
-                ui.label(xte).on_hover_text(side);
-                ui.separator();
-                ui.label(format!("DTW {:.2} NM", g.dtw_nm));
-                ui.separator();
-                ui.label(format!("BRG {}", crate::geo::format_bearing(g.btw_deg)));
-                if let Some(vmg) = g.vmg_kt {
-                    ui.separator();
-                    // In the speed unit the instruments use.
-                    let r = crate::signalk::Quantity::Speed
-                        .format(vmg * crate::geo::METRES_PER_NM / 3600.0, units);
-                    ui.label(format!("VMG {} {}", r.value, r.unit));
-                    // Time to go, from closing speed — only when actually
-                    // closing; an ETA from a negative VMG is an insult.
-                    if vmg > 0.2 {
-                        let hours = g.dtw_nm / vmg;
-                        ui.separator();
-                        // Rounded as the TTG tile rounds, so the two agree.
-                        let (ttg, unit) = super::ui_instruments::time_to_go(hours);
-                        ui.label(format!("TTG {ttg}{unit}"));
-                    }
+                // How far, where, how long: what the helm asks. Time to go
+                // from the closing speed, and only when actually closing.
+                let mut ahead = format!("{:.2} NM · {}", g.dtw_nm, crate::geo::format_bearing(g.btw_deg));
+                if let Some(vmg) = g.vmg_kt.filter(|v| *v > 0.2) {
+                    // Rounded as the TTG tile rounds, so the two agree.
+                    let (ttg, unit) = super::ui_instruments::time_to_go(g.dtw_nm / vmg);
+                    ahead += &format!(" · {ttg}{unit} to go");
                 }
-                if can_replan {
-                    ui.separator();
-                    if ui
-                        .small_button("Replan")
+                ui.label(ahead);
+                ui.separator();
+                // Off to starboard of the track, the track is to port.
+                let off = g.xte_nm.abs();
+                if off < 0.005 {
+                    ui.label("On track");
+                } else {
+                    let (arrow, side) = if g.xte_nm > 0.0 { ("◀", "port") } else { ("▶", "starboard") };
+                    let text = RichText::new(format!("{arrow} Steer to {side}, {off:.2} NM off track"));
+                    ui.label(if off > 0.1 { text.strong() } else { text });
+                }
+                if can_replan
+                    && ui
+                        .button("Replan")
                         .on_hover_text("Is there a better way from here in the newest forecast? Looked at every three hours by itself.")
                         .clicked()
-                    {
-                        actions.push(UiAction::ReplanNow);
-                    }
+                {
+                    actions.push(UiAction::ReplanNow);
                 }
+                stop(ui, actions);
             });
         });
+    });
 }
 
 /// What the weather router takes into account, in a sailor's words. In the

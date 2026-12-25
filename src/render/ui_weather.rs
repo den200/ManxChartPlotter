@@ -223,7 +223,7 @@ pub fn sheet(
                 } else if !view.busy {
                     // Clear of the MOB button, which keeps its corner.
                     ui.horizontal(|ui| {
-                        ui.add_space(super::ui_routes::MOB_CORNER);
+                        ui.add_space(super::ui_routes::mob_corner(ui.ctx()));
                         let text = if view.status.is_empty() { "No forecast here yet. Press \"Update here\"." } else { &view.status };
                         ui.add(egui::Label::new(text).wrap());
                     });

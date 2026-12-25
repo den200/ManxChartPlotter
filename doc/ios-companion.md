@@ -77,11 +77,12 @@ to each screen.
 
 The same windows and buttons, laid out for a narrow screen, in Manx itself:
 
-- The chart has the whole screen. The menu is one button, within reach of the
-  thumb; it opens a sheet from the bottom with every entry of the menu bar,
-  and closes once one is chosen.
+- The chart comes first. One row at the bottom, under the thumb: MOB, Where
+  to?, Weather, Anchor, More. More opens a sheet with the rest and the
+  day/night colours, and closes once one is chosen. (Built: `ui::phone`.)
 - Always there, never folded away: MOB, a ringing alarm, a lost link.
-- The instruments are one row; a tap opens the rest.
+- The instruments are one low row, beside the buttons when held sideways.
+- No zoom buttons: a phone is pinched.
 - Windows are sheets of the full width, one at a time.
 - Nothing under 44 points, nothing under the notch or the home bar.
 

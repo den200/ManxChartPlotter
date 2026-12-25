@@ -301,4 +301,89 @@ mod tests {
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
+
+    /// A phone's bottom row: MOB and the four, whole, whatever is open; and
+    /// one window at a time over the chart.
+    #[test]
+    fn a_phone_has_one_row_at_the_bottom_and_one_window() {
+        for size in [PHONE, PHONE_SIDEWAYS, [360.0, 640.0]] {
+            let mut b = Bench::new(size);
+            b.settle();
+            assert!(b.find("Routes").is_none() && b.find("Day").is_none(), "behind More");
+            for word in ["MOB", "Where to?", "Weather", "Anchor", "More"] {
+                let at = b.find(word).expect(word);
+                assert!(at.top() > size[1] - 60.0 && at.right() < size[0], "{word} at {at:?} on {size:?}");
+            }
+            b.tap("More");
+            b.settle();
+            for word in ["Night", "Routes", "Charts", "Connection", "Boat", "Display", "Alarms", "Log", "About"] {
+                assert!(b.find(word).is_some(), "{word} on {size:?}");
+            }
+            b.tap("Boat");
+            b.settle();
+            assert!(b.views.boat.open && !b.views.display.more_open);
+            b.tap("Where to?");
+            b.settle();
+            assert!(b.views.search.open && !b.views.boat.open, "one at a time");
+            assert!(b.tap("MOB").iter().any(|a| matches!(a, UiAction::MobMark)), "never covered");
+        }
+    }
+
+    /// The Pi's panel and a tablet keep the bar along the top.
+    #[test]
+    fn a_plotter_keeps_its_bar_at_the_top() {
+        for size in [TABLET, [800.0, 480.0]] {
+            let mut b = Bench::new(size);
+            b.settle();
+            for word in ["Where to?", "Routes", "Weather", "Anchor", "Day", "More"] {
+                assert!(b.find(word).expect(word).bottom() < 60.0, "{word}");
+            }
+        }
+    }
+
+    /// Following a route: how far, where, how long, how to get back on the
+    /// track and how to stop are on the screen, whole, on every screen.
+    #[test]
+    fn the_guidance_is_never_cut_off() {
+        for size in [TABLET, [800.0, 480.0], PHONE, PHONE_SIDEWAYS, [360.0, 640.0]] {
+            let mut b = Bench::new(size);
+            b.views.routes.weather_routed = true;
+            b.views.routes.guidance = Some(crate::nav::Guidance {
+                leg: 0,
+                from: uuid::Uuid::nil(),
+                to: uuid::Uuid::nil(),
+                to_name: "Marblehead Harbor entrance".into(),
+                xte_nm: 0.12, // to starboard of the track
+                btw_deg: 193.0,
+                dtw_nm: 3.0,
+                bod_deg: 193.0,
+                vmg_kt: Some(6.0),
+                dtg_nm: 3.0,
+                sog_kt: Some(6.0),
+                wp_plan_eta: None,
+                dest_plan_eta: None,
+                arrived: false,
+                finished: false,
+            });
+            b.settle();
+            let seen = b.seen().join(" | ");
+            for words in ["3.00 NM · 193°T · 0:30 to go", "Steer to port, 0.12 NM off track", "Replan"] {
+                assert!(seen.contains(words), "{words} on {size:?}: {seen}");
+            }
+            assert_eq!(b.cut_off(), Vec::<String>::new(), "{size:?}");
+            assert_eq!(b.tap("Stop"), [UiAction::RouteDeactivate]);
+        }
+    }
+
+    #[test]
+    fn a_route_page_without_a_route_says_so() {
+        for size in SCREENS {
+            let mut b = Bench::new(size);
+            b.views.instruments.active = true;
+            let page = b.views.instruments.pages.iter().position(|p| p.name == "Route").expect("the built-in route page");
+            b.views.instruments.page = page;
+            b.settle();
+            assert!(b.find("No route followed. Choose one with Where to?").is_some(), "{size:?}: {:?}", b.seen());
+        }
+    }
 }

@@ -28,6 +28,9 @@ use crate::signalk::{catalog, state::Vessel};
 /// enough to hit.
 const BAR_HEIGHT: f32 = 76.0;
 const TILE_WIDTH: f32 = 108.0;
+/// On a phone: lower, and four readings side by side on the narrowest.
+const PHONE_BAR_HEIGHT: f32 = 54.0;
+const PHONE_TILE_WIDTH: f32 = 70.0;
 const VALUE_SIZE: f32 = 30.0;
 const LABEL_SIZE: f32 = 11.0;
 
@@ -48,23 +51,33 @@ pub struct Sources<'a> {
 pub fn bar(ctx: &Context, view: &mut InstrumentView, src: Sources, actions: &mut Vec<UiAction>) {
     // Read the edge before the closure borrows `view`, so the panel choice is
     // not itself part of the borrow.
-    let position = view.position;
+    let mut position = view.position;
     // An empty page still shows, when there are others to swipe to — or the
     // bar would vanish and take the way back with it.
     if position == BarPosition::Hidden || (view.tiles().is_empty() && view.pages.len() < 2) {
         return;
     }
 
+    if beside_buttons(ctx, view) {
+        return;
+    }
+    // Down a side it would take a third of a phone.
+    let phone = crate::render::ui::phone(ctx);
+    if phone && matches!(position, BarPosition::Left | BarPosition::Right) {
+        position = BarPosition::Bottom;
+    }
+    let height = if phone && !view.tiles().iter().any(|t| t == catalog::WIND_ROSE) { PHONE_BAR_HEIGHT } else { BAR_HEIGHT };
+
     match position {
         BarPosition::Top => {
             egui::TopBottomPanel::top("instrument-bar")
-                .exact_height(BAR_HEIGHT)
+                .exact_height(height)
                 .show_separator_line(true)
                 .show(ctx, |ui| strip(ui, view, src, false, actions));
         }
         BarPosition::Bottom => {
             egui::TopBottomPanel::bottom("instrument-bar")
-                .exact_height(BAR_HEIGHT)
+                .exact_height(height)
                 .show_separator_line(true)
                 .show(ctx, |ui| strip(ui, view, src, false, actions));
         }
@@ -83,6 +96,29 @@ pub fn bar(ctx: &Context, view: &mut InstrumentView, src: Sources, actions: &mut
                 .show(ctx, |ui| strip(ui, view, src, true, actions));
         }
         BarPosition::Hidden => {}
+    }
+}
+
+/// What a phone's readings and their dots take, side by side.
+const PHONE_STRIP: f32 = 380.0;
+
+/// Whether the readings share the bottom row with the buttons: on a phone
+/// held sideways, where every line of height is the chart's.
+fn beside_buttons(ctx: &Context, view: &InstrumentView) -> bool {
+    crate::render::ui::phone(ctx)
+        && ctx.screen_rect().width() >= PHONE_STRIP + 360.0
+        && view.position != BarPosition::Hidden
+        && !view.tiles().iter().any(|t| t == catalog::WIND_ROSE)
+}
+
+/// The readings at the right of a phone's bottom row, when they go there.
+pub fn bar_beside(ui: &mut egui::Ui, view: &mut InstrumentView, src: Sources, actions: &mut Vec<UiAction>) {
+    if beside_buttons(ui.ctx(), view) {
+        egui::SidePanel::right("instrument-bar")
+            .exact_width(PHONE_STRIP)
+            .resizable(false)
+            .frame(egui::Frame::none())
+            .show_inside(ui, |ui| strip(ui, view, src, false, actions));
     }
 }
 
@@ -115,7 +151,12 @@ fn strip(
     }
     ui.horizontal_centered(|ui| {
         ui.add_space(6.0);
-        let size = Vec2::new(TILE_WIDTH, BAR_HEIGHT - 12.0);
+        let phone = crate::render::ui::phone(ui.ctx());
+        let (width, height) = if phone { (PHONE_TILE_WIDTH, ui.available_height()) } else { (TILE_WIDTH, BAR_HEIGHT - 12.0) };
+        let size = Vec2::new(width, height);
+        if phone {
+            ui.spacing_mut().item_spacing.x = 2.0;
+        }
         if !view.active {
             not_connected(ui, view, actions);
         } else {
@@ -165,6 +206,11 @@ fn waiting_for_gps(ui: &mut egui::Ui, view: &InstrumentView, vessel: &Vessel) {
 /// square `rose` wide: as tall as the bar across the screen, as wide as the
 /// strip down a side.
 fn tiles(ui: &mut egui::Ui, view: &mut InstrumentView, src: Sources, size: Vec2, rose: f32) {
+    // A page of nothing but the route, and no route: a row of dashes says less.
+    if src.route.is_none() && !view.tiles().is_empty() && view.tiles().iter().all(|t| catalog::is_route_tile(t)) {
+        ui.label("No route followed. Choose one with Where to?");
+        return;
+    }
     for path in view.tiles().to_vec() {
         let response = if path == catalog::WIND_ROSE {
             wind_rose(ui, src.vessel, view, rose)
@@ -288,7 +334,7 @@ fn tile(
 
     // Label, quiet and above.
     painter.text(
-        rect.center_top() + Vec2::new(0.0, 8.0),
+        rect.center_top() + Vec2::new(0.0, if size.x < TILE_WIDTH { 3.0 } else { 8.0 }),
         Align2::CENTER_TOP,
         catalog::label_for(path).to_uppercase(),
         FontId::proportional(LABEL_SIZE),
@@ -322,7 +368,7 @@ fn tile(
         text.clone(),
         // Monospace so digits are the same width: 11.1 and 88.8 must occupy
         // exactly the same space or the bar shivers as the boat moves.
-        FontId::monospace(VALUE_SIZE),
+        FontId::monospace(value_size(size)),
         colour,
     );
     let text_pos = value_pos - Vec2::new(galley.size().x / 2.0, galley.size().y / 2.0);
@@ -400,7 +446,7 @@ fn route_tile(
     let strong = ui.visuals().strong_text_color();
 
     painter.text(
-        rect.center_top() + Vec2::new(0.0, 8.0),
+        rect.center_top() + Vec2::new(0.0, if size.x < TILE_WIDTH { 3.0 } else { 8.0 }),
         Align2::CENTER_TOP,
         catalog::label_for(id).to_uppercase(),
         FontId::proportional(LABEL_SIZE),
@@ -414,7 +460,7 @@ fn route_tile(
     };
 
     let value_pos = rect.center() + Vec2::new(0.0, 6.0);
-    let galley = painter.layout_no_wrap(text, FontId::monospace(VALUE_SIZE), colour);
+    let galley = painter.layout_no_wrap(text, FontId::monospace(value_size(size)), colour);
     let text_pos = value_pos - galley.size() / 2.0;
     painter.galley(text_pos, galley.clone(), colour);
     if !unit.is_empty() {
@@ -435,6 +481,11 @@ fn route_tile(
         Some(g) => format!("{about}\nTo {}", g.to_name),
         None => format!("{about}\nNo route is being followed"),
     })
+}
+
+/// The figures: large, and what fits the tile on a phone.
+fn value_size(tile: Vec2) -> f32 {
+    if tile.x < TILE_WIDTH { 21.0 } else { VALUE_SIZE }
 }
 
 /// Below this closing speed, in knots, a time to go is not worth showing:

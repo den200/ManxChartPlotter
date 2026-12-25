@@ -838,6 +838,9 @@ pub enum ChartDetail {
 pub struct DisplayView {
     #[serde(skip)]
     pub open: bool,
+    /// A phone's "More" list is showing.
+    #[serde(skip)]
+    pub more_open: bool,
     pub palette: Palette,
     pub detail: ChartDetail,
     /// Safety depth = the boat's draft + `clearance_m`, and the safety
@@ -1029,6 +1032,7 @@ impl Default for DisplayView {
         let m = crate::s52::MarinerSettings::default();
         Self {
             open: false,
+            more_open: false,
             palette: Palette::Day,
             detail: ChartDetail::All,
             depth_from_draft: true,
@@ -1748,6 +1752,17 @@ fn layer_is_interface(layer: egui::LayerId, in_chart: bool) -> bool {
 const TITLE_BAR: f32 = 44.0;
 const CLOSE_BUTTON: f32 = 24.0;
 
+/// Whether the interface is laid out for a phone: its shorter side is under
+/// 460 points. The widest iPhone is 440; the Pi's 7-inch panel, 480 high, and
+/// every tablet get the ordinary layout.
+///
+/// On a phone the chart comes first: one row of buttons at the bottom, under
+/// the thumb, with everything else behind "More", and windows that rise from
+/// that row, one at a time.
+pub(crate) fn phone(ctx: &egui::Context) -> bool {
+    ctx.screen_rect().size().min_elem() < 460.0
+}
+
 /// `Window::show`, with a title bar that fits its title.
 ///
 /// egui 0.29 paints the bar as tall as the title's font plus the window
@@ -1795,15 +1810,28 @@ impl ShowWindow for egui::Window<'_> {
         // the whole window, and its title bar and close button went under
         // the menu bar, out of reach.
         let room = ctx.available_rect();
-        let body = (room.height() - TITLE_BAR - 2.0 * margin).max(120.0);
+        let mut body = (room.height() - TITLE_BAR - 2.0 * margin).max(120.0);
         // Nor wider: on a phone its close button was past the right edge.
         let width = (room.width() - 24.0).max(200.0);
         // As high as what is in it, up to that.
-        let fitted = self.constrain_to(room).resizable(false).max_height(body);
+        let mut fitted = self.constrain_to(room).resizable(false).collapsible(false);
+        let mut least = 0.0;
+        if phone(ctx) {
+            // A sheet along the bottom, the chart still in sight above it
+            // when the phone is upright.
+            fitted = fitted.anchor(egui::Align2::CENTER_BOTTOM, egui::Vec2::ZERO);
+            body -= 10.0;
+            if room.height() > room.width() {
+                body *= 0.7;
+            }
+            least = width.min(480.0);
+        }
+        let fitted = fitted.max_height(body);
         let shown = fitted.show(ctx, |ui| {
             ui.spacing_mut().interact_size = interact;
             ui.spacing_mut().icon_width = icon;
-            ui.set_max_width(ui.available_width().min(width));
+            ui.set_max_width(ui.available_width().max(least).min(width));
+            ui.set_min_width(least);
             egui::ScrollArea::vertical().max_height(body).auto_shrink([false, true]).show(ui, add_contents).inner
         });
         ctx.style_mut(|s| s.spacing = usual);

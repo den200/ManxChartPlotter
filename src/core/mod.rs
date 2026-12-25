@@ -859,6 +859,9 @@ impl Core {
         // settings-level ones.
         for open in [
             &mut self.views.safety.guide_open,
+            &mut self.views.display.more_open,
+            &mut self.views.search.open,
+            &mut self.views.safety.anchor_open,
             &mut self.views.logbook.open,
             &mut self.views.safety.open,
             &mut self.views.display.open,

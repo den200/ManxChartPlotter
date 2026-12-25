@@ -95,6 +95,30 @@ pub fn build(
         super::ui_ownship::draw(ctx, chart, ship);
     }
 
+    // A copy, so the strip that edits the route can have `routes` to itself.
+    let guidance = routes.guidance.clone();
+    let sources = super::ui_instruments::Sources {
+        vessel: &fleet.own,
+        route: guidance.as_ref(),
+    };
+    let phone = crate::render::ui::phone(ctx);
+    if phone {
+        one_window(
+            ctx,
+            [
+                &mut search.open,
+                &mut shop.open,
+                &mut instruments.open,
+                &mut routes.open,
+                &mut boat.open,
+                &mut display.open,
+                &mut safety.open,
+                &mut safety.anchor_open,
+                &mut logbook.open,
+                &mut display.more_open,
+            ],
+        );
+    }
     menu_bar(
         ctx,
         shop,
@@ -107,18 +131,14 @@ pub fn build(
         safety,
         logbook,
         state.anchor.is_some(),
+        state.mob.is_some(),
+        sources,
         actions,
     );
     // The instrument bar takes the bottom edge first. egui gives the outermost
     // edge to the panel declared first, so declaring the strip first — as this
     // did — put the strip *below* the bar, hard against the screen edge under
     // the helm's hand, which is the opposite of what was wanted.
-    // A copy, so the strip that edits the route can have `routes` to itself.
-    let guidance = routes.guidance.clone();
-    let sources = super::ui_instruments::Sources {
-        vessel: &fleet.own,
-        route: guidance.as_ref(),
-    };
     super::ui_instruments::bar(ctx, instruments, sources, actions);
     // What the menu bar and the instruments leave. The MOB button is
     // anchored to this and to nothing declared later: the guidance strip
@@ -126,7 +146,7 @@ pub fn build(
     // them. A control reached for in a hurry has to be where it was.
     let chart_floor = ctx.available_rect();
     if let Some(ref g) = routes.guidance {
-        super::ui_routes::guidance_strip(ctx, g, &instruments.units, routes.weather_routed && !weather.busy, actions);
+        super::ui_routes::guidance_strip(ctx, g, routes.weather_routed && !weather.busy, actions);
     } else if let Some(ref why) = routes.guidance_waiting {
         super::ui_routes::waiting_strip(ctx, why);
     }
@@ -203,7 +223,9 @@ pub fn build(
         state.own_ship.is_some(),
         actions,
     );
-    super::ui_safety::mob_button(ctx, chart_floor, state.mob.is_some(), actions);
+    if !phone {
+        super::ui_safety::mob_button(ctx, chart_floor, state.mob.is_some(), actions);
+    }
     if let Some(ref mob) = state.mob {
         super::ui_safety::mob_panel(ctx, chart_floor, mob, safety, actions);
     } else {
@@ -648,7 +670,7 @@ fn pick_card(
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             // Clear of the MOB button's corner.
-            ui.add_space(super::ui_routes::MOB_CORNER);
+            ui.add_space(super::ui_routes::mob_corner(ui.ctx()));
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     let title = name
@@ -729,7 +751,7 @@ fn plan_card(ctx: &Context, weather: &mut crate::render::ui::WeatherView, action
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             // Clear of the MOB button's corner.
-            ui.add_space(super::ui_routes::MOB_CORNER);
+            ui.add_space(super::ui_routes::mob_corner(ui.ctx()));
             // The words on lines of their own, as many as they need: a
             // warning about the route is the part not to cut short.
             ui.vertical(|ui| {
@@ -854,7 +876,7 @@ fn reroute_card(ctx: &Context, weather: &crate::render::ui::WeatherView, actions
     egui::TopBottomPanel::bottom("reroute-card").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.add_space(super::ui_routes::MOB_CORNER);
+            ui.add_space(super::ui_routes::mob_corner(ui.ctx()));
             ui.vertical(|ui| {
                 ui.add(egui::Label::new(RichText::new(&offer.text).strong()).wrap());
                 ui.horizontal(|ui| {
@@ -916,7 +938,7 @@ fn scale_bar_length(ground_m_per_pt: f32, max_pt: f32) -> Option<(f32, String)> 
 fn scale_bar(ctx: &Context, ground_m_per_pt: f32) {
     let Some((length, label)) = scale_bar_length(ground_m_per_pt, 120.0) else { return };
     let area = ctx.available_rect();
-    let left = area.left() + 90.0;
+    let left = area.left() + 6.0 + super::ui_routes::mob_corner(ctx);
     let y = area.bottom() - 16.0;
     if left + length + 8.0 > area.right() || y < area.top() + 30.0 {
         return;
@@ -971,10 +993,12 @@ fn chart_buttons(
                 // steady hand, and at the helm there is often neither.
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    if icon_button(ui, false, Icon::Plus).on_hover_text("Zoom in").clicked() {
+                    // A phone is held, and pinched; there the chart gets the room.
+                    let zoom = !crate::render::ui::phone(ui.ctx());
+                    if zoom && icon_button(ui, false, Icon::Plus).on_hover_text("Zoom in").clicked() {
                         actions.push(UiAction::Zoom { factor: ZOOM_STEP });
                     }
-                    if icon_button(ui, false, Icon::Minus).on_hover_text("Zoom out").clicked() {
+                    if zoom && icon_button(ui, false, Icon::Minus).on_hover_text("Zoom out").clicked() {
                         actions.push(UiAction::Zoom { factor: 1.0 / ZOOM_STEP });
                     }
                     if has_boat {
@@ -1128,15 +1152,25 @@ fn draw_pin(ctx: &Context, at: [f32; 2], color: egui::Color32) {
     painter.circle_filled(head, 2.5, on_signal);
 }
 
-/// A thin strip along the top. Deliberately thin: the chart is the instrument,
-/// and every row of pixels the interface takes is a row of sea it does not show.
-///
-/// What is on it is what is reached for under way, named for the job: where
-/// to go, the routes, the weather, the anchor, the light. What is set up
-/// once — charts, the connection to the boat, the boat herself, how the
-/// chart is drawn, the alarms' limits — and the logbook are one tap further,
-/// under More. The bar used to list all eight windows side by side with the
-/// planner's two fields after them: thirteen controls, the set-up first.
+/// One window at a time on a phone, where each covers the other: the newly
+/// opened one stays.
+fn one_window<const N: usize>(ctx: &Context, open: [&mut bool; N]) {
+    let id = egui::Id::new("the-open-window");
+    let before = ctx.data(|d| d.get_temp::<usize>(id));
+    let now = |i: usize, open: &[&mut bool; N]| *open[i];
+    let kept = (0..N).filter(|&i| now(i, &open)).max_by_key(|&i| Some(i) != before);
+    for (i, open) in open.into_iter().enumerate() {
+        *open = Some(i) == kept;
+    }
+    ctx.data_mut(|d| match kept {
+        Some(i) => d.insert_temp(id, i),
+        None => d.remove::<usize>(id),
+    });
+}
+
+/// The main buttons: a bar along the top, or on a phone one row at the
+/// bottom, under the thumb, with the MOB button at its end where no window
+/// can cover it.
 #[allow(clippy::too_many_arguments)]
 fn menu_bar(
     ctx: &Context,
@@ -1150,97 +1184,183 @@ fn menu_bar(
     safety: &mut crate::render::ui_safety::SafetyView,
     logbook: &mut crate::render::ui_logbook::LogView,
     anchored: bool,
+    mob: bool,
+    sources: super::ui_instruments::Sources,
     actions: &mut Vec<UiAction>,
 ) {
-    egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(search.open, "Where to?")
-                .on_hover_text("Find a place by name, or tap it on the chart, and sail or motor there")
-                .clicked()
-            {
-                search.toggle();
+    let phone = crate::render::ui::phone(ctx);
+    let behind_more = shop.open || instruments.open || boat.open || display.open || safety.open || logbook.open;
+    let mut row = |ui: &mut egui::Ui,
+                   instruments: &mut crate::render::ui::InstrumentView,
+                   actions: &mut Vec<UiAction>| {
+        // On a phone the four share the width, each as wide as its word asks.
+        let mut words = vec!["Where to?", "Weather", "Anchor", "More"];
+        if !phone {
+            words.insert(1, "Routes");
+        }
+        let mut spare = 0.0;
+        if phone {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            super::ui_safety::mob_face(ui, egui::vec2(60.0, 48.0), mob, actions);
+            ui.spacing_mut().button_padding.x = 0.0;
+            let taken: f32 = words.iter().map(|w| word_width(ui, w) + 4.0).sum();
+            spare = ((ui.available_width() - taken) / words.len() as f32).max(0.0);
+        }
+        let button = |ui: &mut egui::Ui, on: bool, word: &str, hint: &str| {
+            if !phone {
+                return ui.selectable_label(on, word).on_hover_text(hint).clicked();
             }
-            if ui.selectable_label(routes.open, "Routes").clicked() {
-                actions.push(UiAction::RoutesOpen);
-            }
-            if ui
-                .selectable_label(sheet.show, "Weather")
-                .on_hover_text("Wind, sea, current, rain and tide, on one time axis")
-                .clicked()
-            {
-                actions.push(UiAction::WeatherSheetToggle);
-            }
-            // Lit while the watch is set, so a glance says the boat is
-            // being watched.
-            if ui
-                .selectable_label(safety.anchor_open || anchored, "Anchor")
-                .on_hover_text(if anchored { "The anchor watch is set" } else { "Set an anchor watch" })
-                .clicked()
-            {
-                safety.anchor_open = !safety.anchor_open;
-            }
-            ui.separator();
-            // The palette, one tap from anywhere: it is changed every
-            // evening and every morning, and was three taps into a window.
-            if ui
-                .button(display.palette.label())
-                .on_hover_text(format!("Chart colours. Tap for {}.", display.palette.next().label()))
-                .clicked()
-            {
-                display.palette = display.palette.next();
-                actions.push(UiAction::DisplayChanged);
-            }
-            let any_open = shop.open || instruments.open || boat.open || display.open || safety.open || logbook.open;
-            let more = egui::RichText::new("More");
-            let more = if any_open { more.strong() } else { more };
-            ui.menu_button(more, |ui| {
-                // Each a full-height row: this is a menu for fingers.
-                ui.spacing_mut().interact_size.y = 40.0;
-                let item = |ui: &mut egui::Ui, open: &mut bool, label: &str, hint: &str| {
-                    if ui.selectable_label(*open, label).on_hover_text(hint).clicked() {
-                        *open = !*open;
-                        ui.close_menu();
+            let size = egui::vec2(word_width(ui, word) + spare, 48.0);
+            ui.add_sized(size, egui::SelectableLabel::new(on, word)).on_hover_text(hint).clicked()
+        };
+        for word in words {
+            match word {
+                "Where to?" => {
+                    if button(ui, search.open, word, "Find a place by name, or tap it on the chart, and sail or motor there") {
+                        search.toggle();
                     }
-                };
-                item(ui, &mut shop.open, "Charts", "Get charts: o-charts, free NOAA charts, or a folder");
-                item(
-                    ui,
-                    &mut instruments.open,
-                    "Connection",
-                    "The Signal K server on the boat, and what the instrument bar shows",
-                );
-                item(ui, &mut boat.open, "Boat", "Her name, her draft and air draft, her sailing speeds");
-                item(
-                    ui,
-                    &mut display.open,
-                    "Display",
-                    "Safety depth, chart detail, units, where the instrument bar sits",
-                );
-                item(ui, &mut safety.open, "Alarms", "Collision and shallow-water alarms, and the man overboard guide");
-                item(ui, &mut logbook.open, "Log", "The logbook: where the boat went, the numbers, your notes");
-                if ui.selectable_label(safety.notice_open, "About").clicked() {
-                    safety.notice_open = true;
-                    ui.close_menu();
                 }
-            });
-            // With the instrument bar hidden, its connection dot would go
-            // with it; keep one here so a dropped link is still visible.
-            let bar_shown = instruments.position != crate::render::ui::BarPosition::Hidden
-                && !instruments.tiles().is_empty();
-            if !bar_shown && instruments.active {
-                let colour = if instruments.connected {
-                    crate::render::theme::current().green
-                } else {
-                    crate::render::theme::current().amber
-                };
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 4.0, colour);
-                response.on_hover_text(&instruments.status);
+                "Routes" => {
+                    if button(ui, routes.open, word, "Your routes: draw, follow, import, export") {
+                        actions.push(UiAction::RoutesOpen);
+                    }
+                }
+                "Weather" => {
+                    if button(ui, sheet.show, word, "Wind, sea, current, rain and tide, on one time axis") {
+                        actions.push(UiAction::WeatherSheetToggle);
+                    }
+                }
+                // Lit while the watch is set, so a glance says the boat is
+                // being watched.
+                "Anchor" => {
+                    let hint = if anchored { "The anchor watch is set" } else { "Set an anchor watch" };
+                    if button(ui, safety.anchor_open || anchored, word, hint) {
+                        safety.anchor_open = !safety.anchor_open;
+                    }
+                }
+                _ if phone => {
+                    if button(ui, display.more_open || behind_more || routes.open, word, "Everything else") {
+                        display.more_open = !display.more_open;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if phone {
+            return;
+        }
+        ui.separator();
+        // The palette, one tap from anywhere: it is changed every
+        // evening and every morning, and was three taps into a window.
+        if ui
+            .button(display.palette.label())
+            .on_hover_text(format!("Chart colours. Tap for {}.", display.palette.next().label()))
+            .clicked()
+        {
+            display.palette = display.palette.next();
+            actions.push(UiAction::DisplayChanged);
+        }
+        let more = egui::RichText::new("More");
+        let more = if behind_more { more.strong() } else { more };
+        ui.menu_button(more, |ui| {
+            // Each a full-height row: this is a menu for fingers.
+            ui.spacing_mut().interact_size.y = 40.0;
+            if more_items(ui, shop, instruments, boat, display, safety, logbook) {
+                ui.close_menu();
             }
         });
+        // With the instrument bar hidden, its connection dot would go
+        // with it; keep one here so a dropped link is still visible.
+        let bar_shown = instruments.position != crate::render::ui::BarPosition::Hidden
+            && !instruments.tiles().is_empty();
+        if !bar_shown && instruments.active {
+            let colour = if instruments.connected {
+                crate::render::theme::current().green
+            } else {
+                crate::render::theme::current().amber
+            };
+            let (rect, response) =
+                ui.allocate_exact_size(egui::Vec2::splat(12.0), egui::Sense::hover());
+            ui.painter().circle_filled(rect.center(), 4.0, colour);
+            response.on_hover_text(&instruments.status);
+        }
+    };
+    if !phone {
+        egui::TopBottomPanel::top("menu").show(ctx, |ui| ui.horizontal_wrapped(|ui| row(ui, instruments, actions)));
+        return;
+    }
+    egui::TopBottomPanel::bottom("menu").exact_height(56.0).show(ctx, |ui| {
+        super::ui_instruments::bar_beside(ui, instruments, sources, actions);
+        ui.horizontal_centered(|ui| row(ui, instruments, actions));
     });
+    if !display.more_open {
+        return;
+    }
+    let mut open = true;
+    let mut chosen = false;
+    Window::new("More").open(&mut open).collapsible(false).show_fitted(ctx, |ui| {
+        ui.horizontal(|ui| {
+            use crate::render::ui::Palette;
+            for palette in [Palette::Day, Palette::Dusk, Palette::Night] {
+                if ui.selectable_label(display.palette == palette, palette.label()).clicked() {
+                    display.palette = palette;
+                    actions.push(UiAction::DisplayChanged);
+                }
+            }
+        });
+        ui.separator();
+        // Two to a row: all of it in sight without scrolling.
+        ui.horizontal_wrapped(|ui| {
+            if more_item(ui, routes.open, "Routes").clicked() {
+                actions.push(UiAction::RoutesOpen);
+                chosen = true;
+            }
+            chosen |= more_items(ui, shop, instruments, boat, display, safety, logbook);
+        });
+    });
+    display.more_open = open && !chosen;
+}
+
+fn word_width(ui: &egui::Ui, word: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    ui.fonts(|f| f.layout_no_wrap(word.into(), font, egui::Color32::WHITE).size().x)
+}
+
+/// One of them: a row of the menu, or half a row of a phone's sheet.
+fn more_item(ui: &mut egui::Ui, on: bool, label: &str) -> egui::Response {
+    if !crate::render::ui::phone(ui.ctx()) {
+        return ui.selectable_label(on, label);
+    }
+    let half = (ui.max_rect().width() - ui.spacing().item_spacing.x) / 2.0 - 1.0;
+    ui.add_sized([half, 44.0], egui::Button::new(label).selected(on))
+}
+
+/// What is behind "More". True when one was chosen.
+fn more_items(
+    ui: &mut egui::Ui,
+    shop: &mut ShopView,
+    instruments: &mut crate::render::ui::InstrumentView,
+    boat: &mut crate::render::ui::BoatView,
+    display: &mut crate::render::ui::DisplayView,
+    safety: &mut crate::render::ui_safety::SafetyView,
+    logbook: &mut crate::render::ui_logbook::LogView,
+) -> bool {
+    let mut chosen = false;
+    for (open, label, hint) in [
+        (&mut shop.open, "Charts", "Get charts: o-charts, free NOAA charts, or a folder"),
+        (&mut instruments.open, "Connection", "The Signal K server on the boat, and what the instrument bar shows"),
+        (&mut boat.open, "Boat", "Her name, her draft and air draft, her sailing speeds"),
+        (&mut display.open, "Display", "Safety depth, chart detail, units, where the instrument bar sits"),
+        (&mut safety.open, "Alarms", "Collision and shallow-water alarms, and the man overboard guide"),
+        (&mut logbook.open, "Log", "The logbook: where the boat went, the numbers, your notes"),
+        (&mut safety.notice_open, "About", "What Manx is and is not, and its licences"),
+    ] {
+        if more_item(ui, *open, label).on_hover_text(hint).clicked() {
+            *open = !*open;
+            chosen = true;
+        }
+    }
+    chosen
 }
 
 /// The Where to? window: a name off the charts, a position or a tap on the
@@ -1813,14 +1933,14 @@ fn chart_shop(
                             ui.add(
                                 crate::render::ui::text_field(&mut shop.email)
                                     .hint_text("you@example.com")
-                                    .desired_width(280.0),
+                                    .desired_width(280.0_f32.min(ui.available_width() - 20.0)),
                             );
                             ui.end_row();
                             ui.label("Password");
                             let pw = ui.add(
                                 crate::render::ui::text_field(&mut shop.password)
                                     .password(true)
-                                    .desired_width(280.0),
+                                    .desired_width(280.0_f32.min(ui.available_width() - 20.0)),
                             );
                             // Enter in a text field presses its window's main
                             // button, here as in the planner and the boat search.

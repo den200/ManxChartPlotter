@@ -251,27 +251,31 @@ pub fn mob_button(ctx: &Context, floor: egui::Rect, active: bool, actions: &mut 
         // anything at background order, and the sheet would hide it.
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
-            let size = Vec2::new(72.0, 56.0);
-            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-            let theme = crate::render::theme::current();
-            let fill = if response.hovered() { theme.red.gamma_multiply(0.85) } else { theme.red };
-            ui.painter().rect(rect, 8.0, fill, Stroke::new(2.0_f32, theme.on_signal));
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "MOB",
-                FontId::proportional(20.0),
-                theme.on_signal,
-            );
-            let response = response.on_hover_text(if active {
-                "Man overboard is marked — tap to mark again at the boat's position now"
-            } else {
-                "Man overboard: mark this position, sound the alarm, and show the way back"
-            });
-            if response.clicked() {
-                actions.push(UiAction::MobMark);
-            }
+            mob_face(ui, Vec2::new(72.0, 56.0), active, actions);
         });
+}
+
+/// The button itself: on the chart, or in a phone's bottom row.
+pub fn mob_face(ui: &mut egui::Ui, size: Vec2, active: bool, actions: &mut Vec<UiAction>) {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let theme = crate::render::theme::current();
+    let fill = if response.hovered() { theme.red.gamma_multiply(0.85) } else { theme.red };
+    ui.painter().rect(rect, 8.0, fill, Stroke::new(2.0_f32, theme.on_signal));
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "MOB",
+        FontId::proportional(20.0),
+        theme.on_signal,
+    );
+    let response = response.on_hover_text(if active {
+        "Man overboard is marked — tap to mark again at the boat's position now"
+    } else {
+        "Man overboard: mark this position, sound the alarm, and show the way back"
+    });
+    if response.clicked() {
+        actions.push(UiAction::MobMark);
+    }
 }
 
 /// The man overboard panel: time since, the way back, and the guide.
@@ -283,7 +287,7 @@ pub fn mob_panel(
     actions: &mut Vec<UiAction>,
 ) {
     egui::Area::new(egui::Id::new("mob-panel"))
-        .fixed_pos(egui::pos2(area.left() + 10.0, area.bottom() - 76.0))
+        .fixed_pos(egui::pos2(area.left() + 10.0, area.bottom() - if crate::render::ui::phone(ctx) { 10.0 } else { 76.0 }))
         .pivot(Align2::LEFT_BOTTOM)
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
@@ -512,7 +516,8 @@ pub fn anchor_window(
                         let _ = ui.selectable_label(true, format!("{:.0} m", safety.anchor_radius_m));
                     }
                 });
-                let drop = ui.add_enabled(watch.has_fix, crate::render::ui::main_button("Anchor here"));
+                // In a row, or its words stand at the left of it.
+                let drop = ui.horizontal(|ui| ui.add_enabled(watch.has_fix, crate::render::ui::main_button("Anchor here"))).inner;
                 if drop.clicked() {
                     actions.push(UiAction::AnchorDrop);
                 }
