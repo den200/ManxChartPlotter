@@ -251,7 +251,7 @@ pub fn mob_button(ctx: &Context, floor: egui::Rect, active: bool, actions: &mut 
         // anything at background order, and the sheet would hide it.
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
-            let size = Vec2::new(64.0, 44.0);
+            let size = Vec2::new(72.0, 56.0);
             let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
             let theme = crate::render::theme::current();
             let fill = if response.hovered() { theme.red.gamma_multiply(0.85) } else { theme.red };
@@ -283,7 +283,7 @@ pub fn mob_panel(
     actions: &mut Vec<UiAction>,
 ) {
     egui::Area::new(egui::Id::new("mob-panel"))
-        .fixed_pos(egui::pos2(area.left() + 10.0, area.bottom() - 64.0))
+        .fixed_pos(egui::pos2(area.left() + 10.0, area.bottom() - 76.0))
         .pivot(Align2::LEFT_BOTTOM)
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
@@ -292,7 +292,7 @@ pub fn mob_panel(
                 ui.label(
                     RichText::new(format!("MAN OVERBOARD{since}"))
                         .strong()
-                        .size(18.0)
+                        .size(22.0)
                         .color(mob_red()),
                 );
                 match (mob.bearing_deg, mob.distance_m) {
@@ -308,7 +308,7 @@ pub fn mob_panel(
                                 crate::geo::format_bearing(b)
                             ))
                             .strong()
-                            .size(18.0),
+                            .size(22.0),
                         );
                     }
                     _ if mob.at.is_none() => {
@@ -512,7 +512,7 @@ pub fn anchor_window(
                         let _ = ui.selectable_label(true, format!("{:.0} m", safety.anchor_radius_m));
                     }
                 });
-                let drop = ui.add_enabled(watch.has_fix, egui::Button::new("Anchor here"));
+                let drop = ui.add_enabled(watch.has_fix, crate::render::ui::main_button("Anchor here"));
                 if drop.clicked() {
                     actions.push(UiAction::AnchorDrop);
                 }

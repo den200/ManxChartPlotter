@@ -739,3 +739,22 @@ impl SymbolRenderer {
         self.instance_count
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A danger under water is filled with the shallow-water colour at dusk
+    /// and night, as S-52's DANGER01 is, so the depth on it can be read. It
+    /// was OpenCPN's half-transparent grey, the depth's own colour.
+    #[test]
+    fn a_danger_is_not_a_grey_blob_in_the_dark() {
+        let json: AtlasJson = serde_json::from_str(include_str!("../../assets/symbols/atlas.json")).unwrap();
+        let [x, y, w, h] = json.symbols["DANGER51"].rect.unwrap();
+        // DEPVS in S-52's Dusk and Night tables.
+        for (palette, depvs) in [("DUSK", [22, 35, 47, 255]), ("NIGHT", [3, 4, 19, 255])] {
+            let atlas = image::load_from_memory(atlas_png_for_palette(palette).0).unwrap().to_rgba8();
+            assert_eq!(atlas.get_pixel(x + w / 2, y + h / 2).0, depvs, "{palette}");
+        }
+    }
+}

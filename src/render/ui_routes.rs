@@ -678,7 +678,7 @@ pub fn edit_strip(ctx: &Context, view: &mut RoutesView, actions: &mut Vec<UiActi
 
 /// Room left at the strip's left end for the MOB button, which sits in
 /// that corner of the chart whether or not the strip is showing.
-pub(crate) const MOB_CORNER: f32 = 84.0;
+pub(crate) const MOB_CORNER: f32 = 92.0;
 
 /// The strip above the instrument bar while a route is active.
 /// The strip, while a route is followed but cannot be steered yet.

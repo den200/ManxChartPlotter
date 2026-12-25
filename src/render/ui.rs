@@ -849,6 +849,10 @@ pub struct DisplayView {
     pub shallow_contour_m: f32,
     pub deep_contour_m: f32,
     pub show_text: bool,
+    /// The names of buoys and beacons beside them. Off to start with, as on
+    /// OpenCPN's chart: in a buoyed channel they bury the chart, and a tap
+    /// on a buoy tells its name.
+    pub show_buoy_names: bool,
     pub show_soundings: bool,
     /// Which way up the chart is drawn.
     pub chart_up: ChartUp,
@@ -1036,6 +1040,7 @@ impl Default for DisplayView {
             shallow_contour_m: m.shallow_contour,
             deep_contour_m: m.deep_contour,
             show_text: m.show_text,
+            show_buoy_names: false,
             show_soundings: m.show_soundings,
             chart_up: ChartUp::North,
             weather_opacity: DEFAULT_WEATHER_OPACITY,
@@ -1102,6 +1107,7 @@ impl DisplayView {
         s.shallow_contour = s.shallow_contour.min(s.safety_contour);
         s.deep_contour = s.deep_contour.max(s.safety_contour);
         s.show_text = self.show_text;
+        s.show_buoy_names = self.show_buoy_names;
         s.show_soundings = self.show_soundings;
         s
     }
@@ -1839,11 +1845,11 @@ pub(crate) fn style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     // Points, so these track the display's scale factor.
     style.text_styles = [
-        (TextStyle::Heading, FontId::new(15.0, FontFamily::Proportional)),
-        (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-        (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
-        (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
-        (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+        (TextStyle::Heading, FontId::new(18.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(15.0, FontFamily::Proportional)),
+        (TextStyle::Monospace, FontId::new(14.0, FontFamily::Monospace)),
+        (TextStyle::Button, FontId::new(16.0, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new(13.0, FontFamily::Proportional)),
     ]
     .into();
     // Touch first: a finger is about 9 mm, so controls get room. These are the
@@ -1980,6 +1986,7 @@ mod display_tests {
             deep_contour_m: 1.0,
             detail: ChartDetail::Standard,
             show_text: false,
+            show_buoy_names: true,
             ..DisplayView::default()
         };
         let s = d.apply_unless_pinned(&base, 2.1, |_| false);

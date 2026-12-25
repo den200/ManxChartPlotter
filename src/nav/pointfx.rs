@@ -245,10 +245,10 @@ impl PointForecast {
             agent
                 .get(&url)
                 .call()
-                .map_err(|e| format!("{e}"))?
+                .map_err(|e| super::net_error(&e))?
                 .body_mut()
                 .read_to_string()
-                .map_err(|e| format!("{e}"))
+                .map_err(|e| super::net_error(&e))
         };
 
         let models = MODELS.map(|(id, _)| id).join(",");
@@ -258,7 +258,7 @@ impl PointForecast {
              &wind_speed_unit=kn&timeformat=unixtime&timezone=UTC\
              &cell_selection=sea&forecast_days={days}&models={models},{BEST_LOCAL}"
         ))
-        .map_err(|e| format!("forecast fetch failed: {e}"))?;
+        .map_err(|e| format!("Could not get the forecast: {e}"))?;
         let mut forecast = Self::from_air_json(&air, lat, lon, Utc::now().timestamp_millis())?;
 
         // The sea is a refinement, exactly as it is for the router: log the
@@ -321,7 +321,7 @@ impl PointForecast {
         let root: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("forecast answer unreadable: {e}"))?;
         if let Some(reason) = root.get("reason").and_then(|r| r.as_str()) {
-            return Err(format!("forecast refused: {reason}"));
+            return Err(format!("The weather service refused: {reason}"));
         }
         let hourly = root
             .get("hourly")

@@ -72,10 +72,10 @@ impl Status {
     pub fn summary(&self) -> String {
         match self {
             Status::Disconnected => "Not connected".into(),
-            Status::Connecting(url) => format!("Connecting to {url}…"),
-            Status::Connected(url) => format!("Connected to {url}"),
+            Status::Connecting(url) => format!("Connecting to {}…", host(url)),
+            Status::Connected(url) => format!("Connected to {}", host(url)),
             Status::Retrying { because, in_seconds } => {
-                format!("{because} — retrying in {in_seconds}s")
+                format!("{because}. Trying again in {in_seconds} s")
             }
         }
     }
@@ -83,6 +83,12 @@ impl Status {
     pub fn is_connected(&self) -> bool {
         matches!(self, Status::Connected(_))
     }
+}
+
+/// The server's name out of its stream's address: the part the user typed.
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split_once("/signalk").map_or(rest, |(host, _)| host)
 }
 
 pub struct SignalKService {

@@ -858,7 +858,7 @@ pub fn find_corridor(
     progress: &mut impl FnMut(String),
     under_cables: &mut Option<autoroute::CableWay>,
 ) -> Result<autoroute::Corridor, String> {
-    progress("fetching the water level".into());
+    progress("Getting the water level…".into());
     let water = if autoroute::crosses_date_line(start, finish) {
         Err(String::new())
     } else {
@@ -887,7 +887,7 @@ pub fn find_corridor(
         }
         Err(e) if isochrone::this_plan_cancelled() => Err(e),
         Err(e) => {
-            progress("no way deep enough at the lowest water — trying the charted depths".into());
+            progress("Not deep enough at the lowest water. Trying the charted depths…".into());
             let mut c = search_corridor(chart_dir, start, finish, safety, &|_| None, &mut None, progress, under_cables)
                 .map_err(|_| e)?;
             c.warnings.insert(0, shallow_warning(&met));
@@ -967,10 +967,10 @@ fn search_corridor(
             return Err("cancelled".into());
         }
         if attempt > 0 {
-            progress("no way through nearby — searching a wider area".into());
+            progress("No way through nearby. Searching further around…".into());
         }
         let (found, unread) = with_chart_sources(chart_dir, start, finish, factor, |sources| {
-            progress(format!("finding safe water across {} chart(s)", sources.len()));
+            progress("Finding safe water…".into());
             *met = shift(us_charts(sources));
             let safety = &met.map_or(*safety, |s| safety.allowing_for(&s));
             let found = autoroute::corridor(sources, start, finish, safety, factor);
@@ -1109,7 +1109,7 @@ fn prepare(
 ) -> Result<Passage, String> {
     let polar = Polar::parse(ask.polar_text).map_err(|e| e.to_string())?;
     super::grib::sweep_cache(ask.cache_dir, std::time::SystemTime::now());
-    progress("loading charts".into());
+    progress("Reading the charts…".into());
     let until = hours_until(ask.leave, Utc::now());
     // Every departure offered has to be seen to its end.
     let hours = ask.hours + until + wait;
@@ -1122,14 +1122,14 @@ fn prepare(
 
     // Every model that covers the passage; NOAA's own files, one model but
     // from another service, when they cannot be had.
-    progress("fetching the wind from all weather models".into());
+    progress("Getting the wind forecast…".into());
     let near = super::grib::GeoBox::around(&corridor_ll, 0.3);
     let mut wind_warning = None;
     let (forecast, members) = match super::ensemble::Ensemble::fetch(near, hours, ask.cache_dir) {
         Ok(e) => (e.plan, e.members),
         Err(why) => {
             log::warn!("wxroute: no ensemble: {why}");
-            progress(format!("fetching {}", super::grib::GribSource::NoaaGfs025.label()));
+            progress("Getting the wind forecast from NOAA…".into());
             let one = GribForecast::fetch(
                 super::grib::GribSource::NoaaGfs025,
                 area,
@@ -1138,7 +1138,7 @@ fn prepare(
                 &mut *progress,
             )
             .map_err(|e| e.to_string())?;
-            wind_warning = Some(format!("planned on one weather model only (GFS): the others could not be had ({why})"));
+            wind_warning = Some(format!("planned on one weather model only (GFS): {why}"));
             (one, Vec::new())
         }
     };
@@ -1147,7 +1147,7 @@ fn prepare(
     // the wave file for a run sometimes lags the atmosphere by an hour.
     let mut wave_warning = None;
     let waves = if ask.use_waves {
-        progress("fetching waves".into());
+        progress("Getting the wave forecast…".into());
         match WaveForecast::fetch(
             super::grib::GribSource::NoaaGfs025,
             area,
@@ -1157,7 +1157,7 @@ fn prepare(
         ) {
             Ok(w) => Some(w),
             Err(e) => {
-                wave_warning = Some(format!("waves unavailable, routing on wind alone: {e}"));
+                wave_warning = Some(format!("planned without the waves: {e}"));
                 None
             }
         }
@@ -1167,11 +1167,11 @@ fn prepare(
 
     let mut current_warning = None;
     let currents = if ask.use_currents {
-        progress("fetching currents".into());
+        progress("Getting the current forecast…".into());
         match super::currents::CurrentForecast::fetch(area, hours) {
             Ok(c) => Some(c),
             Err(e) => {
-                current_warning = Some(format!("currents unavailable: neither they nor wind against current are allowed for ({e})"));
+                current_warning = Some(format!("planned without the currents, and without wind against current: {e}"));
                 None
             }
         }
@@ -1180,7 +1180,7 @@ fn prepare(
     };
 
     progress(format!(
-        "routing {:.0} NM",
+        "Finding the fastest way over {:.0} NM…",
         polyline_len(&corridor.points) / (crate::geo::METRES_PER_NM * corridor.k)
     ));
     let warnings = wind_warning.into_iter().chain(wave_warning).chain(current_warning).collect();
@@ -1207,7 +1207,7 @@ pub fn plan_from_chart_dir(
     under_cables: &mut Option<autoroute::CableWay>,
 ) -> Result<Vec<Departure>, String> {
     let passage = prepare(ask, LEAVE_IN_H[LEAVE_IN_H.len() - 1] as u32, &mut progress, under_cables)?;
-    progress("comparing departure times".into());
+    progress("Comparing departure times…".into());
     let out = departures(&passage, ask, Utc::now());
     if isochrone::this_plan_cancelled() {
         return Err("cancelled".into());

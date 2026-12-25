@@ -64,7 +64,7 @@ pub fn search(
     let mut consecutive_failures = 0usize;
     let mut last_error = None;
     for c in countries {
-        progress(format!("searching {c}"));
+        progress(format!("Searching {c}…"));
         let text = match fetch_country(&agent, c, cache_dir) {
             Ok(t) => {
                 answered += 1;
@@ -94,7 +94,7 @@ pub fn search(
     // does not exist.
     if answered == 0 {
         return Err(match last_error {
-            Some(e) => format!("could not reach the ORC certificate service: {e}"),
+            Some(e) => format!("The ORC certificates could not be read: {e}"),
             None => "no country selected to search".to_string(),
         });
     }
@@ -114,10 +114,10 @@ fn fetch_country(agent: &ureq::Agent, country: &str, cache_dir: &Path) -> Result
     let text = agent
         .get(&url)
         .call()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| super::net_error(&e))?
         .body_mut()
         .read_to_string()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| super::net_error(&e))?;
     // The server prepends a UTF-8 BOM; serde_json refuses it.
     let text = text.trim_start_matches('\u{feff}').to_string();
     is_rms_list(&text)?;

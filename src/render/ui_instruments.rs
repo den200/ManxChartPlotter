@@ -670,11 +670,10 @@ pub fn settings(
 }
 
 fn connection(ui: &mut egui::Ui, view: &mut InstrumentView, actions: &mut Vec<UiAction>) {
-    ui.label(RichText::new("Signal K server").strong());
+    ui.label(RichText::new("The boat's Signal K server").strong());
     ui.label(
         RichText::new(
-            "The address of the server on your boat. A host name is enough — \
-             Manx adds the rest.",
+            "The computer on board that shares position, wind and depth. Its name or address is enough.",
         )
         .small()
         .weak(),
@@ -683,7 +682,7 @@ fn connection(ui: &mut egui::Ui, view: &mut InstrumentView, actions: &mut Vec<Ui
         let field = ui.add(
             crate::render::ui::text_field(&mut view.url)
                 .hint_text("openplotter.local or 192.168.1.50")
-                .desired_width(260.0),
+                .desired_width(260.0_f32.min(ui.available_width() - 20.0)),
         );
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if entered {
@@ -861,13 +860,7 @@ fn picker(
 
     for (i, path) in tiles.iter().enumerate() {
         let live = is_live(path, src);
-        let about = if path == catalog::WIND_ROSE {
-            "apparent and true wind"
-        } else if let Some(t) = catalog::ROUTE_TILES.iter().find(|t| t.0 == path) {
-            t.2
-        } else {
-            path
-        };
+        let about = catalog::about(path);
         // Offline, nothing is sent at all; saying the boat does not send
         // this path would read as a data fault.
         let state = if live {
@@ -930,14 +923,10 @@ fn picker(
     // offered on its own rather than in the list of what the boat sends.
     if !tiles.iter().any(|t| t == catalog::WIND_ROSE) {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button("+").clicked() {
-                tiles.push(catalog::WIND_ROSE.to_string());
-                changed = true;
-            }
-            ui.label(RichText::new("Wind rose").strong());
-            ui.label(RichText::new("apparent and true wind, angle and speed").small().weak());
-        });
+        if offer(ui, catalog::WIND_ROSE, None) {
+            tiles.push(catalog::WIND_ROSE.to_string());
+            changed = true;
+        }
     }
 
     // The route's figures come from Manx, not the boat, so they are on offer
@@ -949,15 +938,11 @@ fn picker(
     if !route_left.is_empty() {
         ui.add_space(8.0);
         ui.label(RichText::new("From the route being followed").strong());
-        for (id, label, about) in route_left {
-            ui.horizontal(|ui| {
-                if ui.button("+").clicked() {
-                    tiles.push(id.to_string());
-                    changed = true;
-                }
-                ui.label(RichText::new(*label).strong());
-                ui.label(RichText::new(*about).small().weak());
-            });
+        for (id, ..) in route_left {
+            if offer(ui, id, None) {
+                tiles.push(id.to_string());
+                changed = true;
+            }
         }
     }
 
@@ -966,9 +951,9 @@ fn picker(
     if view.available.is_empty() {
         ui.label(
             RichText::new(if view.connected {
-                "Connected — waiting for the first readings…"
+                "Waiting for the first readings…"
             } else {
-                "Connect to a server to see what it offers."
+                "Connect to the boat to see what she sends."
             })
             .small()
             .weak(),
@@ -989,26 +974,15 @@ fn picker(
                 if tiles.iter().any(|t| t == path) {
                     continue;
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("+").clicked() {
-                        add = Some(path.clone());
-                    }
-                    ui.label(RichText::new(catalog::label_for(path)).strong());
-                    ui.label(RichText::new(path).small().weak());
-                    // Show it live, so you can tell which of four depth paths
-                    // is the one your sounder actually feeds.
-                    if let Some(n) = vessel.number(path) {
-                        let r = catalog::quantity_for(path).format(n, &view.units);
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(format!("{} {}", r.value, r.unit)).small(),
-                                );
-                            },
-                        );
-                    }
+                // Live, so you can tell which of four depths is the one your
+                // sounder actually feeds.
+                let now = vessel.number(path).map(|n| {
+                    let r = catalog::quantity_for(path).format(n, &view.units);
+                    format!("{} {}", r.value, r.unit)
                 });
+                if offer(ui, path, now) {
+                    add = Some(path.clone());
+                }
             }
         });
     if let Some(path) = add {
@@ -1020,6 +994,23 @@ fn picker(
         view.pages[view.page].tiles = tiles;
         actions.push(UiAction::SettingsChanged);
     }
+}
+
+/// One thing that can be put on the bar: what it is, and what it reads now.
+/// True when it is taken.
+fn offer(ui: &mut egui::Ui, id: &str, now: Option<String>) -> bool {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // The reading first, from the right: the words get what is left.
+        ui.label(RichText::new(now.unwrap_or_default()).small());
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let taken = ui.button("+").clicked();
+            ui.label(RichText::new(catalog::label_for(id)).strong());
+            ui.add(egui::Label::new(RichText::new(catalog::about(id)).small().weak()).truncate());
+            taken
+        })
+        .inner
+    })
+    .inner
 }
 
 #[cfg(test)]

@@ -1842,6 +1842,9 @@ impl RenderState {
     /// Switch the active palette (Day/Dusk/Night) — zero tile rebuilds.
     pub fn switch_palette(&mut self, palette_name: &str) {
         self.palette_name = Some(palette_name.to_string());
+        // The windows were laid out before the switch: once more, or they
+        // stay bright over a dark chart until something else moves.
+        self.needs_redraw = true;
         if let Some(ref mut ui) = self.ui {
             ui.set_palette(crate::render::theme::Palette::from_table(palette_name));
         }
@@ -3986,18 +3989,11 @@ impl RenderState {
         let Some(symbols) = self.mariner_symbols else {
             return;
         };
-        let stale_own = self.core
-            .fleet
-            .own
-            .get("navigation.position")
-            .map(|r| r.is_stale())
-            .unwrap_or(true);
         let origin = self.camera.position;
         self.mariner_origin = origin;
         let instances = crate::render::mariner::instances(
             &self.core.fleet,
             &symbols,
-            stale_own,
             [origin.x, origin.y],
         );
         self.mariner_count = instances.len() as u32;

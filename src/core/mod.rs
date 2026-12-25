@@ -394,7 +394,7 @@ impl Core {
                     }
                     (None, _) => {
                         self.views.routes.status =
-                            "Set a Signal K server under Instruments first".into();
+                            "Connect to the boat first, under More, Connection".into();
                     }
                     (_, None) => {}
                 }
@@ -410,7 +410,7 @@ impl Core {
                 match endpoints {
                     Some((name, a, b)) => self.spawn_wx_plan(a, b, format!("{name} (wx)"), false),
                     None => {
-                        self.views.weather.status = "that route has no endpoints".into();
+                        self.views.weather.status = "That route has no start and end".into();
                     }
                 }
             }
@@ -419,7 +419,7 @@ impl Core {
                 // quiet when they finish); the UI is free at once.
                 crate::nav::isochrone::cancel_plans();
                 self.views.weather.busy = false;
-                self.views.weather.status = "planning cancelled".into();
+                self.views.weather.status = "Planning cancelled".into();
                 self.needs_redraw = true;
             }
             UiAction::SettingsChanged | UiAction::DisplayChanged | UiAction::SafetyChanged => self.save_settings(),
@@ -565,7 +565,7 @@ impl Core {
                     .transpose();
                 match result {
                     Ok(_) => {
-                        self.views.routes.status = "route deleted".into();
+                        self.views.routes.status = "Route deleted".into();
                         self.views.routes.visible.remove(&route_id);
                         if self.views.routes.editing == Some(route_id) {
                             self.views.routes.editing = None;
@@ -837,7 +837,7 @@ impl Core {
                     }
                     None => {
                         self.views.routes.status =
-                            "Set a Signal K server under Instruments first".into();
+                            "Connect to the boat first, under More, Connection".into();
                     }
                 }
             }

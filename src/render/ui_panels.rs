@@ -396,14 +396,15 @@ fn display_window(
 
             ui.label(RichText::new("Chart detail").strong());
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut display.detail, ChartDetail::Base, "Base")
+                ui.selectable_value(&mut display.detail, ChartDetail::Base, "Least")
                     .on_hover_text("Coastline, dangers and the safety contour only");
                 ui.selectable_value(&mut display.detail, ChartDetail::Standard, "Standard")
-                    .on_hover_text("What an ECDIS shows by default");
-                ui.selectable_value(&mut display.detail, ChartDetail::All, "All")
+                    .on_hover_text("What ships show. Leaves out rocks in water too shallow for you");
+                ui.selectable_value(&mut display.detail, ChartDetail::All, "Everything")
                     .on_hover_text("Everything the chart carries");
             });
-            ui.checkbox(&mut display.show_text, "Names and light descriptions");
+            ui.checkbox(&mut display.show_text, "Place names and lights");
+            ui.add_enabled(display.show_text, egui::Checkbox::new(&mut display.show_buoy_names, "Names of buoys and beacons"));
             ui.checkbox(&mut display.show_soundings, "Soundings");
             ui.separator();
             ui.label(RichText::new("Interface size").strong());
@@ -1009,7 +1010,7 @@ fn chart_buttons(
 const ZOOM_STEP: f32 = 1.5;
 
 /// The side of a button on the chart, points: a fingertip, with room.
-const CHART_BUTTON: f32 = 44.0;
+const CHART_BUTTON: f32 = 52.0;
 
 #[derive(Clone, Copy)]
 enum Icon {

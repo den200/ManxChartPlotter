@@ -781,6 +781,14 @@ impl<'a> TileBuilder<'a> {
             .unwrap_or(false)
     }
 
+    /// Whether a point's text is the name of a buoy or beacon, and those are
+    /// off: `s52plib::TextRenderCheck`, with the classes `s57chart.cpp` counts
+    /// as aids to navigation. Lights go their own way.
+    fn skip_buoy_name(&self, class: &str) -> bool {
+        self.s52_engine.is_some_and(|e| !e.settings.show_buoy_names)
+            && ["BOY", "BCN", "LIT"].iter().any(|p| class.starts_with(p))
+    }
+
     /// Set view parameters used for scale-dependent rendering.
     ///
     /// - `meters_per_pixel`: current zoom in world meters per screen pixel
@@ -3405,7 +3413,7 @@ impl<'a> TileBuilder<'a> {
                         ..
                     } = instr
                     {
-                        if self.should_skip_text(*dis) {
+                        if self.should_skip_text(*dis) || (attribute == "OBJNAM" && self.skip_buoy_name(s57_code_to_acronym(feature.type_code))) {
                             continue;
                         }
                         // A depth on an obstruction or wreck is a *sounding*.
@@ -4602,6 +4610,36 @@ mod tests {
         for name in names.chain(["DANGER53", "FLTHAZ02", "NOTTHERE"]) {
             assert!(drawn(name), "{name}");
         }
+    }
+
+    /// Buoy names off takes away exactly the names of buoys and beacons:
+    /// the light characters and the place names stay (US5BOSBE, Hingham).
+    #[test]
+    fn buoy_names_can_be_off_by_themselves() {
+        let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/s57-harbour"));
+        let tmp = tempfile::tempdir().unwrap();
+        let mut decryptor = CachedDecryptor::s57_only_in(tmp.path().to_path_buf());
+        let keys = KeyStore::new();
+        let catalog = ChartCatalog::from_directory(dir, &keys, &mut decryptor).unwrap();
+        let decryptor = Mutex::new(decryptor);
+        let (mx, my) = crate::tiles::latlon_to_mercator(42.275, -70.925);
+        let z = 14;
+        let labels = |show_buoy_names: bool| -> Vec<String> {
+            let mut engine = S52Engine::load(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/s52/chartsymbols.xml")).unwrap();
+            engine.settings.show_buoy_names = show_buoy_names;
+            let (charts, coverage) = (ChartCache::default(), CoverageCache::default());
+            let packet = TileBuilder::with_cache(&catalog, &keys, &decryptor, &charts, &coverage)
+                .with_view_params(crate::tiles::meters_per_pixel(z) as f32, 3.8, 512.0, 512.0, 0.0, 0.0)
+                .with_s52_engine(&engine)
+                .build_cpu(TileId::from_mercator(mx, my, z))
+                .unwrap();
+            packet.label_candidates.into_iter().map(|l| l.text).collect()
+        };
+        let (on, off) = (labels(true), labels(false));
+        let gone: Vec<_> = on.iter().filter(|t| !off.contains(t)).collect();
+        assert!(gone.len() >= 3 && gone.iter().all(|t| t.contains("Buoy")), "{gone:?}");
+        assert!(off.iter().any(|t| t.starts_with("Fl ")), "lights stay: {off:?}");
+        assert!(!off.iter().any(|t| t.contains("Buoy")), "{off:?}");
     }
 
     /// A notch in the coverage between a tile's corners and its centre.
