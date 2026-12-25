@@ -49,12 +49,19 @@ pub struct SafetyConfig {
     pub fine_res_m: f64,
     /// Unsurveyed areas: unsafe by default (decision §10.4).
     pub unsare_navigable: bool,
-    /// The LEAST tide height above chart datum expected during the passage,
-    /// metres. §6.1's `− tide_height(t)`, made static and conservative: the
-    /// hazard grid is built once, so it is built for the worst water the
-    /// passage can meet. Zero — chart datum, roughly LAT — is the safe
-    /// default; a positive value credits water the tide guarantees.
+    /// The LEAST height of the sea above chart datum expected during the
+    /// passage, metres. §6.1's `− tide_height(t)`, made static and
+    /// conservative: the hazard grid is built once, so it is built for the
+    /// worst water the passage can meet. Negative where the forecast puts
+    /// the sea below datum ([`allowing_for`](Self::allowing_for)); a
+    /// positive value would credit water the tide guarantees.
     pub tide_height_min_m: f64,
+    /// Let the route pass under overhead cables and pipes whose height the
+    /// chart does not give. Never on its own: only for the one plan where
+    /// the skipper asked to see that way.
+    pub allow_unknown_overhead: bool,
+    /// Go through canals and locks. Off, both are walls.
+    pub use_canals: bool,
 }
 
 impl Default for SafetyConfig {
@@ -71,11 +78,47 @@ impl Default for SafetyConfig {
             fine_res_m: 10.0,
             unsare_navigable: false,
             tide_height_min_m: 0.0,
+            allow_unknown_overhead: false,
+            use_canals: true,
         }
     }
 }
 
 impl SafetyConfig {
+    /// The envelope for a boat as the Boat window knows her, zero meaning
+    /// "not entered". What is missing is assumed from her length, never less
+    /// than the defaults, and said: the second value names each assumption.
+    pub fn for_boat(loa_m: f64, draft_m: f64, air_draft_m: f64) -> (Self, Option<String>) {
+        let mut s = Self::default();
+        let mut assumed = Vec::new();
+        if draft_m > 0.0 {
+            s.draft_m = draft_m;
+        } else {
+            s.draft_m = s.draft_m.max(0.2 * loa_m);
+            assumed.push(format!("draft {:.1} m", s.draft_m));
+        }
+        if air_draft_m > 0.0 {
+            s.air_draft_m = air_draft_m;
+        } else {
+            // A tall rig for the length, and the antennas on top of it.
+            s.air_draft_m = s.air_draft_m.max(1.6 * loa_m + 1.5);
+            assumed.push(format!("mast height {:.0} m above water", s.air_draft_m));
+        }
+        let note = (!assumed.is_empty())
+            .then(|| format!("assumed {} — enter your own under Boat", assumed.join(" and ")));
+        (s, note)
+    }
+
+    /// The same boat on the lowest and the highest water forecast: less
+    /// under her keel, and her mast nearer the bridges. Never the other way.
+    pub fn allowing_for(&self, water: &crate::nav::water::Shift) -> Self {
+        Self {
+            tide_height_min_m: self.tide_height_min_m - water.lower_m,
+            air_draft_m: self.air_draft_m + water.higher_m,
+            ..*self
+        }
+    }
+
     /// The depth that divides water into safe and not: §6.1's
     /// `draft + squat + UKC − tide_height`, with tide entered as the least
     /// height the passage window guarantees.
@@ -102,19 +145,19 @@ fn watlev_dangerous(watlev: Option<i32>) -> bool {
     matches!(watlev, Some(1) | Some(2) | Some(4) | Some(5))
 }
 
-/// The RESTRN codes on a feature.
-fn restrictions(feature: &Feature) -> Vec<i32> {
+/// The codes in one of a feature's list attributes, such as RESTRN.
+fn codes(feature: &Feature, attribute: &str) -> Vec<i32> {
     let mut v: Vec<i32> = feature
-        .attribute_str("RESTRN")
+        .attribute_str(attribute)
         .map(|s| s.split(',').filter_map(|x| x.trim().parse().ok()).collect())
         .unwrap_or_default();
-    v.extend(feature.attribute_int("RESTRN"));
+    v.extend(feature.attribute_int(attribute));
     v
 }
 
 /// Does the RESTRN list prohibit entry? Value 7 is "entry prohibited".
 fn entry_prohibited(feature: &Feature) -> bool {
-    restrictions(feature).contains(&7)
+    codes(feature, "RESTRN").contains(&7)
 }
 
 /// Does it restrict passage short of prohibiting it — "entry restricted"
@@ -123,7 +166,7 @@ fn entry_prohibited(feature: &Feature) -> bool {
 /// she may sail through, and a route should not pay for them: NOAA wraps
 /// whole bays in right-whale and no-discharge areas.
 fn passage_restricted(feature: &Feature) -> bool {
-    restrictions(feature).iter().any(|r| matches!(r, 8 | 14))
+    codes(feature, "RESTRN").iter().any(|r| matches!(r, 8 | 14))
 }
 
 /// An opening bridge — opening, swing, lifting, bascule or draw (CATBRG
@@ -149,6 +192,57 @@ pub fn is_gate(feature: &Feature, safety: &SafetyConfig) -> bool {
         && classify(feature, safety) == Some(Severity::Soft)
 }
 
+/// Part of a bridge, or of what stands at its feet. A grid cell is wider
+/// than an opening, so these reach into cells of the way through it, and
+/// make room for it; anything else charted there stays.
+pub fn stands_at_a_bridge(feature: &Feature) -> bool {
+    matches!(
+        s57_code_to_acronym(feature.type_code),
+        "BRIDGE" | "PYLONS" | "SLCONS" | "PONTON" | "MORFAC" | "PILPNT" | "DAMCON" | "CAUSWY" | "GATCON"
+    )
+}
+
+/// A danger that is no smaller to a keel for being smaller than a grid cell.
+pub fn is_danger_spot(feature: &Feature) -> bool {
+    matches!(s57_code_to_acronym(feature.type_code), "OBSTRN" | "WRECKS" | "UWTROC")
+}
+
+/// The way ships go in a traffic lane, degrees true.
+pub fn lane_direction(feature: &Feature) -> Option<f64> {
+    (s57_code_to_acronym(feature.type_code) == "TSSLPT").then(|| feature.attribute_float("ORIENT")).flatten()
+}
+
+/// The height the chart gives an overhead cable, pipe or conveyor. A power
+/// line gives a *safe* clearance (VERCSA), which allows for the arc and is
+/// the one to respect; without it, the physical clearance.
+fn overhead_clearance(feature: &Feature) -> Option<f64> {
+    feature
+        .attribute_float("VERCSA")
+        .or_else(|| feature.attribute_float("VERCLR"))
+}
+
+/// An overhead cable, pipe or conveyor the chart gives no height for.
+pub fn is_unknown_overhead(feature: &Feature) -> bool {
+    matches!(s57_code_to_acronym(feature.type_code), "CBLOHD" | "PIPOHD" | "CONVYR")
+        && overhead_clearance(feature).is_none()
+}
+
+/// A lock gate (CATGAT 4), or the caisson that shuts a lock or dock (3).
+pub fn is_lock_gate(feature: &Feature) -> bool {
+    s57_code_to_acronym(feature.type_code) == "GATCON"
+        && codes(feature, "CATGAT").iter().any(|c| matches!(c, 3 | 4))
+}
+
+/// A canal boats use: CANALS, unless it is for drainage or irrigation
+/// (CATCAN 2, 3), or a sea area named as one (SEAARE, CATSEA 51).
+pub fn is_canal(feature: &Feature) -> bool {
+    match s57_code_to_acronym(feature.type_code) {
+        "CANALS" => !codes(feature, "CATCAN").iter().any(|c| matches!(c, 2 | 3)),
+        "SEAARE" => codes(feature, "CATSEA").contains(&51),
+        _ => false,
+    }
+}
+
 /// Classify one feature against the boat. `None` means the router does not
 /// care about it at all.
 ///
@@ -156,7 +250,21 @@ pub fn is_gate(feature: &Feature, safety: &SafetyConfig) -> bool {
 /// down: a WRECKS or OBSTRN with neither a sounding nor a depth-clearing
 /// WATLEV is dangerous; a sounded value clears it only when it clears the
 /// safety contour.
+///
+/// Whatever the object, a restriction on it (RESTRN) counts: the entry
+/// prohibited to a firing range or a wind farm is as closed as any
+/// restricted area.
 pub fn classify(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
+    match classify_object(feature, safety) {
+        Some(Severity::Hard) => Some(Severity::Hard),
+        _ if entry_prohibited(feature) => Some(Severity::Hard),
+        None if passage_restricted(feature) => Some(Severity::Soft),
+        found => found,
+    }
+}
+
+/// [`classify`] by what the object is, leaving out its RESTRN.
+fn classify_object(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
     let contour = safety.safety_contour_m();
     let acronym = s57_code_to_acronym(feature.type_code);
     let valsou = feature.attribute_float("VALSOU");
@@ -185,25 +293,38 @@ pub fn classify(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
         "PONTON" | "DAMCON" | "SLCONS" | "FLODOC" | "HULKES" | "DYKCON" | "CAUSWY" | "GATCON" => {
             Some(Severity::Hard)
         }
+        // And those that stand or float in open water: bridge and power-line
+        // pylons, piles, dolphins, platforms, booms and log ponds.
+        "PYLONS" | "PILPNT" | "OFSPLF" | "OILBAR" | "LOGPON" => Some(Severity::Hard),
+        // A mooring buoy (CATMOR 7) is a thing to steer round, not a wall.
+        "MORFAC" => Some(match codes(feature, "CATMOR").contains(&7) {
+            true => Severity::Soft,
+            false => Severity::Hard,
+        }),
+        // Beacons stand on the sea bed at the edge of the channel they mark.
+        // A wall there would shut the narrow ones, so: gone round.
+        "BCNCAR" | "BCNISD" | "BCNLAT" | "BCNSAW" | "BCNSPP" => Some(Severity::Soft),
+        // Stakes, traps, weirs and tunny nets: gone round where there is room.
+        "FSHFAC" => Some(Severity::Soft),
+        // Windmills and wind turbines (CATLMK 18, 19), which stand in the sea
+        // as well as on land.
+        "LNDMRK" => codes(feature, "CATLMK")
+            .iter()
+            .any(|c| matches!(c, 18 | 19))
+            .then_some(Severity::Hard),
         "UNSARE" => (!safety.unsare_navigable).then_some(Severity::Hard),
         "MARCUL" => Some(Severity::Hard),
-        "RESARE" => {
-            if entry_prohibited(feature) {
-                Some(Severity::Hard)
-            } else if passage_restricted(feature) {
-                Some(Severity::Soft)
-            } else {
-                None
-            }
-        }
+        "CANALS" | "SEAARE" => (!safety.use_canals && is_canal(feature)).then_some(Severity::Hard),
         // Military practice: firing, exercises — worth going round.
         "MIPARE" => Some(Severity::Soft),
         // A caution area is a note on the chart ("mandatory reporting",
         // "see the Coast Pilot"), shown to the skipper, not a cost.
         "CTNARE" => None,
-        // Separation zones are for staying out of; the lanes themselves are
-        // M4 cost territory, not obstacles.
-        "TSEZNE" => Some(Severity::Hard),
+        // A separation zone may be crossed, though not sailed along (COLREG
+        // rule 10(e): "a vessel other than a crossing vessel … shall not
+        // normally enter a separation zone"). A wall here shut the Channel:
+        // the Dover Strait's zone runs from end to end of the scheme.
+        "TSEZNE" => Some(Severity::Soft),
         "BRIDGE" => {
             // Fixed clearance, or the clearance of an opening bridge when
             // closed — either lets the mast under without anyone's help.
@@ -228,16 +349,13 @@ pub fn classify(feature: &Feature, safety: &SafetyConfig) -> Option<Severity> {
             }
         }
         // Overhead cables, pipes and conveyors: what goes for a fixed bridge
-        // goes for these. A power line gives a *safe* clearance (VERCSA),
-        // which allows for the arc and is the one to respect; without it,
-        // the physical clearance. Neither stated: do not sail under it.
-        "CBLOHD" | "PIPOHD" | "CONVYR" => {
-            let clearance = feature
-                .attribute_float("VERCSA")
-                .or_else(|| feature.attribute_float("VERCLR"));
-            let fits = clearance.is_some_and(|c| safety.air_draft_m + AIR_MARGIN_M <= c);
-            (!fits).then_some(Severity::Hard)
-        }
+        // goes for these. No height stated: do not sail under it, unless the
+        // skipper asked for that way.
+        "CBLOHD" | "PIPOHD" | "CONVYR" => match overhead_clearance(feature) {
+            Some(c) => (safety.air_draft_m + AIR_MARGIN_M > c).then_some(Severity::Hard),
+            None if safety.allow_unknown_overhead => Some(Severity::Soft),
+            None => Some(Severity::Hard),
+        },
         _ => None,
     }
 }
@@ -270,6 +388,27 @@ mod tests {
         SafetyConfig::default() // contour 2.5 m
     }
 
+    /// Numbers entered are used as they are and nothing is said; missing ones
+    /// are never assumed smaller than the defaults, grow with the boat, and
+    /// are named.
+    #[test]
+    fn a_boats_missing_numbers_are_assumed_large_and_said() {
+        let (s, note) = SafetyConfig::for_boat(10.0, 1.4, 14.5);
+        assert_eq!((s.draft_m, s.air_draft_m, note), (1.4, 14.5, None));
+
+        let (s, note) = SafetyConfig::for_boat(0.0, 0.0, 0.0);
+        let d = SafetyConfig::default();
+        assert_eq!((s.draft_m, s.air_draft_m), (d.draft_m, d.air_draft_m));
+        let note = note.unwrap();
+        assert!(note.contains("draft 2.0 m") && note.contains("mast height 20 m"), "{note}");
+
+        let (s, note) = SafetyConfig::for_boat(15.0, 2.2, 0.0);
+        assert_eq!(s.draft_m, 2.2);
+        assert!((s.air_draft_m - 25.5).abs() < 1e-9);
+        assert!(!note.unwrap().contains("draft 2.2"));
+        assert!((SafetyConfig::for_boat(15.0, 0.0, 20.0).0.draft_m - 3.0).abs() < 1e-9);
+    }
+
     #[test]
     fn guaranteed_tide_buys_back_charted_shallows() {
         // 2.5 m boat, 2.0 m charted depth: blocked at datum…
@@ -280,6 +419,43 @@ mod tests {
         with_tide.tide_height_min_m = 1.0;
         assert_eq!(classify(&shallow, &with_tide), None);
         assert!((with_tide.safety_contour_m() - 1.5).abs() < 1e-9);
+    }
+
+    /// 0.6 m less water than charted closes 3 m to a boat that needs 2.5,
+    /// and 0.8 m more closes a bridge that leaves her 0.7 to spare.
+    #[test]
+    fn low_water_closes_shallows_and_high_water_closes_bridges() {
+        let here = (crate::geo::LatLon::new(56.0, 11.0), 0);
+        let water = crate::nav::water::Shift { lower_m: 0.6, lowest_at: here, higher_m: 0.8, highest_at: here };
+        let area = feature("DEPARE", &[("DRVAL1", AttributeValue::Float(3.0))]);
+        let bridge = feature("BRIDGE", &[("VERCLR", AttributeValue::Float(21.2))]);
+        let now = cfg().allowing_for(&water);
+        for f in [&area, &bridge] {
+            assert_eq!(classify(f, &cfg()), None);
+            assert_eq!(classify(f, &now), Some(Severity::Hard));
+        }
+    }
+
+    /// RESTRN is an attribute of many classes in the S-57 catalogue, not of
+    /// restricted areas alone: 7 is "entry prohibited", 8 "entry restricted",
+    /// 14 "area to be avoided", 1 "anchoring prohibited".
+    #[test]
+    fn a_restriction_counts_on_whatever_it_is_charted() {
+        let area = |what: &str, restrn: &str| {
+            classify(&feature(what, &[("RESTRN", AttributeValue::String(restrn.into()))]), &cfg())
+        };
+        for what in ["RESARE", "MIPARE", "CTNARE", "DMPGRD", "OSPARE", "PRCARE"] {
+            assert_eq!(area(what, "1,7"), Some(Severity::Hard), "{what}");
+            assert_eq!(area(what, "14"), Some(Severity::Soft), "{what}");
+        }
+        assert_eq!(area("CTNARE", "1"), None);
+    }
+
+    #[test]
+    fn beacons_are_steered_round() {
+        for what in ["BCNCAR", "BCNISD", "BCNLAT", "BCNSAW", "BCNSPP"] {
+            assert_eq!(classify(&feature(what, &[]), &cfg()), Some(Severity::Soft), "{what}");
+        }
     }
 
     /// Every term of the contour counts: squat and under-keel clearance
@@ -386,6 +562,31 @@ mod tests {
         assert_eq!(classify(&feature("GATCON", &[]), &cfg()), Some(Severity::Hard));
     }
 
+    /// S-57 attribute codes: CATGAT 3 caisson, 4 lock gate; CATCAN 2
+    /// drainage, 3 irrigation; CATSEA 51 canal, 53 river.
+    #[test]
+    fn canals_are_walls_only_when_the_skipper_turns_them_off() {
+        let off = SafetyConfig { use_canals: false, ..cfg() };
+        let int = |a: &'static str, v| [(a, AttributeValue::Integer(v))];
+        for (f, canal) in [
+            (feature("CANALS", &[]), true),
+            (feature("CANALS", &int("CATCAN", 1)), true),
+            (feature("CANALS", &int("CATCAN", 2)), false),
+            (feature("CANALS", &int("CATCAN", 3)), false),
+            (feature("SEAARE", &int("CATSEA", 51)), true),
+            (feature("SEAARE", &int("CATSEA", 53)), false),
+            (feature("SEAARE", &[]), false),
+        ] {
+            assert_eq!(is_canal(&f), canal, "{:?}", f.attributes);
+            assert_eq!(classify(&f, &cfg()), None);
+            assert_eq!(classify(&f, &off), canal.then_some(Severity::Hard));
+        }
+        for (cat, lock) in [(1, false), (2, false), (3, true), (4, true), (5, false), (6, false)] {
+            assert_eq!(is_lock_gate(&feature("GATCON", &int("CATGAT", cat))), lock, "CATGAT {cat}");
+        }
+        assert!(!is_lock_gate(&feature("GATCON", &[])));
+    }
+
     /// Spec §6.4's air-draft rule, for what else hangs over the water. A
     /// 20 m mast with half a metre kept over it needs 20.5 m.
     #[test]
@@ -462,6 +663,47 @@ mod tests {
         let mut relaxed = cfg();
         relaxed.unsare_navigable = true;
         assert_eq!(classify(&feature("UNSARE", &[]), &relaxed), None);
+    }
+
+    /// S-57 Appendix A: PYLONS, PILPNT, MORFAC, OFSPLF, OILBAR and LOGPON are
+    /// solid; CATMOR 7 is a mooring buoy; CATLMK 18 is a windmill, 19 a
+    /// windmotor and 17 a tower.
+    #[test]
+    fn what_stands_in_the_water_is_gone_round() {
+        let int = AttributeValue::Integer;
+        let of = |acronym: &str, attrs: &[(&str, AttributeValue)]| classify(&feature(acronym, attrs), &cfg());
+        for solid in ["PYLONS", "PILPNT", "MORFAC", "OFSPLF", "OILBAR", "LOGPON"] {
+            assert_eq!(of(solid, &[]), Some(Severity::Hard), "{solid}");
+        }
+        assert_eq!(of("MORFAC", &[("CATMOR", int(1))]), Some(Severity::Hard));
+        assert_eq!(of("MORFAC", &[("CATMOR", int(7))]), Some(Severity::Soft));
+        assert_eq!(of("FSHFAC", &[]), Some(Severity::Soft));
+        assert_eq!(of("LNDMRK", &[("CATLMK", int(19))]), Some(Severity::Hard));
+        assert_eq!(of("LNDMRK", &[("CATLMK", AttributeValue::String("17,19".into()))]), Some(Severity::Hard));
+        assert_eq!(of("LNDMRK", &[("CATLMK", int(17))]), None);
+    }
+
+    /// A cable of unknown height opens only when asked for, and then never one
+    /// whose height is known and too low.
+    #[test]
+    fn a_cable_of_unknown_height_opens_only_when_asked() {
+        let asked = SafetyConfig { allow_unknown_overhead: true, ..cfg() };
+        for class in ["CBLOHD", "PIPOHD", "CONVYR"] {
+            let unknown = feature(class, &[]);
+            assert!(is_unknown_overhead(&unknown));
+            assert_eq!(classify(&unknown, &cfg()), Some(Severity::Hard));
+            assert_eq!(classify(&unknown, &asked), Some(Severity::Soft));
+            let low = feature(class, &[("VERCLR", AttributeValue::Float(15.0))]);
+            assert!(!is_unknown_overhead(&low));
+            assert_eq!(classify(&low, &asked), Some(Severity::Hard));
+        }
+        assert_eq!(classify(&feature("BRIDGE", &[]), &asked), Some(Severity::Hard));
+    }
+
+    /// COLREG rule 10(e) lets a crossing vessel through a separation zone.
+    #[test]
+    fn a_separation_zone_can_be_crossed() {
+        assert_eq!(classify(&feature("TSEZNE", &[]), &cfg()), Some(Severity::Soft));
     }
 
     #[test]

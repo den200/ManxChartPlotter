@@ -72,10 +72,10 @@ impl Status {
     pub fn summary(&self) -> String {
         match self {
             Status::Disconnected => "Not connected".into(),
-            Status::Connecting(url) => format!("Connecting to {url}…"),
-            Status::Connected(url) => format!("Connected to {url}"),
+            Status::Connecting(url) => format!("Connecting to {}…", host(url)),
+            Status::Connected(url) => format!("Connected to {}", host(url)),
             Status::Retrying { because, in_seconds } => {
-                format!("{because} — retrying in {in_seconds}s")
+                format!("{because}. Trying again in {in_seconds} s")
             }
         }
     }
@@ -83,6 +83,12 @@ impl Status {
     pub fn is_connected(&self) -> bool {
         matches!(self, Status::Connected(_))
     }
+}
+
+/// The server's name out of its stream's address: the part the user typed.
+fn host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split_once("/signalk").map_or(rest, |(host, _)| host)
 }
 
 pub struct SignalKService {
@@ -333,6 +339,49 @@ const SUBSCRIPTIONS: &[&str] = &[
     r#"{"context":"vessels.*","subscribe":[{"path":"*","period":2000}]}"#,
 ];
 
+/// How long an address may take to answer, at each step of connecting.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+type Socket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
+/// Connect, with a limit on every wait. The library's own `connect` has
+/// none: an address with no machine behind it held the thread for the two
+/// minutes the system allows, and one that accepts and then says nothing
+/// held it for ever — with Disconnect and every new address waiting behind.
+fn open(url: &str, timeout: Duration) -> Result<Socket, String> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use tungstenite::client::IntoClientRequest;
+
+    let request = url.into_client_request().map_err(|e| describe(&e.to_string()))?;
+    let uri = request.uri();
+    let host = uri.host().unwrap_or_default().trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    let addresses = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|_| describe("dns lookup failed"))?;
+
+    let mut failure = "dns lookup failed".to_string();
+    for address in addresses {
+        let tcp = match TcpStream::connect_timeout(&address, timeout) {
+            Ok(tcp) => tcp,
+            Err(e) => {
+                failure = e.to_string();
+                continue;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        tcp.set_read_timeout(Some(timeout)).map_err(|e| describe(&e.to_string()))?;
+        tcp.set_write_timeout(Some(timeout)).map_err(|e| describe(&e.to_string()))?;
+        return match tungstenite::client_tls(request, tcp) {
+            Ok((socket, _response)) => Ok(socket),
+            // The timeout above, met half way through the handshake.
+            Err(tungstenite::HandshakeError::Interrupted(_)) => Err(describe("timed out")),
+            Err(tungstenite::HandshakeError::Failure(e)) => Err(describe(&e.to_string())),
+        };
+    }
+    Err(describe(&failure))
+}
+
 /// One connection, from handshake to close.
 fn run_once(
     url: &str,
@@ -342,8 +391,7 @@ fn run_once(
 ) -> Result<(), String> {
     use tungstenite::Message;
 
-    let (mut socket, _response) =
-        tungstenite::connect(url).map_err(|e| describe(&e.to_string()))?;
+    let mut socket = open(url, CONNECT_TIMEOUT)?;
 
     // A read timeout is what makes a dead link detectable. Without one,
     // `read()` blocks for ever the moment the peer goes quiet without closing
@@ -461,6 +509,27 @@ fn describe(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Something that accepts the connection and never says a word — the
+    /// wrong port, a hung server — is given up on, not waited for.
+    #[test]
+    fn a_server_that_never_answers_is_given_up_on() {
+        let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/signalk/v1/stream", mute.local_addr().unwrap());
+        let started = std::time::Instant::now();
+        let error = open(&url, Duration::from_millis(200)).err().expect("no connection");
+        assert_eq!(error, "The server did not answer in time");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Nobody there at all, and an address that is not one.
+    #[test]
+    fn nothing_listening_is_said_as_such() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let error = open(&format!("ws://127.0.0.1:{port}/"), Duration::from_secs(2)).err().unwrap();
+        assert!(error.starts_with("Nothing is listening"), "{error}");
+        assert!(open("ws://", Duration::from_secs(2)).is_err());
+    }
 
     /// The Signal K subscription protocol addresses vessels by context:
     /// `vessels.self` is our own, `vessels.*` every vessel. Without the

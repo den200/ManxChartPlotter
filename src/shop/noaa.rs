@@ -228,20 +228,57 @@ pub fn install(
         downloaded: chrono::Local::now().format("%Y-%m-%d").to_string(),
         last_modified,
     };
-    let _ = std::fs::write(
-        staging.join(MARKER),
-        serde_json::to_string_pretty(&record).unwrap_or_default(),
+    let _ = crate::paths::write_whole(
+        &staging.join(MARKER),
+        serde_json::to_string_pretty(&record).unwrap_or_default().as_bytes(),
     );
 
     // Swap it in.
     let dest = region_dir(root, code);
-    let _ = std::fs::remove_dir_all(&dest);
-    std::fs::rename(&staging, &dest).map_err(|e| {
+    swap_in(&staging, &dest, &base.join(format!(".{code}.old"))).map_err(|e| {
         cleanup();
         format!("cannot move the charts into place: {e}")
     })?;
     let _ = std::fs::remove_file(&part);
     Ok(record)
+}
+
+/// Put back packages that were set aside when the power went between the two
+/// renames of [`swap_in`].
+pub fn recover(root: &Path) {
+    let base = root.join("noaa");
+    for entry in std::fs::read_dir(&base).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(code) = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(".old")) else {
+            continue;
+        };
+        let dest = base.join(code);
+        if !dest.exists() {
+            match std::fs::rename(entry.path(), &dest) {
+                Ok(()) => log::info!("free charts: {code} put back after an interrupted update"),
+                Err(e) => log::warn!("free charts: could not put {code} back: {e}"),
+            }
+        }
+    }
+}
+
+/// Put `new` where `dest` is. What was there is kept aside until that has
+/// worked, and put back if it does not: a failed update must not leave the
+/// boat with no charts at all.
+fn swap_in(new: &Path, dest: &Path, aside: &Path) -> std::io::Result<()> {
+    let replacing = dest.exists();
+    if replacing {
+        let _ = std::fs::remove_dir_all(aside);
+        std::fs::rename(dest, aside)?;
+    }
+    if let Err(e) = std::fs::rename(new, dest) {
+        if replacing {
+            std::fs::rename(aside, dest)?;
+        }
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(aside);
+    Ok(())
 }
 
 /// Download a package to `part`, resuming after a request that ends early.
@@ -360,7 +397,9 @@ fn unpack(zip_path: &Path, dest: &Path) -> Result<(), String> {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let mut f = std::fs::File::create(&out).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut f).map_err(|e| format!("unpacking {}: {e}", out.display()))?;
+        std::io::copy(&mut entry, &mut f)
+            .and_then(|_| f.sync_data())
+            .map_err(|e| format!("unpacking {}: {e}", out.display()))?;
     }
     Ok(())
 }
@@ -378,6 +417,26 @@ pub fn update_available(installed: &Installed, remote: &Remote) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The new package replaces the old one; one that cannot be moved in
+    /// leaves the old one where it was.
+    #[test]
+    fn a_failed_swap_keeps_the_charts_there_were() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |n: &str| dir.path().join(n);
+        std::fs::create_dir(at("MA")).unwrap();
+        std::fs::write(at("MA").join("edition"), "old").unwrap();
+        let edition = || std::fs::read_to_string(at("MA").join("edition")).unwrap();
+
+        assert!(swap_in(&at("no such package"), &at("MA"), &at("aside")).is_err());
+        assert_eq!(edition(), "old");
+
+        std::fs::create_dir(at("new")).unwrap();
+        std::fs::write(at("new").join("edition"), "new").unwrap();
+        swap_in(&at("new"), &at("MA"), &at("aside")).unwrap();
+        assert_eq!(edition(), "new");
+        assert!(!at("aside").exists() && !at("new").exists());
+    }
 
     /// A package is unpacked from its ENC_ROOT down, and nothing outside
     /// ENC_ROOT — or outside the folder — is written.
@@ -490,6 +549,19 @@ mod tests {
         let empty_lib = dir.path().join("empty-library");
         adopt(&bare, &empty_lib);
         assert!(!empty_lib.exists());
+    }
+
+    #[test]
+    fn a_package_set_aside_when_the_power_went_is_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("noaa");
+        std::fs::create_dir_all(base.join(".MA.old/cells")).unwrap();
+        // RI was updated in full; only its old copy was not yet deleted.
+        std::fs::create_dir_all(base.join(".RI.old")).unwrap();
+        std::fs::create_dir_all(base.join("RI/new")).unwrap();
+        recover(dir.path());
+        assert!(base.join("MA/cells").is_dir());
+        assert!(base.join("RI/new").is_dir());
     }
 
     #[test]

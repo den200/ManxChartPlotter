@@ -28,6 +28,9 @@ use crate::signalk::{catalog, state::Vessel};
 /// enough to hit.
 const BAR_HEIGHT: f32 = 76.0;
 const TILE_WIDTH: f32 = 108.0;
+/// On a phone: lower, and four readings side by side on the narrowest.
+const PHONE_BAR_HEIGHT: f32 = 54.0;
+const PHONE_TILE_WIDTH: f32 = 70.0;
 const VALUE_SIZE: f32 = 30.0;
 const LABEL_SIZE: f32 = 11.0;
 
@@ -48,23 +51,33 @@ pub struct Sources<'a> {
 pub fn bar(ctx: &Context, view: &mut InstrumentView, src: Sources, actions: &mut Vec<UiAction>) {
     // Read the edge before the closure borrows `view`, so the panel choice is
     // not itself part of the borrow.
-    let position = view.position;
+    let mut position = view.position;
     // An empty page still shows, when there are others to swipe to — or the
     // bar would vanish and take the way back with it.
     if position == BarPosition::Hidden || (view.tiles().is_empty() && view.pages.len() < 2) {
         return;
     }
 
+    if beside_buttons(ctx, view) {
+        return;
+    }
+    // Down a side it would take a third of a phone.
+    let phone = crate::render::ui::phone(ctx);
+    if phone && matches!(position, BarPosition::Left | BarPosition::Right) {
+        position = BarPosition::Bottom;
+    }
+    let height = if phone && !view.tiles().iter().any(|t| t == catalog::WIND_ROSE) { PHONE_BAR_HEIGHT } else { BAR_HEIGHT };
+
     match position {
         BarPosition::Top => {
             egui::TopBottomPanel::top("instrument-bar")
-                .exact_height(BAR_HEIGHT)
+                .exact_height(height)
                 .show_separator_line(true)
                 .show(ctx, |ui| strip(ui, view, src, false, actions));
         }
         BarPosition::Bottom => {
             egui::TopBottomPanel::bottom("instrument-bar")
-                .exact_height(BAR_HEIGHT)
+                .exact_height(height)
                 .show_separator_line(true)
                 .show(ctx, |ui| strip(ui, view, src, false, actions));
         }
@@ -83,6 +96,29 @@ pub fn bar(ctx: &Context, view: &mut InstrumentView, src: Sources, actions: &mut
                 .show(ctx, |ui| strip(ui, view, src, true, actions));
         }
         BarPosition::Hidden => {}
+    }
+}
+
+/// What a phone's readings and their dots take, side by side.
+const PHONE_STRIP: f32 = 380.0;
+
+/// Whether the readings share the bottom row with the buttons: on a phone
+/// held sideways, where every line of height is the chart's.
+fn beside_buttons(ctx: &Context, view: &InstrumentView) -> bool {
+    crate::render::ui::phone(ctx)
+        && ctx.screen_rect().width() >= PHONE_STRIP + 360.0
+        && view.position != BarPosition::Hidden
+        && !view.tiles().iter().any(|t| t == catalog::WIND_ROSE)
+}
+
+/// The readings at the right of a phone's bottom row, when they go there.
+pub fn bar_beside(ui: &mut egui::Ui, view: &mut InstrumentView, src: Sources, actions: &mut Vec<UiAction>) {
+    if beside_buttons(ui.ctx(), view) {
+        egui::SidePanel::right("instrument-bar")
+            .exact_width(PHONE_STRIP)
+            .resizable(false)
+            .frame(egui::Frame::none())
+            .show_inside(ui, |ui| strip(ui, view, src, false, actions));
     }
 }
 
@@ -115,7 +151,12 @@ fn strip(
     }
     ui.horizontal_centered(|ui| {
         ui.add_space(6.0);
-        let size = Vec2::new(TILE_WIDTH, BAR_HEIGHT - 12.0);
+        let phone = crate::render::ui::phone(ui.ctx());
+        let (width, height) = if phone { (PHONE_TILE_WIDTH, ui.available_height()) } else { (TILE_WIDTH, BAR_HEIGHT - 12.0) };
+        let size = Vec2::new(width, height);
+        if phone {
+            ui.spacing_mut().item_spacing.x = 2.0;
+        }
         if !view.active {
             not_connected(ui, view, actions);
         } else {
@@ -165,6 +206,11 @@ fn waiting_for_gps(ui: &mut egui::Ui, view: &InstrumentView, vessel: &Vessel) {
 /// square `rose` wide: as tall as the bar across the screen, as wide as the
 /// strip down a side.
 fn tiles(ui: &mut egui::Ui, view: &mut InstrumentView, src: Sources, size: Vec2, rose: f32) {
+    // A page of nothing but the route, and no route: a row of dashes says less.
+    if src.route.is_none() && !view.tiles().is_empty() && view.tiles().iter().all(|t| catalog::is_route_tile(t)) {
+        ui.label("No route followed. Choose one with Where to?");
+        return;
+    }
     for path in view.tiles().to_vec() {
         let response = if path == catalog::WIND_ROSE {
             wind_rose(ui, src.vessel, view, rose)
@@ -288,7 +334,7 @@ fn tile(
 
     // Label, quiet and above.
     painter.text(
-        rect.center_top() + Vec2::new(0.0, 8.0),
+        rect.center_top() + Vec2::new(0.0, if size.x < TILE_WIDTH { 3.0 } else { 8.0 }),
         Align2::CENTER_TOP,
         catalog::label_for(path).to_uppercase(),
         FontId::proportional(LABEL_SIZE),
@@ -322,7 +368,7 @@ fn tile(
         text.clone(),
         // Monospace so digits are the same width: 11.1 and 88.8 must occupy
         // exactly the same space or the bar shivers as the boat moves.
-        FontId::monospace(VALUE_SIZE),
+        FontId::monospace(value_size(size)),
         colour,
     );
     let text_pos = value_pos - Vec2::new(galley.size().x / 2.0, galley.size().y / 2.0);
@@ -400,7 +446,7 @@ fn route_tile(
     let strong = ui.visuals().strong_text_color();
 
     painter.text(
-        rect.center_top() + Vec2::new(0.0, 8.0),
+        rect.center_top() + Vec2::new(0.0, if size.x < TILE_WIDTH { 3.0 } else { 8.0 }),
         Align2::CENTER_TOP,
         catalog::label_for(id).to_uppercase(),
         FontId::proportional(LABEL_SIZE),
@@ -414,7 +460,7 @@ fn route_tile(
     };
 
     let value_pos = rect.center() + Vec2::new(0.0, 6.0);
-    let galley = painter.layout_no_wrap(text, FontId::monospace(VALUE_SIZE), colour);
+    let galley = painter.layout_no_wrap(text, FontId::monospace(value_size(size)), colour);
     let text_pos = value_pos - galley.size() / 2.0;
     painter.galley(text_pos, galley.clone(), colour);
     if !unit.is_empty() {
@@ -435,6 +481,11 @@ fn route_tile(
         Some(g) => format!("{about}\nTo {}", g.to_name),
         None => format!("{about}\nNo route is being followed"),
     })
+}
+
+/// The figures: large, and what fits the tile on a phone.
+fn value_size(tile: Vec2) -> f32 {
+    if tile.x < TILE_WIDTH { 21.0 } else { VALUE_SIZE }
 }
 
 /// Below this closing speed, in knots, a time to go is not worth showing:
@@ -653,7 +704,6 @@ pub fn settings(
         // tap that leaves an empty title bar and no obvious way back.
         .collapsible(false)
         .open(&mut open)
-        .resizable(true)
         .default_width(460.0)
         .show_fitted(ctx, |ui| {
             // Scrolled: on a plotter-sized screen the pages and the tile
@@ -671,20 +721,19 @@ pub fn settings(
 }
 
 fn connection(ui: &mut egui::Ui, view: &mut InstrumentView, actions: &mut Vec<UiAction>) {
-    ui.label(RichText::new("Signal K server").strong());
+    ui.label(RichText::new("The boat's Signal K server").strong());
     ui.label(
         RichText::new(
-            "The address of the server on your boat. A host name is enough — \
-             Manx adds the rest.",
+            "The computer on board that shares position, wind and depth. Its name or address is enough.",
         )
         .small()
         .weak(),
     );
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let field = ui.add(
-            egui::TextEdit::singleline(&mut view.url)
-                .hint_text("openplotter.local  ·  192.168.1.50  ·  demo.signalk.org")
-                .desired_width(260.0),
+            crate::render::ui::text_field(&mut view.url)
+                .hint_text("openplotter.local or 192.168.1.50")
+                .desired_width(260.0_f32.min(ui.available_width() - 20.0)),
         );
         let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         if entered {
@@ -819,7 +868,7 @@ fn pages(ui: &mut egui::Ui, view: &mut InstrumentView, actions: &mut Vec<UiActio
             ui.label("Name:");
             let page = view.page;
             changed |= ui
-                .add(egui::TextEdit::singleline(&mut view.pages[page].name).desired_width(140.0))
+                .add(crate::render::ui::text_field(&mut view.pages[page].name).desired_width(140.0))
                 .changed();
             // The last page stays: a bar with no pages has nowhere to put a tile.
             let removable = view.pages.len() > 1;
@@ -862,13 +911,7 @@ fn picker(
 
     for (i, path) in tiles.iter().enumerate() {
         let live = is_live(path, src);
-        let about = if path == catalog::WIND_ROSE {
-            "apparent and true wind"
-        } else if let Some(t) = catalog::ROUTE_TILES.iter().find(|t| t.0 == path) {
-            t.2
-        } else {
-            path
-        };
+        let about = catalog::about(path);
         // Offline, nothing is sent at all; saying the boat does not send
         // this path would read as a data fault.
         let state = if live {
@@ -931,14 +974,10 @@ fn picker(
     // offered on its own rather than in the list of what the boat sends.
     if !tiles.iter().any(|t| t == catalog::WIND_ROSE) {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button("+").clicked() {
-                tiles.push(catalog::WIND_ROSE.to_string());
-                changed = true;
-            }
-            ui.label(RichText::new("Wind rose").strong());
-            ui.label(RichText::new("apparent and true wind, angle and speed").small().weak());
-        });
+        if offer(ui, catalog::WIND_ROSE, None) {
+            tiles.push(catalog::WIND_ROSE.to_string());
+            changed = true;
+        }
     }
 
     // The route's figures come from Manx, not the boat, so they are on offer
@@ -950,15 +989,11 @@ fn picker(
     if !route_left.is_empty() {
         ui.add_space(8.0);
         ui.label(RichText::new("From the route being followed").strong());
-        for (id, label, about) in route_left {
-            ui.horizontal(|ui| {
-                if ui.button("+").clicked() {
-                    tiles.push(id.to_string());
-                    changed = true;
-                }
-                ui.label(RichText::new(*label).strong());
-                ui.label(RichText::new(*about).small().weak());
-            });
+        for (id, ..) in route_left {
+            if offer(ui, id, None) {
+                tiles.push(id.to_string());
+                changed = true;
+            }
         }
     }
 
@@ -967,9 +1002,9 @@ fn picker(
     if view.available.is_empty() {
         ui.label(
             RichText::new(if view.connected {
-                "Connected — waiting for the first readings…"
+                "Waiting for the first readings…"
             } else {
-                "Connect to a server to see what it offers."
+                "Connect to the boat to see what she sends."
             })
             .small()
             .weak(),
@@ -990,26 +1025,15 @@ fn picker(
                 if tiles.iter().any(|t| t == path) {
                     continue;
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("+").clicked() {
-                        add = Some(path.clone());
-                    }
-                    ui.label(RichText::new(catalog::label_for(path)).strong());
-                    ui.label(RichText::new(path).small().weak());
-                    // Show it live, so you can tell which of four depth paths
-                    // is the one your sounder actually feeds.
-                    if let Some(n) = vessel.number(path) {
-                        let r = catalog::quantity_for(path).format(n, &view.units);
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.label(
-                                    RichText::new(format!("{} {}", r.value, r.unit)).small(),
-                                );
-                            },
-                        );
-                    }
+                // Live, so you can tell which of four depths is the one your
+                // sounder actually feeds.
+                let now = vessel.number(path).map(|n| {
+                    let r = catalog::quantity_for(path).format(n, &view.units);
+                    format!("{} {}", r.value, r.unit)
                 });
+                if offer(ui, path, now) {
+                    add = Some(path.clone());
+                }
             }
         });
     if let Some(path) = add {
@@ -1021,6 +1045,23 @@ fn picker(
         view.pages[view.page].tiles = tiles;
         actions.push(UiAction::SettingsChanged);
     }
+}
+
+/// One thing that can be put on the bar: what it is, and what it reads now.
+/// True when it is taken.
+fn offer(ui: &mut egui::Ui, id: &str, now: Option<String>) -> bool {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // The reading first, from the right: the words get what is left.
+        ui.label(RichText::new(now.unwrap_or_default()).small());
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            let taken = ui.button("+").clicked();
+            ui.label(RichText::new(catalog::label_for(id)).strong());
+            ui.add(egui::Label::new(RichText::new(catalog::about(id)).small().weak()).truncate());
+            taken
+        })
+        .inner
+    })
+    .inner
 }
 
 #[cfg(test)]

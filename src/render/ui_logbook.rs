@@ -2,7 +2,7 @@
 //! the sailor's notes, and the way out to GPX and CSV.
 //!
 //! The renderer reads the files and hands this module rows already summed
-//! (see `RenderState::logbook_view`); nothing here touches the disk.
+//! (see `Core::logbook_view`); nothing here touches the disk.
 
 use crate::render::ui::ShowWindow as _;
 use chrono::{Local, NaiveDate, TimeZone};
@@ -109,17 +109,12 @@ fn line(row: &DayRow) -> String {
 pub fn window(ctx: &Context, view: &mut LogView, state: &LogbookState, actions: &mut Vec<UiAction>) {
     let before = (view.record, view.show_on_chart);
     let mut open = view.open;
-    // Scrolls inside a window that fits the screen: a day with its notes is
-    // taller than a plotter's display.
-    let max_h = (ctx.available_rect().height() - 120.0).max(240.0);
     egui::Window::new("Logbook")
         .open(&mut open)
         .default_width(460.0)
         // Capped: a field that asks for the width available would otherwise
         // widen the window a little every frame.
         .max_width(520.0)
-        .max_height(max_h)
-        .vscroll(true)
         .show_fitted(ctx, |ui| {
             header(ui, view, state, actions);
             ui.separator();
@@ -173,33 +168,45 @@ fn header(ui: &mut egui::Ui, view: &mut LogView, state: &LogbookState, actions: 
             );
         }
     });
-    ui.horizontal(|ui| {
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut view.draft)
-                .hint_text(if state.has_fix {
-                    "Add a note — time and position go with it"
-                } else {
-                    "Add a note — time goes with it"
-                })
-                .desired_width(ui.available_width() - 60.0),
-        );
-        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if (ui.button("Add").clicked() || enter) && !view.draft.trim().is_empty() {
-            actions.push(UiAction::LogNoteAdd { day: None, text: view.draft.trim().to_string() });
-            view.draft.clear();
-        }
+    let hint = if state.has_fix {
+        "Add a note — time and position go with it"
+    } else {
+        "Add a note — time goes with it"
+    };
+    if let Some(text) = add_note(ui, &mut view.draft, hint) {
+        actions.push(UiAction::LogNoteAdd { day: None, text });
+    }
+}
+
+/// A line to write a note in, and its button. The note, once it is given.
+fn add_note(ui: &mut egui::Ui, draft: &mut String, hint: &str) -> Option<String> {
+    let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+    let given = ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // The button first: the field takes what is left of the row.
+        let add = ui.button("Add").clicked();
+        let field = ui.add(crate::render::ui::text_field(draft).hint_text(hint).desired_width(f32::INFINITY));
+        add || field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
     });
+    let text = draft.trim().to_string();
+    if !given.inner || text.is_empty() {
+        return None;
+    }
+    draft.clear();
+    Some(text)
 }
 
 fn list(ui: &mut egui::Ui, view: &mut LogView, state: &LogbookState, actions: &mut Vec<UiAction>) {
     if state.days.is_empty() {
         ui.add_space(8.0);
-        ui.label(
-            RichText::new(
-                "Nothing logged yet. The log records while Recording is on and the boat sends \
-                 its position over Signal K.",
+        ui.add(
+            egui::Label::new(
+                RichText::new(
+                    "Nothing logged yet. The log records while Recording is on and the boat sends \
+                     its position.",
+                )
+                .weak(),
             )
-            .weak(),
+            .wrap(),
         );
         return;
     }
@@ -320,21 +327,9 @@ fn detail(
     if !today {
         // A note added later to a past day: stamped at the day's end, no
         // position — it is a remark on the day, not a fix.
-        ui.horizontal(|ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut view.day_draft)
-                    .hint_text("Add a note to this day")
-                    .desired_width(ui.available_width() - 60.0),
-            );
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button("Add").clicked() || enter) && !view.day_draft.trim().is_empty() {
-                actions.push(UiAction::LogNoteAdd {
-                    day: Some(d.row.day),
-                    text: view.day_draft.trim().to_string(),
-                });
-                view.day_draft.clear();
-            }
-        });
+        if let Some(text) = add_note(ui, &mut view.day_draft, "Add a note to this day") {
+            actions.push(UiAction::LogNoteAdd { day: Some(d.row.day), text });
+        }
     }
 
     ui.add_space(8.0);

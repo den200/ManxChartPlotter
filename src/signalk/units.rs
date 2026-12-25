@@ -17,6 +17,9 @@ pub enum Quantity {
     /// Radians on the wire, signed. Shown as ±180°, for wind and rudder where
     /// "40° to port" is the useful reading and "320°" is not.
     RelativeAngle,
+    /// Radians per second on the wire, signed. Shown in degrees a minute to
+    /// port or starboard, as rate-of-turn indicators are marked.
+    RateOfTurn,
     /// Metres.
     Depth,
     /// Metres, for longer distances.
@@ -153,6 +156,15 @@ impl Quantity {
                     unit: "°",
                 }
             }
+            Quantity::RateOfTurn => {
+                let rate = (si.to_degrees() * 60.0).round();
+                let side = match rate {
+                    r if r < 0.0 => "P",
+                    r if r > 0.0 => "S",
+                    _ => "",
+                };
+                Reading { value: format!("{:.0}{side}", rate.abs()), unit: "°/min" }
+            }
             Quantity::RelativeAngle => {
                 // Wrapped into [-180, 180): +180° and −180° are one direction,
                 // dead astern, and both must land on the same value.
@@ -260,6 +272,17 @@ fn plain_number(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Signal K sends rad/s, positive to starboard; IMO A.526(13) indicators
+    /// read in degrees per minute. 0.0087266 rad/s is half a degree a second.
+    #[test]
+    fn rate_of_turn_reads_in_degrees_a_minute() {
+        let half_a_degree = 0.5f64.to_radians();
+        let shown = |r: f64| Quantity::RateOfTurn.format(r, &UnitPrefs::default());
+        assert_eq!((shown(half_a_degree).value.as_str(), shown(half_a_degree).unit), ("30S", "°/min"));
+        assert_eq!(shown(-half_a_degree).value, "30P");
+        assert_eq!(shown(-1e-6).value, "0");
+    }
 
     fn prefs() -> UnitPrefs {
         UnitPrefs::default()

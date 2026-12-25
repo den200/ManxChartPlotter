@@ -13,6 +13,7 @@ this have failed if the code were wrong?*
 |---|---|---|---|
 | unit tests | logic, function by function, against spec values | `cargo test` | everywhere, CI |
 | property tests | invariants over random inputs (round-trips, conservation, never-panic) | part of `cargo test` | everywhere, CI |
+| interface bench | every window on a tablet, a 7-inch panel and a phone both ways up: nothing cut off, and what a tap does | part of `cargo test` (`src/render/ui_bench.rs`) | everywhere, CI |
 | OpenCPN oracles | S-52 symbology and S-57 reading, feature by feature | `tools/conformance.sh` | locally |
 | golden images | what actually reaches the screen | `tools/golden.sh` | locally |
 | stress | the suite passes in any time zone, thread count and HOME | `tools/test-stress.sh` | locally |
@@ -39,6 +40,11 @@ and saturated the development Mac to the point of crashing it, and the
 changed-lines CI job took three hours a pull request. The lesson stays: a
 test's expected value must be one a broken version of the code would miss.
 
+A test must also reach its check. `if let Ok(x) = … { assert… }` passes when
+the call fails, and a loop over nothing asserts nothing: unwrap, or count.
+And it must check what the app runs: the rule for what shows at which scale
+was once tested on a copy nothing called, and the real one not at all.
+
 ### OpenCPN oracles
 
 `tools/conformance.sh` runs both, and exits non-zero on failure:
@@ -46,9 +52,12 @@ test's expected value must be one a broken version of the code would miss.
 - **S-52** (`tools/s52oracle`, `tools/s52diff.py`): every feature of the
   233 NOAA Massachusetts cells resolved by Manx and by OpenCPN's s52plib.
   (Not the o-charts set: the check dumps features to files, which
-  o-charts' conditions do not allow for their charts.) Fails on any
+  o-charts' conditions do not allow for their charts.) Light
+  descriptions, sectors and the digits of charted depths are compared too,
+  and what is hidden at three scales and in the Standard and Base displays.
+  Fails on any
   divergence not listed as a known deviation in `tools/s52oracle/README.md`,
-  and when the oracle itself fails to run.
+  on a feature only one side answers for, and when the oracle fails to run.
 - **S-57** (`tools/s57oracle`, `tools/s57diff.py`): all 233 NOAA
   Massachusetts cells, updates applied. Fails on any differing feature,
   attribute or geometry.
@@ -59,10 +68,12 @@ or `assets/s52` changes.
 
 ### Golden images
 
-`tools/golden.sh` captures fixed views — Copenhagen harbour in day, dusk and
-night, the Sound with two safety-contour settings and the standard display,
-the Great Belt, a tilted view, a route, and a public-domain Boston harbour
-cell (`tests/fixtures/s57-harbour`) — and compares each with its reference.
+`tools/golden.sh` captures eight fixed views of a public-domain Boston harbour
+cell (`tests/fixtures/s57-harbour`) — day, dusk and night, a wide view with
+two safety contours and the standard display, a tilted view, a route — and
+compares each with its reference. The references belong to one machine:
+another GPU shifts more pixels than the tolerance allows, so elsewhere
+compare with captures of the previous build made on the same machine.
 Captures are pixel-identical run to run, so the tolerance only absorbs a
 driver update: a channel must move by more than 4 levels, and more than
 0.05 % of the pixels must change. A failure writes a diff image with the

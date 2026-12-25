@@ -128,6 +128,11 @@ pub fn resource_to_route(resource_id: &str, value: &Value) -> Option<(Route, Vec
     for (i, c) in coords.iter().enumerate() {
         let lon = c.get(0)?.as_f64()?;
         let lat = c.get(1)?.as_f64()?;
+        // Half a route is not the route, and a mark nowhere on earth could
+        // not be read back from our own file.
+        if !(lat.abs() <= 90.0 && lon.abs() <= 180.0) {
+            return None;
+        }
         let name = names
             .and_then(|n| n.get(i))
             .and_then(Value::as_str)
@@ -138,6 +143,7 @@ pub fn resource_to_route(resource_id: &str, value: &Value) -> Option<(Route, Vec
             .and_then(|g| g.get(i))
             .and_then(Value::as_str)
             .and_then(|s| Uuid::parse_str(s).ok())
+            .filter(|id| !route.waypoints.contains(id))
         {
             wp.id = id;
         }
@@ -257,6 +263,23 @@ mod tests {
             assert_eq!(orig.position, wp.position);
             assert_eq!(orig.name, wp.name);
         }
+    }
+
+    /// A mark nowhere on earth refuses the route rather than losing it at the
+    /// next start; two marks said to be one stay two places.
+    #[test]
+    fn a_route_with_an_impossible_mark_is_refused_and_doubled_ids_are_not() {
+        let route = |lat: f64| {
+            serde_json::json!({"feature": {
+                "geometry": {"coordinates": [[12.0, 55.0], [12.5, lat]]},
+                "properties": {"manx": {"waypointGuids": [ID, ID]}},
+            }})
+        };
+        const ID: &str = "11111111-2222-4333-8444-555555555555";
+        assert!(resource_to_route("x", &route(95.0)).is_none());
+        let (r, marks) = resource_to_route("x", &route(55.5)).unwrap();
+        assert_ne!(r.waypoints[0], r.waypoints[1]);
+        assert_eq!((marks[0].position.lat, marks[1].position.lat), (55.0, 55.5));
     }
 
     #[test]

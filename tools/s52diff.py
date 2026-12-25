@@ -72,11 +72,11 @@ def normalise(toks, side, deviations):
 
         # manx draws soundings as text wherever they appear; OpenCPN
         # composes them from per-digit symbols (SY(SOUNDG21);SY(SOUNDG12)).
+        # Which digits, and in which set, main() compares.
         if side == "opencpn" and SOUND_GLYPH_RE.match(t):
             while i < len(toks) and SOUND_GLYPH_RE.match(toks[i]):
                 i += 1
             out.append("SOUNDING()")
-            deviations["sounding drawn as text, not digit symbols"] += 1
             continue
         if side == "manx" and t.replace("'", "").startswith("TE(%4.1lf,VALSOU"):
             out.append("SOUNDING()")
@@ -85,16 +85,15 @@ def normalise(toks, side, deviations):
 
         # manx builds light descriptions and sector arcs in the tile builder
         # (litdsn01 / light_sector_info) instead of returning them from the CS
-        # procedure, so its IR carries only the bare symbol.
+        # procedure, so its IR carries only the bare symbol. The two are
+        # compared by light_problems() instead.
         # LITDSN01's output is a quoted *literal* in display group 23; every
         # other TX names an attribute. That tells the two apart without
         # enumerating light-character abbreviations.
         if side == "opencpn" and t.startswith("TX('") and t.rstrip(")").endswith(",23"):
-            deviations["light description emitted by the renderer, not CS"] += 1
             i += 1
             continue
         if side == "opencpn" and t.startswith("CA("):
-            deviations["light sector arc emitted by the renderer, not CS"] += 1
             i += 1
             continue
 
@@ -125,6 +124,45 @@ def args_differ(a, b):
         if norm_num(x) != norm_num(y):
             return i
     return None
+
+
+def light_texts(ora):
+    """The description OpenCPN has for each light. It writes none where the
+    light before it, at the same place, reads the same; the oracle gives no
+    positions, so to it every light stands at one place."""
+    out, last = {}, ""
+    for fid, r in ora.items():
+        if r["obj"] == "LIGHTS":
+            for t in r["expanded"]:
+                if t.startswith("TX('") and t.rstrip(")").endswith(",23"):
+                    last = t[4:t.index("'", 4)]
+            out[fid] = last
+    return out
+
+
+def light_problems(nrec, orec, text, deviations):
+    """What each engine writes beside a light, and the arc it draws."""
+    arc = None
+    for t in orec["expanded"]:
+        if t.startswith("CA("):
+            a = [x.strip() for x in t[3:].split(",")]
+            arc = [a[2], float(a[4]) % 360, float(a[5]) % 360, float(a[6])]
+    ntext, narc = nrec.get("light_text"), nrec.get("light_arc")
+    if (ntext or "").strip() != (text or "").strip():
+        yield "light_text", f"manx={ntext!r} opencpn={text!r}"
+    if narc:
+        color, s1, s2, radius, faint = narc
+        full = (s1, s2) == (0, 360)
+        if not full and (s2 - s1) % 360 < 1:
+            deviations["sector under a degree (an all-round light in OpenCPN)"] += 1
+            return
+        # Charted as seen from the sea, drawn as seen from the light.
+        turn = 0 if full else 180
+        narc = ["CHBRN" if faint else color, (s1 + turn) % 360, (s2 + turn) % 360, radius]
+        if arc:  # OpenCPN prints a tenth of a degree
+            narc[1:3] = [b if abs(a - b) < 0.051 else a for a, b in zip(narc[1:3], arc[1:3])]
+    if narc != arc:
+        yield "light_arc", f"manx={narc} opencpn={arc}"
 
 
 def load(path):
@@ -164,6 +202,12 @@ def main():
             chart = fid.split("#")[0]
             chart_safety[chart] = min(v[1], chart_safety.get(chart, v[1]))
 
+    def kept_contour(fid):
+        f = feats.get(fid, {})
+        v = f.get("attrs", {}).get("VALDCO")
+        sel = chart_safety.get(fid.split("#")[0])
+        return f.get("obj") == "DEPCNT" and v and sel is not None and sel > deep_contour and abs(v[1] - sel) < 1e-4
+
     kinds = Counter()
     by_class = defaultdict(Counter)
     examples = defaultdict(list)
@@ -171,9 +215,12 @@ def main():
     deviations = Counter()
     n = 0
 
+    texts = light_texts(ora)
+    kinds["no answer from Manx"] += len(ora.keys() - nav.keys())
     for fid, nrec in sorted(nav.items()):
         orec = ora.get(fid)
         if orec is None:
+            kinds["no answer from OpenCPN"] += 1
             continue
         n += 1
         cls = nrec["obj"]
@@ -232,7 +279,10 @@ def main():
         # instructions and still never reach the screen.
         nvis = (nrec.get("visibility") or {}).get("visible")
         ovis = orec.get("visible")
-        if nvis is not None and ovis is not None and nvis != ovis:
+        # The safety contour Manx keeps where OpenCPN drops it (below) is shown
+        # at every scale, like any other safety contour.
+        kept = kept_contour(fid)
+        if nvis is not None and ovis is not None and nvis != ovis and not (kept and nvis):
             v = nrec["visibility"]
             why = "scale" if not v.get("scale_ok") else "category"
             note(
@@ -240,6 +290,20 @@ def main():
                 f"manx={'shown' if nvis else 'hidden (' + why + ')'} "
                 f"opencpn={'shown' if ovis else 'hidden'}",
             )
+
+        glyphs = [t.strip()[3:-1] for t in orec["expanded"] if SOUND_GLYPH_RE.match(t.strip())]
+        ours = nrec.get("sounding") or []
+        # OpenCPN adds 0.01 to every depth against rounding, so to it a whole
+        # number from 10 to 30 has a fraction, and room is left for its digit.
+        spaced = lambda g: [x[:6] + {"2": "1", "1": "0"}.get(x[6], "?") + x[7:] if x[6].isdigit() else x for x in g]
+        if glyphs != ours and glyphs and spaced(glyphs) == ours:
+            deviations["whole depth drawn half a digit left (OpenCPN's rounding allowance)"] += 1
+        elif glyphs and glyphs != ours:
+            note("sounding", f"manx={nrec.get('sounding')} opencpn={glyphs}")
+
+        if cls == "LIGHTS":
+            for kind, detail in light_problems(nrec, orec, texts[fid], deviations):
+                note(kind, detail)
 
         # --- expanded instruction stream ---
         # OP(...) is a priority override that some CS procedures emit, but
@@ -269,9 +333,7 @@ def main():
         # the next deeper contour, and Manx keeps it (src/s52/engine.rs,
         # chart_safety_contour). Fold out exactly those lines.
         if cls == "DEPCNT" and fid in feats:
-            v = feats[fid].get("attrs", {}).get("VALDCO")
-            sel = chart_safety.get(fid.split("#")[0])
-            if v and sel is not None and sel > deep_contour and abs(v[1] - sel) < 1e-4:
+            if kept:
                 deviations["safety contour deeper than the deep contour (kept by Manx, dropped by OpenCPN)"] += 1
                 nrec = dict(nrec)
                 orec = dict(orec)
@@ -324,7 +386,7 @@ def main():
           f"({100.0*total_bad/max(n,1):.1f}%)\n")
 
     print("divergence by kind:")
-    for kind, cnt in kinds.most_common():
+    for kind, cnt in (+kinds).most_common():
         print(f"  {cnt:7d}  {kind}")
         for cls, c in by_class[kind].most_common(8):
             print(f"           {c:6d}  {cls}")

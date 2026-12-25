@@ -585,6 +585,9 @@ int main(int argc, char **argv) {
     nresolved++;
 
     plib._LUP2rules(lup, &obj);
+    // As s57chart does on load; a CS procedure below may then promote the
+    // object to DISPLAYBASE.
+    obj.m_DisplayCat = lup->DISC;
 
     std::string inst(lup->INST.ToUTF8());
     out += ",\"lup\":{\"rcid\":" + std::to_string(lup->RCID);
@@ -647,7 +650,6 @@ int main(int argc, char **argv) {
     if (opt.view_scale > 0) {
       const mj::Value *cs = rec.find("chart_scale");
       ctx.chart_scale = cs ? (int)cs->num : 0;
-      obj.m_DisplayCat = lup->DISC;
       bool visible = plib.ObjectRenderCheckCat(&rz);
       out += std::string(",\"visible\":") + (visible ? "true" : "false");
     }

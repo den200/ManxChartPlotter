@@ -75,15 +75,17 @@ impl Projection {
 
     /// Convert Mercator to WGS84 coordinates
     pub fn to_wgs84(x: f64, y: f64) -> (f64, f64) {
-        (Self::y_to_lat(y), Self::x_to_lon(x))
+        let lon = Self::x_to_lon(x);
+        // Past the date line the chart goes on; the longitude starts over.
+        let lon = if lon.abs() <= 180.0 { lon } else { (lon + 180.0).rem_euclid(360.0) - 180.0 };
+        (Self::y_to_lat(y), lon)
     }
 
-    /// Calculate scale factor at given latitude
-    ///
-    /// Mercator distorts distances away from the equator.
-    /// This returns how many meters on ground = 1 Mercator meter.
-    pub fn scale_at_lat(lat: f64) -> f64 {
-        lat.to_radians().cos()
+    /// `x` the nearest way round the world to `to`: from a chart just west of
+    /// the date line, a mark just east of it is beside it, not a world away.
+    pub fn nearest_x(x: f64, to: f64) -> f64 {
+        let round = Self::lon_to_x(360.0);
+        x - ((x - to) / round).round() * round
     }
 
     /// Convert screen pixels to Mercator meters given zoom level
@@ -183,6 +185,16 @@ mod tests {
         assert!((back_lon - lon).abs() < 1e-9, "lon {back_lon}");
     }
 
+    /// Half a degree past the date line, either way. A mark saved at 180.5 E
+    /// is not a position to GPX, nor to the next start.
+    #[test]
+    fn past_the_date_line_is_the_other_hemisphere() {
+        for (lon, is) in [(180.5, -179.5), (-180.5, 179.5), (180.0, 180.0), (-41.0, -41.0)] {
+            let (_, back) = Projection::to_wgs84(Projection::lon_to_x(lon), 0.0);
+            assert!((back - is).abs() < 1e-9, "{lon}: {back}");
+        }
+    }
+
     /// The same Simple Mercator lives in `tiles` (which places chart
     /// geometry) and here (which the camera and the UI use). They must agree
     /// to the millimetre everywhere, or a tap lands beside what it touched;
@@ -205,10 +217,4 @@ mod tests {
         assert!((top - std::f64::consts::PI * EARTH_RADIUS).abs() < 1.0, "{top}");
     }
 
-    #[test]
-    fn scale_falls_with_the_cosine_of_latitude() {
-        assert!((Projection::scale_at_lat(0.0) - 1.0).abs() < 1e-12);
-        assert!((Projection::scale_at_lat(60.0) - 0.5).abs() < 1e-12);
-        assert!((Projection::scale_at_lat(-60.0) - 0.5).abs() < 1e-12);
-    }
 }

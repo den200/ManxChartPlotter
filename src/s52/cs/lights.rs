@@ -204,8 +204,9 @@ fn is_valid_sector(sectr1: Option<f64>, sectr2: Option<f64>) -> bool {
         (Some(a), Some(b)) => (a, b),
         _ => return false,
     };
-    // Any non-zero sweep is a sector. LIGHTS06 sets no minimum, and narrow
-    // leading sectors are real: a 0.5-degree sector marks a channel centreline.
+    // Any non-zero sweep is a sector. LIGHTS06 draws one under a degree as an
+    // all-round light; Manx keeps it, because narrow leading sectors are
+    // real: a 0.5-degree sector marks a channel centreline.
     let sweep = if s2 <= s1 { s2 - s1 + 360.0 } else { s2 - s1 };
     sweep > 0.0 && sweep != 360.0
 }
@@ -781,6 +782,18 @@ mod tests {
         assert_eq!(magenta.arc_radius_mm, 18.0);
         assert_eq!(magenta.arc_color_token, "CHMGD");
 
+        // Two colours: with white, the other one; without, magenta. Three: magenta.
+        for (colours, radius, token) in [
+            ("1,3", 16.0, "LITRD"),
+            ("4,1", 15.0, "LITGN"),
+            ("3,4", 20.0, "CHMGD"),
+            ("1,6", 20.0, "CHMGD"),
+            ("1,3,4", 20.0, "CHMGD"),
+        ] {
+            let r = ring(Some(colours), 20.0);
+            assert_eq!((r.arc_radius_mm, r.arc_color_token), (radius, token), "{colours}");
+        }
+
         // A flare (under 10 NM) is a symbol, not a ring.
         assert!(light_sector_info(&make_light(Some("4"), Some(9.0), None)).is_none());
     }
@@ -911,6 +924,16 @@ mod tests {
         );
         let desc = litdsn01(&feature).unwrap();
         assert_eq!(desc, "Iso R 4.5s");
+    }
+
+    /// Two groups in one character. The IALA south cardinal mark is
+    /// "Q(6) + LFl 15s" or "VQ(6) + LFl 10s".
+    #[test]
+    fn a_character_of_two_groups_puts_each_count_where_it_belongs() {
+        let said = |litchr, groups| litdsn01(&make_full_light(Some(litchr), Some(groups), None, Some(15.0), None, None));
+        assert_eq!(said(25, "(6)(1)").as_deref(), Some("Q(6) + LFl 15s"));
+        assert_eq!(said(26, "(6)(1)").as_deref(), Some("VQ(6) + LFl 15s"));
+        assert_eq!(said(14, "(3)(2)").as_deref(), Some("Fl(3) + LFl(2) 15s"));
     }
 
     #[test]

@@ -369,9 +369,14 @@ pub fn day_bytes(dir: &Path, day: NaiveDate) -> u64 {
         .sum()
 }
 
-pub fn delete_day(dir: &Path, day: NaiveDate) {
-    let _ = std::fs::remove_file(log_path(dir, day));
-    let _ = std::fs::remove_file(notes_path(dir, day));
+pub fn delete_day(dir: &Path, day: NaiveDate) -> std::io::Result<()> {
+    for path in [log_path(dir, day), notes_path(dir, day)] {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 // ---- notes -----------------------------------------------------------------
@@ -397,7 +402,8 @@ impl Note {
 /// A day's notes, in time order. One JSON object a line, so a note is an
 /// append and a damaged line loses only itself.
 pub fn read_notes(dir: &Path, day: NaiveDate) -> Vec<Note> {
-    let text = std::fs::read_to_string(notes_path(dir, day)).unwrap_or_default();
+    let bytes = std::fs::read(notes_path(dir, day)).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
     let mut notes: Vec<Note> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     notes.sort_by_key(|n| n.t);
     notes
@@ -411,7 +417,8 @@ pub fn add_note(dir: &Path, note: &Note) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(notes_path(dir, day_of(note.t)))?;
-    writeln!(f, "{line}")?;
+    // On a line of its own, whatever a power cut left before it.
+    writeln!(f, "\n{line}")?;
     f.sync_data()
 }
 
@@ -427,9 +434,7 @@ pub fn delete_note(dir: &Path, note: &Note) -> std::io::Result<()> {
     if kept.is_empty() {
         return std::fs::remove_file(path).or(Ok(()));
     }
-    let tmp = path.with_extension("notes.tmp");
-    std::fs::write(&tmp, kept.join("\n") + "\n")?;
-    std::fs::rename(tmp, path)
+    crate::paths::write_whole(&path, (kept.join("\n") + "\n").as_bytes())
 }
 
 // ---- summary ---------------------------------------------------------------
@@ -589,6 +594,8 @@ pub struct Recorder {
     /// Samples of earlier days that could not be written when their day
     /// ended (a full or missing disk), kept to be tried again.
     held: Vec<(NaiveDate, Vec<Sample>)>,
+    /// Why the last attempt to write failed, while it does.
+    pub trouble: Option<String>,
     last_sample: Option<Instant>,
     last_flush: Option<Instant>,
     moving: bool,
@@ -602,6 +609,7 @@ impl Recorder {
             day: None,
             pending: 0,
             held: Vec::new(),
+            trouble: None,
             last_sample: None,
             last_flush: None,
             moving: false,
@@ -654,15 +662,22 @@ impl Recorder {
     pub fn flush(&mut self) {
         // Earlier days first, oldest first, each into its own file.
         let dir = self.dir.clone();
+        let mut trouble = None;
         self.held.retain(|(day, samples)| {
-            append(&log_path(&dir, *day), &encode_block(samples)).is_err()
+            let written = append(&log_path(&dir, *day), &encode_block(samples));
+            trouble = written.as_ref().err().map(|e| e.to_string());
+            written.is_err()
         });
+        self.trouble = trouble;
         let (Some(day), true) = (self.day, self.pending > 0) else { return };
         let from = self.today.len().saturating_sub(self.pending);
         let block = encode_block(&self.today[from..]);
         match append(&log_path(&self.dir, day), &block) {
             Ok(()) => self.pending = 0,
-            Err(e) => log::warn!("logbook: could not write {}: {e}", self.dir.display()),
+            Err(e) => {
+                log::warn!("logbook: could not write {}: {e}", self.dir.display());
+                self.trouble = Some(e.to_string());
+            }
         }
     }
 }
@@ -866,9 +881,14 @@ mod tests {
         // Past the flush interval: another write is tried, and fails.
         assert!(r.offer(sample(later, 57.0002, 10.0, 5.0, 90.0), t0 + Duration::from_secs(720)));
         assert_eq!(r.today.iter().map(|s| s.t).collect::<Vec<_>>(), vec![after, later]);
+        // A clock set back does not send the log backwards.
+        assert!(!r.offer(sample(later - 60, 57.0003, 10.0, 5.0, 90.0), t0 + Duration::from_secs(780)));
+        assert_eq!(r.today.len(), 2);
+        assert!(r.trouble.is_some(), "and the crew can be told");
 
         std::fs::remove_file(&blocker).unwrap();
         r.flush();
+        assert_eq!(r.trouble, None);
         assert_eq!(read_day(&dir, day_of(before)).iter().map(|s| s.t).collect::<Vec<_>>(), vec![before]);
         assert_eq!(
             read_day(&dir, day_of(after)).iter().map(|s| s.t).collect::<Vec<_>>(),
@@ -921,6 +941,22 @@ mod tests {
         assert_eq!(sum.max_tws, Some(19.5));
         assert_eq!(sum.max_aws, None, "no wind instrument, no maximum");
         assert_eq!(sum.avg_sog(), Some(0.0), "she never moved over ground");
+    }
+
+    /// A note cut short by a power cut, in the middle of a letter, loses
+    /// itself: not the notes before it, nor the next one written.
+    #[test]
+    fn a_note_cut_short_costs_only_itself() {
+        let dir = scratch("cut-note");
+        let note = |t, text: &str| Note { t, lat: None, lon: None, text: text.into() };
+        let (first, last) = (note(1_790_000_000, "Tea"), note(1_790_000_600, "Reefed"));
+        add_note(&dir, &first).unwrap();
+        let path = notes_path(&dir, day_of(first.t));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend(b"{\"t\":1790000300,\"text\":\"L\xc3");
+        std::fs::write(&path, bytes).unwrap();
+        add_note(&dir, &last).unwrap();
+        assert_eq!(read_notes(&dir, day_of(first.t)), vec![first, last]);
     }
 
     #[test]

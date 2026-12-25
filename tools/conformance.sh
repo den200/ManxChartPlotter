@@ -43,6 +43,18 @@ fi
 echo "=== S-52 symbology: $NOAA"
 if [ -d "$NOAA" ]; then
     tools/s52conformance.sh "$NOAA" "$OUT/s52" "" "$VERBOSE" | sed -n '/^compared/,$p' || status=1
+    # And what is hidden by scale, at a harbour, a coastal and a general scale.
+    for scale in 12000 45000 180000; do
+        echo "--- drawn or not at 1:$scale"
+        MANX_VIEW_SCALE=$scale tools/s52conformance.sh "$NOAA" "$OUT/s52" "" "$VERBOSE" \
+            | sed -n '/^divergence/,/^known/{/^known/!p};/^PASS/p;/^FAIL/p' || status=1
+    done
+    # And by the narrower displays, where a danger must still show.
+    for cat in standard base; do
+        echo "--- drawn or not in the $cat display"
+        MANX_DISPLAY_CAT=$cat MANX_VIEW_SCALE=12000 tools/s52conformance.sh "$NOAA" "$OUT/s52" "" "$VERBOSE" \
+            | sed -n '/^divergence/,/^known/{/^known/!p};/^PASS/p;/^FAIL/p' || status=1
+    done
 else
     echo "FAIL: $NOAA is missing"
     status=1
@@ -54,9 +66,17 @@ ORACLE=tools/s57oracle/build/s57oracle
 [ -x "$ORACLE" ] || tools/s57oracle/build.sh >/dev/null
 cells=0
 bad_cells=0
+withdrawn=0
 while IFS= read -r cell; do
     cells=$((cells + 1))
     name="$(basename "$cell" .000)"
+    # A cell its producer has withdrawn (an update with edition 0) is refused
+    # by Manx, as S-57 asks; OpenCPN's reader skips that update and reads on.
+    if [[ "$(target/release/manx --s57-dump "$cell" 2>&1 >/dev/null)" == *"withdrawn by its producer"* ]]; then
+        echo "  $name: withdrawn by its producer, not shown"
+        withdrawn=$((withdrawn + 1))
+        continue
+    fi
     "$ORACLE" "$cell" > "$OUT/$name.oracle" 2>/dev/null \
         && target/release/manx --s57-dump "$cell" > "$OUT/$name.manx" 2>/dev/null \
         || { echo "  $name: a reader failed"; bad_cells=$((bad_cells + 1)); continue; }
@@ -72,7 +92,7 @@ elif [ "$bad_cells" -gt 0 ]; then
     echo "FAIL: $bad_cells of $cells cells differ from OpenCPN"
     status=1
 else
-    echo "PASS: $cells cells read exactly as OpenCPN reads them"
+    echo "PASS: $((cells - withdrawn)) cells read exactly as OpenCPN reads them, $withdrawn withdrawn"
 fi
 
 echo

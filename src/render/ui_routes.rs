@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::ui::{RoutesView, UiAction};
 use crate::nav::Guidance;
 
-/// A route projected for the chart overlay: screen points, the active leg,
+/// A route for the chart overlay: its points, the active leg,
 /// and whatever the plan knows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouteDisplay {
@@ -31,13 +31,12 @@ pub struct RouteDisplay {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoutePointDisplay {
-    /// Logical points.
-    pub screen: [f32; 2],
+    pub at: crate::geo::LatLon,
     pub name: String,
     /// "14:32" from the weather plan, when there is one.
     pub eta: Option<String>,
-    /// The arrival circle in points, drawn on the active waypoint.
-    pub arrival_radius_px: Option<f32>,
+    /// The arrival circle, drawn on the active waypoint.
+    pub arrival_radius_m: Option<f64>,
 }
 
 /// S-52's own mariner colours, read from the DAY_BRIGHT palette:
@@ -72,7 +71,44 @@ fn leg_may_show(screen: egui::Rect, a: egui::Pos2, b: egui::Pos2) -> bool {
         && hi_y >= screen.top()
 }
 
-pub fn draw_overlay(ctx: &Context, routes: &[RouteDisplay]) {
+/// The part of a dashed leg on the screen, begun on a whole dash so that the
+/// dashes lie where they would on the whole leg. Zoomed in on a long passage
+/// the leg is millions of points long, and a dash every few of them takes
+/// seconds to lay out and gigabytes to keep.
+pub(super) fn dashes_on_screen(
+    screen: egui::Rect,
+    a: egui::Pos2,
+    b: egui::Pos2,
+    period: f32,
+) -> Option<[egui::Pos2; 2]> {
+    if !(a.is_finite() && b.is_finite()) {
+        return None;
+    }
+    let (ax, ay) = (a.x as f64, a.y as f64);
+    let (dx, dy) = (b.x as f64 - ax, b.y as f64 - ay);
+    let (mut from, mut to) = (0.0f64, 1.0f64);
+    for (p, d, lo, hi) in [(ax, dx, screen.left(), screen.right()), (ay, dy, screen.top(), screen.bottom())] {
+        let (lo, hi) = (lo as f64 - p, hi as f64 - p);
+        if d == 0.0 {
+            if lo > 0.0 || hi < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let (enter, leave) = if d > 0.0 { (lo / d, hi / d) } else { (hi / d, lo / d) };
+        from = from.max(enter);
+        to = to.min(leave);
+    }
+    if from >= to {
+        return None;
+    }
+    let dash = period as f64 / dx.hypot(dy);
+    from = (from / dash).floor() * dash;
+    let at = |t: f64| egui::pos2((ax + dx * t) as f32, (ay + dy * t) as f32);
+    Some([at(from), at(to)])
+}
+
+pub fn draw_overlay(ctx: &Context, chart: &crate::render::chart_view::ChartView, routes: &[RouteDisplay]) {
     if routes.is_empty() {
         return;
     }
@@ -83,9 +119,9 @@ pub fn draw_overlay(ctx: &Context, routes: &[RouteDisplay]) {
         // S-52's colour, brought down to the palette as the chart's own
         // PLRTE is (Night's table has it at 66,19,11).
         let colour = crate::render::theme::current().dim(if route.is_active { APLRT } else { PLRTE });
-        for (i, w) in route.points.windows(2).enumerate() {
-            let a = egui::pos2(w[0].screen[0], w[0].screen[1]);
-            let b = egui::pos2(w[1].screen[0], w[1].screen[1]);
+        let at: Vec<egui::Pos2> = route.points.iter().map(|p| chart.at(p.at)).collect();
+        for (i, w) in at.windows(2).enumerate() {
+            let (a, b) = (w[0], w[1]);
             if !leg_may_show(screen, a, b) {
                 continue;
             }
@@ -98,11 +134,12 @@ pub fn draw_overlay(ctx: &Context, routes: &[RouteDisplay]) {
                     2.0_f32,
                     if sailed { colour.gamma_multiply(0.4) } else { colour },
                 );
-                painter.add(egui::Shape::dashed_line(&[a, b], stroke, 8.0, 6.0));
+                if let Some(part) = dashes_on_screen(screen, a, b, 14.0) {
+                    painter.add(egui::Shape::dashed_line(&part, stroke, 8.0, 6.0));
+                }
             }
         }
-        for (i, p) in route.points.iter().enumerate() {
-            let pos = egui::pos2(p.screen[0], p.screen[1]);
+        for (i, (p, pos)) in route.points.iter().zip(at).enumerate() {
             if !screen.contains(pos) {
                 continue;
             }
@@ -122,7 +159,7 @@ pub fn draw_overlay(ctx: &Context, routes: &[RouteDisplay]) {
                     egui::Stroke::new(1.8_f32, colour),
                 );
             }
-            if let Some(r) = p.arrival_radius_px {
+            if let Some(r) = p.arrival_radius_m.map(|m| chart.points(m, p.at.lat)) {
                 painter.add(egui::Shape::dashed_line(
                     &circle_points(pos, r),
                     egui::Stroke::new(1.0_f32, colour),
@@ -207,7 +244,7 @@ fn name_field(
     let mut text = ui
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_else(|| current.to_string());
-    let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(width));
+    let edit = ui.add(crate::render::ui::text_field(&mut text).desired_width(width));
     if edit.changed() {
         ui.data_mut(|d| d.insert_temp(id, text.clone()));
     }
@@ -426,6 +463,9 @@ pub fn window(
 
             egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 for row in view.rows.clone() {
+                    let editing = view.editing == Some(row.id);
+                    // The name has a line to itself: beside five buttons
+                    // there was no room to read it.
                     ui.horizontal(|ui| {
                         // Read now, not from the row: the rows are a snapshot
                         // taken when the list last changed, and a tick does not
@@ -448,10 +488,9 @@ pub fn window(
                                 view.visible.remove(&row.id);
                             }
                         }
-                        let editing = view.editing == Some(row.id);
                         if editing {
                             if let Some(name) =
-                                name_field(ui, ("route-name", row.id), &row.name, 150.0)
+                                name_field(ui, ("route-name", row.id), &row.name, 300.0)
                             {
                                 actions.push(UiAction::RouteRename {
                                     route_id: row.id,
@@ -464,8 +503,10 @@ pub fn window(
                             } else {
                                 RichText::new(&row.name)
                             };
-                            ui.label(name);
+                            ui.add(egui::Label::new(name).truncate());
                         }
+                    });
+                    ui.horizontal(|ui| {
                         // Extend, not wrap: a wrapped summary breaks into
                         // fragments that interleave with the buttons of the
                         // right-to-left group beside it.
@@ -497,7 +538,7 @@ pub fn window(
                                     });
                                 }
                                 if row.active {
-                                    if ui.button("Deactivate").clicked() {
+                                    if ui.button("Stop").clicked() {
                                         actions.push(UiAction::RouteDeactivate);
                                     }
                                 } else if ui.button("Activate").clicked() {
@@ -562,7 +603,7 @@ pub fn edit_strip(ctx: &Context, view: &mut RoutesView, actions: &mut Vec<UiActi
     egui::TopBottomPanel::bottom("route-edit-strip").show(ctx, |ui| {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.add_space(MOB_CORNER);
+            ui.add_space(mob_corner(ui.ctx()));
             ui.vertical(|ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&row.name).strong());
@@ -636,30 +677,46 @@ pub fn edit_strip(ctx: &Context, view: &mut RoutesView, actions: &mut Vec<UiActi
 }
 
 /// Room left at the strip's left end for the MOB button, which sits in
-/// that corner of the chart whether or not the strip is showing.
-pub(crate) const MOB_CORNER: f32 = 84.0;
+/// that corner of the chart whether or not the strip is showing. None on a
+/// phone, where the button is in the row at the bottom.
+pub(crate) fn mob_corner(ctx: &Context) -> f32 {
+    if crate::render::ui::phone(ctx) { 6.0 } else { 92.0 }
+}
 
-/// The strip above the instrument bar while a route is active.
 /// The strip, while a route is followed but cannot be steered yet.
 pub fn waiting_strip(ctx: &Context, why: &str) {
     egui::TopBottomPanel::bottom("guidance-strip")
         .exact_height(34.0)
         .show(ctx, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.add_space(MOB_CORNER);
+                ui.add_space(mob_corner(ui.ctx()));
                 ui.label(RichText::new(why).weak());
             });
         });
 }
 
-pub fn guidance_strip(ctx: &Context, g: &Guidance, units: &crate::signalk::UnitPrefs) {
-    egui::TopBottomPanel::bottom("guidance-strip")
-        .exact_height(34.0)
-        .show(ctx, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.add_space(MOB_CORNER);
+/// The strip above the instrument bar while a route is active.
+pub fn guidance_strip(
+    ctx: &Context,
+    g: &Guidance,
+    can_replan: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    egui::TopBottomPanel::bottom("guidance-strip").show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.add_space(mob_corner(ui.ctx()));
+            // As many rows as a phone needs: never past its edge.
+            ui.horizontal_wrapped(|ui| {
+                // Last, not first: there it stood where Follow had been, and a
+                // second tap on Follow stopped the route.
+                let stop = |ui: &mut egui::Ui, actions: &mut Vec<UiAction>| {
+                    if ui.button("Stop").on_hover_text("Stop following this route").clicked() {
+                        actions.push(UiAction::RouteDeactivate);
+                    }
+                };
                 if g.finished {
                     ui.label(RichText::new("Route complete").strong());
+                    stop(ui, actions);
                     return;
                 }
                 // "→" is not in egui's default font and draws as a box;
@@ -669,48 +726,44 @@ pub fn guidance_strip(ctx: &Context, g: &Guidance, units: &crate::signalk::UnitP
                 if g.arrived {
                     ui.label(RichText::new("arrived").color(crate::render::theme::current().green));
                 }
-                ui.separator();
-
-                // The steer cue reads as an arrow toward the track: XTE
-                // positive = starboard of track = the track is to port.
-                let (arrow, side) = if g.xte_nm >= 0.0 {
-                    ("◀", "steer port")
-                } else {
-                    ("▶", "steer stbd")
-                };
-                let xte_text = format!("XTE {:.2} NM {arrow}", g.xte_nm.abs());
-                let xte = if g.xte_nm.abs() > 0.1 {
-                    RichText::new(xte_text).strong()
-                } else {
-                    RichText::new(xte_text)
-                };
-                ui.label(xte).on_hover_text(side);
-                ui.separator();
-                ui.label(format!("DTW {:.2} NM", g.dtw_nm));
-                ui.separator();
-                ui.label(format!("BRG {}", crate::geo::format_bearing(g.btw_deg)));
-                if let Some(vmg) = g.vmg_kt {
-                    ui.separator();
-                    // In the speed unit the instruments use.
-                    let r = crate::signalk::Quantity::Speed
-                        .format(vmg * crate::geo::METRES_PER_NM / 3600.0, units);
-                    ui.label(format!("VMG {} {}", r.value, r.unit));
-                    // Time to go, from closing speed — only when actually
-                    // closing; an ETA from a negative VMG is an insult.
-                    if vmg > 0.2 {
-                        let hours = g.dtw_nm / vmg;
-                        ui.separator();
-                        // Rounded as the TTG tile rounds, so the two agree.
-                        let (ttg, unit) = super::ui_instruments::time_to_go(hours);
-                        ui.label(format!("TTG {ttg}{unit}"));
-                    }
+                // How far, where, how long: what the helm asks. Time to go
+                // from the closing speed, and only when actually closing.
+                let mut ahead = format!("{:.2} NM · {}", g.dtw_nm, crate::geo::format_bearing(g.btw_deg));
+                if let Some(vmg) = g.vmg_kt.filter(|v| *v > 0.2) {
+                    // Rounded as the TTG tile rounds, so the two agree.
+                    let (ttg, unit) = super::ui_instruments::time_to_go(g.dtw_nm / vmg);
+                    ahead += &format!(" · {ttg}{unit} to go");
                 }
+                ui.label(ahead);
+                if !crate::render::ui::phone(ui.ctx()) {
+                    ui.separator();
+                }
+                // Off to starboard of the track, the track is to port.
+                let off = g.xte_nm.abs();
+                if off < 0.005 {
+                    ui.label("On track");
+                } else {
+                    let (arrow, side) = if g.xte_nm > 0.0 { ("◀", "port") } else { ("▶", "starboard") };
+                    let text = RichText::new(format!("{arrow} Steer to {side}, {off:.2} NM off track"));
+                    // Whole on one row: "Steer to" and, below it, "port" is misread.
+                    ui.add(egui::Label::new(if off > 0.1 { text.strong() } else { text }).extend());
+                }
+                if can_replan
+                    && ui
+                        .button("Replan")
+                        .on_hover_text("Is there a better way from here in the newest forecast? Looked at every three hours by itself.")
+                        .clicked()
+                {
+                    actions.push(UiAction::ReplanNow);
+                }
+                stop(ui, actions);
             });
         });
+    });
 }
 
 /// What the weather router takes into account, in a sailor's words. In the
-/// Go to window, beside the two buttons it governs; it used to be at the
+/// Where to? window, beside the two buttons it governs; it used to be at the
 /// foot of the Routes list, named after its data sources.
 pub fn routing_options(
     ui: &mut egui::Ui,
@@ -771,7 +824,7 @@ pub fn routing_options(
         })
         .weak(),
     );
-    ui.label(RichText::new("Forecast: NOAA GFS, a quarter of a degree").weak());
+    ui.label(RichText::new("Wind: the best local model for two days, then the middle of them all; checked against each").weak());
 }
 
 /// What a press on the chart hit of the route being drawn.
@@ -918,6 +971,22 @@ mod overlay_tests {
         assert!(!leg_may_show(view(), pos2(1100.0, 0.0), pos2(4000.0, 700.0)));
         assert!(!leg_may_show(view(), pos2(0.0, -900.0), pos2(1000.0, -50.0)));
         assert!(!leg_may_show(view(), pos2(0.0, 800.0), pos2(1000.0, 5000.0)));
+    }
+
+    /// Zoomed in on an ocean leg, ten million points long, only the piece on
+    /// the screen is dashed: from edge to edge, on the leg, and begun a whole
+    /// number of dashes from its start.
+    #[test]
+    fn a_long_leg_is_dashed_only_on_the_screen() {
+        let (a, b) = (pos2(-6e6, 350.0), pos2(4e6, 350.0));
+        let [p, q] = dashes_on_screen(view(), a, b, 14.0).expect("crosses the view");
+        assert!((-15.0..=0.0).contains(&p.x) && (q.x - 1000.0).abs() < 1.0, "{p:?} {q:?}");
+        assert_eq!((p.y, q.y), (350.0, 350.0));
+        assert_eq!((p.x as f64 + 6e6).rem_euclid(14.0).round() as i64 % 14, 0);
+        // One wholly inside is left as it is, either way about.
+        let (a, b) = (pos2(900.0, 600.0), pos2(100.0, 50.0));
+        assert_eq!(dashes_on_screen(view(), a, b, 14.0), Some([a, b]));
+        assert_eq!(dashes_on_screen(view(), pos2(-50.0, 900.0), pos2(1100.0, 900.0), 14.0), None);
     }
 
     /// A leg with an end inside is always drawn, which is what the old test

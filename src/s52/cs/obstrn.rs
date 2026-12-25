@@ -68,37 +68,63 @@ pub struct Obstrn04Result {
     pub depth_value: Option<f64>,
 }
 
-/// UDWHAZ03 — is this object an *isolated danger*?
+/// UDWHAZ03 — is this object a danger in otherwise safe water?
 ///
 /// Two conditions, both required (s52cnsy.cpp `_UDWHAZ03`):
-///  1. the object is shallower than the safety contour (or its depth is
-///     unknown and it is not an "exposed sounding"), and
+///  1. the object is no deeper than the safety contour, and
 ///  2. the water it sits in is otherwise safe — i.e. an intersecting depth
 ///     area's DRVAL1 reaches the safety contour, or an intersecting depth line
 ///     is shallower than it.
+///
+/// An object of unknown depth (`None`) is a danger wherever it lies, unless
+/// EXPSOU says it is no shallower than its surroundings. EXPSOU has no say
+/// over a depth that is known.
 ///
 /// Condition 2 is what needs the surrounding chart. Testing depth alone — as
 /// Manx did before it had [`CsContext`] — marks every shallow rock inside
 /// shallow water as an isolated danger, scattering ISODGR51 over ground that
 /// OpenCPN symbolises as an ordinary rock with its sounding.
-fn is_isolated_danger(
+pub(super) fn udwhaz03(
     depth_value: Option<f64>,
-    expsou: i32,
+    feature: &Feature,
     settings: &MarinerSettings,
     ctx: &CsContext,
 ) -> bool {
-    let safety = settings.safety_contour as f64;
+    let safety = crate::s52::settings::metres(settings.safety_contour);
     match depth_value {
-        // OpenCPN's UNKNOWN sentinel: dangerous unless it is an exposed
-        // sounding, and this branch never consults the neighbourhood.
-        None => expsou != 1,
-        Some(depth) => {
-            if expsou != 1 && depth > safety {
-                return false;
-            }
-            ctx.indicates_danger(safety, expsou)
+        None => {
+            let expsou = feature.attribute_int("EXPSOU").unwrap_or(0);
+            expsou != 1 || ctx.indicates_danger(safety, expsou)
         }
+        Some(depth) => depth <= safety && ctx.indicates_danger(safety, 0),
     }
+}
+
+/// Does UDWHAZ03 stand by this obstruction or underwater rock?
+pub(super) fn obstrn04_danger(feature: &Feature, settings: &MarinerSettings, ctx: &CsContext) -> bool {
+    udwhaz03(danger_depth(feature), feature, settings, ctx)
+}
+
+/// Depth used for the danger assessment. VALSOU when present, otherwise
+/// inferred from CATOBS/WATLEV — but only for objects that are not exposed
+/// soundings: with EXPSOU 1 and no VALSOU, s52cnsy.cpp leaves depth_value at
+/// its UNKNOWN sentinel, which `None` stands for here.
+fn danger_depth(feature: &Feature) -> Option<f64> {
+    if let Some(v) = feature.attribute_float("VALSOU") {
+        return Some(v);
+    }
+    if feature.attribute_int("EXPSOU") == Some(1) {
+        return None;
+    }
+    Some(if feature.attribute_int("CATOBS") == Some(6) {
+        0.01
+    } else {
+        match feature.attribute_int("WATLEV") {
+            Some(5) => 0.0,  // subject to inundation
+            Some(3) => 0.01, // covers and uncovers
+            _ => -15.0,
+        }
+    })
 }
 
 /// OBSTRN04 - Obstruction symbol selection for point features
@@ -115,33 +141,15 @@ pub fn obstrn04(
 ) -> Obstrn04Result {
     let valsou = feature.attribute_float("VALSOU");
     let watlev = feature.attribute_int("WATLEV").unwrap_or(0);
-    let expsou = feature.attribute_int("EXPSOU").unwrap_or(0);
-    let catobs = feature.attribute_int("CATOBS").unwrap_or(0);
 
     let is_uwtroc = feature.object_class == ObjectClass::UnderwaterRock;
 
-    // Depth used for the danger assessment. VALSOU when present, otherwise
-    // inferred from CATOBS/WATLEV — but only for objects that are not exposed
-    // soundings: with EXPSOU 1 and no VALSOU, s52cnsy.cpp leaves depth_value at
-    // its UNKNOWN sentinel, which `None` stands for here.
-    let depth_value = match valsou {
-        Some(v) => Some(v),
-        None if expsou == 1 => None,
-        None => Some(if catobs == 6 {
-            0.01
-        } else {
-            match watlev {
-                5 => 0.0,  // subject to inundation
-                3 => 0.01, // covers and uncovers
-                _ => -15.0,
-            }
-        }),
-    };
+    let depth_value = danger_depth(feature);
 
     // UDWHAZ03 gives nothing for an object that is dry (WATLEV 1 or 2):
     // it is land to steer round, not a hidden danger. Decided once, here, so
     // the point and the area paths cannot disagree about it.
-    let is_isolated = is_isolated_danger(depth_value, expsou, settings, ctx)
+    let is_isolated = udwhaz03(depth_value, feature, settings, ctx)
         && !matches!(watlev, 1 | 2);
 
     if is_isolated {
@@ -435,11 +443,6 @@ fn sounding_text(depth: f64) -> RenderInstruction {
     }
 }
 
-/// Get the symbol name for an obstruction feature
-pub fn obstrn04_symbol(feature: &Feature, settings: &MarinerSettings) -> &'static str {
-    obstrn04(feature, settings, CsContext::EMPTY).symbol.symbol_name()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,14 +608,21 @@ mod tests {
         assert_eq!(r.symbol, ObstrnSymbol::Isodgr51);
     }
 
+    /// `_UDWHAZ03` reads EXPSOU only for an object of unknown depth: a rock
+    /// charted at 5 m in 20 m of water is a danger, "exposed" or not.
     #[test]
-    fn exposed_sounding_is_not_promoted_by_its_surroundings() {
-        // EXPSOU 1: the object is within the range of the surrounding depth
-        // area, so the area test does not apply.
-        let mut f = make_obstrn(Some(5.0), Some(3));
-        f.attributes.insert("EXPSOU", AttributeValue::Integer(1));
-        let r = obstrn04(&f, &test_contours(), &deep_water());
-        assert!(!r.is_isolated_danger);
+    fn expsou_counts_only_when_the_depth_is_unknown() {
+        let danger = |valsou, expsou, ctx: &CsContext| {
+            let mut f = make_obstrn(valsou, Some(3));
+            f.attributes.insert("EXPSOU", AttributeValue::Integer(expsou));
+            obstrn04(&f, &test_contours(), ctx).is_isolated_danger
+        };
+        assert!(danger(Some(5.0), 1, &deep_water()));
+        assert!(danger(Some(5.0), 2, &deep_water()));
+        assert!(!danger(Some(15.0), 1, &deep_water()), "deeper than the safety contour");
+        // No depth, and no shallower than the water around it.
+        assert!(!danger(None, 1, &deep_water()));
+        assert!(danger(None, 2, &deep_water()));
     }
 
     /// The rest of continuation A, point by point against s52cnsy.cpp.
@@ -799,13 +809,5 @@ mod tests {
         let result = obstrn04(&feature, &settings, CsContext::EMPTY);
         assert_eq!(result.symbol, ObstrnSymbol::Danger52);
         assert!(result.show_sounding);
-    }
-
-    #[test]
-    fn test_obstrn04_symbol() {
-        let feature = make_obstrn(None, Some(4));
-        let settings = test_contours();
-        let symbol = obstrn04_symbol(&feature, &settings);
-        assert_eq!(symbol, "OBSTRN03");
     }
 }

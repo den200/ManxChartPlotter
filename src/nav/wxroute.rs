@@ -19,6 +19,7 @@ use super::grib::{GribForecast, WaveForecast};
 use super::isochrone::{self, IsochroneInput};
 use super::model::{LegPlan, PointOfSail, Route, RouteProvenance, RoutingConfig, Waypoint};
 use super::polar::Polar;
+use super::water::{Shift, WaterLevel};
 
 /// The polar Manx ships: a generic ~10 m performance cruiser, for trying
 /// the feature before feeding in the real boat's numbers.
@@ -29,6 +30,13 @@ pub enum WxError {
     Grib(super::grib::GribError),
     Engine(super::isochrone::IsoError),
     Polar(super::polar::PolarError),
+    /// The way there passes through more weather than the crew's limits
+    /// allow, at the time the boat would be there.
+    OverLimit {
+        broken: isochrone::LimitBroken,
+        at: LatLon,
+        time_ms: i64,
+    },
 }
 
 impl std::fmt::Display for WxError {
@@ -37,11 +45,31 @@ impl std::fmt::Display for WxError {
             WxError::Grib(e) => write!(f, "{e}"),
             WxError::Engine(e) => write!(f, "{e}"),
             WxError::Polar(e) => write!(f, "{e}"),
+            WxError::OverLimit { broken, at, time_ms } => write!(
+                f,
+                "No route within your limits if you leave now: {broken}, near {} on {}. \
+                 Leave later, or change the limits under Boat.",
+                crate::nav::pointfx::place_label(at.lat, at.lon),
+                local_time(*time_ms)
+            ),
         }
     }
 }
 
 impl std::error::Error for WxError {}
+
+/// Which limit, where and when, if that is what stopped the plan.
+fn over_limit(e: &WxError) -> Option<String> {
+    let WxError::OverLimit { broken, at, time_ms } = e else { return None };
+    Some(format!("{broken}, near {} on {}", crate::nav::pointfx::place_label(at.lat, at.lon), local_time(*time_ms)))
+}
+
+fn local_time(ms: i64) -> String {
+    Utc.timestamp_millis_opt(ms)
+        .single()
+        .map(|t| t.with_timezone(&chrono::Local).format("%a %d %b %H:%M").to_string())
+        .unwrap_or_default()
+}
 
 pub struct WxJob<'a> {
     /// The safe corridor, found first: it decides where the boat may go,
@@ -66,6 +94,8 @@ pub struct WxPlanned {
     pub waypoints: Vec<Waypoint>,
     pub arrival: DateTime<Utc>,
     pub warnings: Vec<String>,
+    /// How well the weather models agree on it, where they do.
+    pub agreement: Option<String>,
 }
 
 /// Open water, for the weather router: at least this far from anything the
@@ -169,11 +199,18 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
             }
         }
         if !sailed {
-            let timed = time_polyline(&base, &stretch.pts, t, c.k, &mut warnings);
-            if let Some(last) = timed.last() {
-                t = last.time_ms;
+            for (pts, canal) in canal_runs(c, &stretch.pts) {
+                let water = match (canal, stretch.open) {
+                    (true, _) => Water::Canal,
+                    (false, true) => Water::Open,
+                    (false, false) => Water::Narrow,
+                };
+                let timed = time_polyline(&base, &pts, t, water, &mut warnings)?;
+                if let Some(last) = timed.last() {
+                    t = last.time_ms;
+                }
+                points.extend(timed);
             }
-            points.extend(timed);
             stretch_count.1 += 1;
         }
     }
@@ -193,7 +230,11 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
             merc(points[i].pos),
             merc(points[i + 1].pos),
         );
-        if (b[0] - a[0]).hypot(b[1] - a[1]) < cable && c.grid.segment_clear_by(a, n, &c.params) {
+        // Not beside an opening bridge, where the points line the boat up.
+        let at_gate = c.params.gates.near(b) < 1.0;
+        // Nor where the engine starts or stops.
+        let engine = points[i].motoring != points[i + 1].motoring;
+        if !at_gate && !engine && (b[0] - a[0]).hypot(b[1] - a[1]) < cable && c.grid.segment_clear_by(a, n, &c.params) {
             points.remove(i);
         } else {
             i += 1;
@@ -208,8 +249,9 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
     {
         warnings.push(autoroute::CAUTION_AREA_NOTE.into());
     }
+    let sailed: Vec<[f64; 2]> = points.iter().map(|p| merc(p.pos)).collect();
+    warnings.splice(0..0, c.notes_on_the_way(&sailed));
     if let Ok(out) = std::env::var("MANX_ROUTE_DEBUG") {
-        let sailed: Vec<[f64; 2]> = points.iter().map(|p| merc(p.pos)).collect();
         c.grid
             .debug_png(&sailed, std::path::Path::new(&format!("{out}.sailed.png")), 1600);
     }
@@ -224,6 +266,18 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
                 "the passage outruns the forecast — the last steps sail on its final field"
                     .into(),
             );
+        }
+    }
+    let ends = [
+        ("waves", job.waves.and_then(|w| w.steps().last())),
+        ("currents", job.currents.and_then(|c| c.steps().last())),
+    ];
+    for (what, last) in ends {
+        if let Some(last) = last.filter(|t| iso.arrival_ms > **t) {
+            warnings.push(format!(
+                "the {what} are forecast only to {} — after that the last ones known are used",
+                local_time(*last)
+            ));
         }
     }
 
@@ -272,7 +326,7 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
     route.generated = Some(RouteProvenance {
         generated_at: Utc::now(),
         grib_source: Some({
-            let mut s = job.forecast.source.label().to_string();
+            let mut s = job.forecast.label.clone();
             if job.waves.is_some() {
                 s.push_str(" + waves");
             }
@@ -281,7 +335,7 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
             }
             s
         }),
-        grib_run: Some(job.forecast.run),
+        grib_run: job.forecast.run,
         polar: job.polar_name.to_string(),
         engine_params: job.config.clone(),
     });
@@ -294,7 +348,112 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
             .single()
             .unwrap_or(job.depart),
         warnings,
+        agreement: None,
     })
+}
+
+/// Sail a given way in a given wind: when it arrives, or what stops it.
+fn retime(
+    job: &WxJob<'_>,
+    wind: &GribForecast,
+    pts: &[[f64; 2]],
+    water: &[Water],
+    waves: bool,
+) -> Result<i64, WxError> {
+    let base = IsochroneInput {
+        polar: job.polar,
+        wind,
+        grid: None,
+        start: job.corridor.start,
+        finish: job.corridor.finish,
+        depart_ms: job.depart.timestamp_millis(),
+        config: job.config,
+        dt_s: job.config.dt_coastal_s,
+        offing_min_m: 0.0,
+        current: job.currents.map(|c| c as &dyn isochrone::CurrentField),
+        waves: job.waves.filter(|_| waves).map(|w| w as &dyn isochrone::WaveField),
+        gates: &[],
+    };
+    let mut t = base.depart_ms;
+    let mut i = 0;
+    while i < water.len() {
+        let n = water[i..].iter().take_while(|w| **w == water[i]).count();
+        let done = time_polyline(&base, &pts[i..=i + n], t, water[i], &mut Vec::new())?;
+        t = done.last().map_or(t, |p| p.time_ms);
+        i += n;
+    }
+    Ok(t)
+}
+
+/// What each leg of a planned way runs through, by the engine it was given.
+fn water_of(c: &autoroute::Corridor, pts: &[[f64; 2]], motored: impl Iterator<Item = bool>) -> Vec<Water> {
+    pts.windows(2)
+        .zip(motored)
+        .map(|(w, motored)| match (c.in_canal(lerp(w[0], w[1], 0.5)), motored) {
+            (true, _) => Water::Canal,
+            (false, true) => Water::Narrow,
+            (false, false) => Water::Open,
+        })
+        .collect()
+}
+
+fn motored(leg: &super::model::Leg) -> bool {
+    leg.plan.as_ref().is_some_and(|p| p.point_of_sail == PointOfSail::Motor)
+}
+
+/// Sail the finished route again on each weather model by itself. The plan
+/// is made on the best local one and then their median: this says how far
+/// apart they are, and which of them expect more than the crew's limits.
+fn check_against_models(
+    job: &WxJob<'_>,
+    planned: &mut WxPlanned,
+    members: &[(&'static str, GribForecast)],
+) {
+    let c = job.corridor;
+    let pts: Vec<[f64; 2]> = planned.waypoints.iter().map(|w| merc(w.position)).collect();
+    let water = water_of(c, &pts, planned.route.legs.iter().map(motored));
+    let mut arrivals: Vec<(i64, &str)> = Vec::new();
+    let mut over: Vec<String> = Vec::new();
+    let mut short = 0;
+    for (name, wind) in members {
+        let Some((_, last)) = wind.valid_span() else { continue };
+        // The sea is the same for all of them, and was looked at already.
+        match retime(job, wind, &pts, &water, false) {
+            // One that ends before the passage does has no say in when it
+            // ends, only in the weather until then.
+            Ok(_) if last < planned.arrival.timestamp_millis() => short += 1,
+            Err(WxError::OverLimit { time_ms, .. }) if time_ms > last => short += 1,
+            Ok(t) => arrivals.push((t, name)),
+            Err(e) => over.extend(over_limit(&e).map(|why| format!("{name}: {why}"))),
+        }
+    }
+    if !over.is_empty() {
+        planned.warnings.insert(
+            0,
+            format!("{} OF {} WEATHER MODELS GO OVER YOUR LIMITS — {}", over.len(), arrivals.len() + short + over.len(), over.join("; ")),
+        );
+    }
+    if arrivals.len() + over.len() < 2 {
+        return;
+    }
+    let (Some(first), Some(last)) = (arrivals.iter().min(), arrivals.iter().max()) else { return };
+    let apart = last.0 - first.0;
+    let passage = (planned.arrival - job.depart).num_milliseconds();
+    if apart > (passage * 15 / 100).max(3_600_000) {
+        planned.warnings.push(format!(
+            "the weather models disagree: arrival between {} ({}) and {} ({})",
+            local_time(first.0),
+            first.1,
+            local_time(last.0),
+            last.1
+        ));
+    } else if over.is_empty() {
+        planned.agreement = Some(format!(
+            "{} weather models agree within {} min",
+            arrivals.len(),
+            (apart as f64 / 60_000.0).ceil().max(1.0)
+        ));
+    }
 }
 
 /// The assembled plan: [`isochrone::PlannedPoint`]s start to finish.
@@ -339,7 +498,8 @@ fn stretches(c: &autoroute::Corridor, open_m: f64, min_open_m: f64) -> Vec<Stret
             let open = c
                 .grid
                 .cell_of(p)
-                .is_some_and(|(x, y)| c.grid.hazard_distance(x, y) >= open_m);
+                .is_some_and(|(x, y)| c.grid.hazard_distance(x, y) >= open_m)
+                && !c.in_canal(p);
             samples.push((p, vi, open, arc + len * f));
         }
         arc += len;
@@ -399,32 +559,42 @@ fn stretches(c: &autoroute::Corridor, open_m: f64, min_open_m: f64) -> Vec<Stret
 /// Sail a polyline in the order given, timing each leg through the polar
 /// with the wind, current and sea met on it. Legs are taken two miles at a
 /// time so the weather moves on as the boat does; a leg the wind heads is
-/// timed as the beat (or the run) it becomes, but drawn as the leg, since
-/// the tacks themselves are the helm's to place in confined water.
+/// timed as the beat (or the run) it becomes, but drawn as the leg. In
+/// `narrow` water there is no room to tack, so there such a leg is planned
+/// under engine instead, unless the engine cannot stem the stream.
 ///
-/// Returns one point per vertex after the first. Never fails: where the
-/// polar has nothing — calm, or no data — the leg is timed under engine at
-/// the configured speed (or 4 kn), and the route says so.
+/// Returns one point per vertex after the first. Where the polar has nothing
+/// — calm, or no data — the leg is timed under engine at the configured speed
+/// (or 4 kn), and the route says so. Weather over the crew's limits anywhere
+/// on the way is an error, never a route.
 fn time_polyline(
     base: &IsochroneInput<'_>,
     pts: &[[f64; 2]],
     depart_ms: i64,
-    _k_mid: f64,
+    water: Water,
     warnings: &mut Vec<String>,
-) -> Vec<isochrone::PlannedPoint> {
+) -> Result<Vec<isochrone::PlannedPoint>, WxError> {
     use super::model::TackState;
     const CHUNK_NM: f64 = 2.0;
     const FALLBACK_MOTOR_KT: f64 = 4.0;
-    // Timing, not deciding: a corridor leg is sailed whatever the limits
-    // say, and a leg over them is reported rather than dropped.
+    // The limits are checked here, at every chunk, so that breaking one is
+    // named; the leg solver would only say the leg cannot be sailed.
+    let within_limits = |p: [f64; 2], t: i64| match isochrone::limit_broken(base, p, t) {
+        Some(broken) => Err(WxError::OverLimit { broken, at: to_latlon(p), time_ms: t }),
+        None => Ok(()),
+    };
     let mut relaxed = base.config.clone();
     relaxed.max_tws_kt = f64::INFINITY;
+    relaxed.max_gust_kt = f64::INFINITY;
     relaxed.max_wave_m = f64::INFINITY;
+    relaxed.max_opposed = f64::INFINITY;
     let input = IsochroneInput {
         grid: None,
         config: &relaxed,
         ..*base
     };
+    let sail_only = RoutingConfig { motor_speed_kt: None, ..relaxed.clone() };
+    let under_sail = IsochroneInput { config: &sail_only, ..input };
     let tack_pen = base.config.tack_penalty_day_s as i64 * 1000;
     let gybe_pen = base.config.gybe_penalty_day_s as i64 * 1000;
 
@@ -432,31 +602,25 @@ fn time_polyline(
     let mut t = depart_ms;
     // No tack until the first leg is sailed: leaving on either is free.
     let mut tack: Option<TackState> = None;
-    let (mut warned_calm, mut warned_limit) = (false, false);
+    let (mut warned_calm, mut warned_foul, mut warned_narrow, mut warned_stream) = (false, false, false, false);
+    let engine_kt = base.config.motor_speed_kt.unwrap_or(FALLBACK_MOTOR_KT);
     for w in pts.windows(2) {
         let (a, b) = (w[0], w[1]);
         let (lat, _) = Projection::to_wgs84(a[0], a[1]);
         let k = 1.0 / lat.to_radians().cos();
         let len = (b[0] - a[0]).hypot(b[1] - a[1]);
         let chunks = ((len / (CHUNK_NM * crate::geo::METRES_PER_NM * k)).ceil() as usize).max(1);
+        // What the leg is named by: its first chunk, or the first under
+        // engine, which the skipper has to know about even where part of the
+        // leg is sailed — and the strongest wind on the way.
         let mut first: Option<(f64, f64, f64, TackState, bool)> = None;
+        let mut strongest = 0.0f64;
         for i in 0..chunks {
             let p = lerp(a, b, i as f64 / chunks as f64);
             let q = lerp(a, b, (i + 1) as f64 / chunks as f64);
-            let (wind_from, tws) = base.wind.wind(p, t);
+            let k = 1.0 / Projection::to_wgs84(p[0], (p[1] + q[1]) / 2.0).0.to_radians().cos();
             let hs = base.waves.and_then(|w| w.wave_height_m(p, t));
-            if !warned_limit
-                && (tws > base.config.max_tws_kt
-                    || hs.is_some_and(|h| h > base.config.max_wave_m))
-            {
-                warned_limit = true;
-                let at = to_latlon(p);
-                warnings.push(format!(
-                    "wind or sea over your limits in confined water near {} — \
-                     check the forecast before committing",
-                    crate::nav::pointfx::place_label(at.lat, at.lon)
-                ));
-            }
+            within_limits(p, t)?;
             let wave_f = match hs {
                 Some(h) if h > 0.0 && base.config.wave_penalty_coef > 0.0 => {
                     1.0 / (1.0 + base.config.wave_penalty_coef * h * h)
@@ -467,19 +631,87 @@ fn time_polyline(
                 .current
                 .map(|c| c.current(p, t))
                 .unwrap_or((0.0, 0.0));
+            let (over_ground, kt) = base.wind.wind(p, t);
+            let (wind_from, tws) = isochrone::wind_on_water(over_ground, kt, current);
+            strongest = strongest.max(tws);
+            let ground_m = (q[0] - p[0]).hypot(q[1] - p[1]) / k;
+            // How long the leg takes when still water would take `still_ms`:
+            // the stream along it helps or hinders, and one across it takes
+            // the part of her speed that holds her on the line. One the boat
+            // cannot stem has no answer, and is said rather than hidden.
+            let foul = std::cell::Cell::new(false);
+            // It beats the sails, not (yet) the engine.
+            let too_strong = std::cell::Cell::new(false);
+            let in_stream = |still_ms: i64| -> i64 {
+                if ground_m < 1.0 || still_ms <= 0 {
+                    return still_ms;
+                }
+                let along = (current.0 * (q[0] - p[0]) + current.1 * (q[1] - p[1])) / (ground_m * k);
+                let across = (current.0 * (q[1] - p[1]) - current.1 * (q[0] - p[0])) / (ground_m * k);
+                let speed = ground_m / (still_ms as f64 / 1000.0);
+                let over_ground = (speed * speed - across * across).max(0.0).sqrt() + along;
+                // Less than half a knot made good is not a passage.
+                if over_ground < 0.25 || across.abs() >= speed {
+                    foul.set(true);
+                    return still_ms;
+                }
+                (ground_m / over_ground * 1000.0) as i64
+            };
             // With the stream folded in first; if the heading-against-drift
             // iteration will not settle (a cross-stream at the edge of the
-            // no-go zone), the leg is timed on the wind alone rather than
-            // written off as calm.
+            // no-go zone), the leg is timed on the wind, and the stream's
+            // push along it, rather than written off as calm.
             let legs = isochrone::closing_legs(
                 &input, p, t, tack, q, k, wind_from, tws, current, wave_f, tack_pen, gybe_pen,
             )
+            // Nor is it one under sail, however long she would hold out.
+            .filter(|legs| {
+                let takes = legs.last().map_or(0, |l| l.end_time_ms - t) - tack_pen - gybe_pen;
+                current == (0.0, 0.0) || takes as f64 / 1000.0 * 0.25 <= ground_m
+            })
             .or_else(|| {
-                isochrone::closing_legs(
+                let mut legs = isochrone::closing_legs(
                     &input, p, t, tack, q, k, wind_from, tws, (0.0, 0.0), wave_f, tack_pen,
                     gybe_pen,
-                )
+                )?;
+                if let Some(end) = legs.last_mut() {
+                    end.end_time_ms = t + in_stream(end.end_time_ms - t);
+                }
+                // Sails that cannot stem it are no way along: the engine may.
+                if foul.replace(false) {
+                    too_strong.set(true);
+                    return None;
+                }
+                Some(legs)
             });
+            let engine_ms = (ground_m / (engine_kt * wave_f * crate::geo::METRES_PER_NM / 3600.0)
+                * 1000.0) as i64;
+            // Under sail alone, would she have to tack (or gybe) her way along?
+            let must_tack = || {
+                isochrone::closing_legs(
+                    &under_sail, p, t, tack, q, k, wind_from, tws, current, wave_f, tack_pen, gybe_pen,
+                )
+                .is_some_and(|l| l.len() > 1)
+            };
+            if water == Water::Canal || (water == Water::Narrow && must_tack()) {
+                let end = in_stream(engine_ms);
+                if !foul.replace(false) {
+                    t += end;
+                    if !first.is_some_and(|f| f.4) {
+                        first = Some((0.0, tws, engine_kt * wave_f, tack.unwrap_or(TackState::Starboard), true));
+                    }
+                    if !warned_narrow {
+                        warned_narrow = true;
+                        let at = to_latlon(p);
+                        let why = if water == Water::Canal { CANAL_NOTE } else { NARROW_NOTE };
+                        warnings.push(format!(
+                            "{why} {} — planned under engine at {engine_kt:.0} kn",
+                            crate::nav::pointfx::place_label(at.lat, at.lon)
+                        ));
+                    }
+                    continue;
+                }
+            }
             match legs {
                 Some(legs) if !legs.is_empty() => {
                     let l0 = &legs[0];
@@ -489,21 +721,40 @@ fn time_polyline(
                     t = end.end_time_ms;
                 }
                 _ => {
-                    let v = base.config.motor_speed_kt.unwrap_or(FALLBACK_MOTOR_KT);
-                    if !warned_calm {
+                    if too_strong.get() {
+                        if !warned_foul {
+                            warned_foul = true;
+                            let at = to_latlon(p);
+                            warnings.push(format!(
+                                "the wind is too light to sail against the stream near {}; that \
+                                 part is timed at {engine_kt:.0} kn under engine",
+                                crate::nav::pointfx::place_label(at.lat, at.lon)
+                            ));
+                        }
+                    } else if !warned_calm {
                         warned_calm = true;
                         warnings.push(format!(
-                            "no sailing wind for part of the route; that part is timed \
-                             at {v:.0} kn under engine"
+                            "too little wind to sail part of the route; that part is timed \
+                             at {engine_kt:.0} kn under engine"
                         ));
                     }
-                    let ground_m = (q[0] - p[0]).hypot(q[1] - p[1]) / k;
-                    t += (ground_m / (v * crate::geo::METRES_PER_NM / 3600.0) * 1000.0) as i64;
-                    first.get_or_insert((0.0, tws, v, tack.unwrap_or(TackState::Starboard), true));
+                    t += in_stream(engine_ms);
+                    if !first.is_some_and(|f| f.4) {
+                        first = Some((0.0, tws, engine_kt * wave_f, tack.unwrap_or(TackState::Starboard), true));
+                    }
                 }
             }
+            if foul.get() && !warned_stream {
+                warned_stream = true;
+                let at = to_latlon(p);
+                warnings.push(format!(
+                    "the stream near {} runs against the boat as fast as she sails, or \
+                     faster — wait for it to turn; the times from there on leave it out",
+                    crate::nav::pointfx::place_label(at.lat, at.lon)
+                ));
+            }
         }
-        let (twa, tws, stw, leg_tack, motoring) =
+        let (twa, _, stw, leg_tack, motoring) =
             first.unwrap_or((0.0, 0.0, 0.0, tack.unwrap_or(TackState::Starboard), false));
         let heading = (b[0] - a[0]).atan2(b[1] - a[1]).to_degrees().rem_euclid(360.0);
         out.push(isochrone::PlannedPoint {
@@ -511,13 +762,55 @@ fn time_polyline(
             time_ms: t,
             heading_deg: heading,
             twa_deg: twa,
-            tws_kt: tws,
+            tws_kt: strongest,
             stw_kt: stw,
             tack: leg_tack,
             motoring,
         });
     }
-    out
+    if let Some(end) = pts.last() {
+        within_limits(*end, t)?;
+    }
+    Ok(out)
+}
+
+/// Begins the note about narrow water the boat would have to tack through.
+const NARROW_NOTE: &str = "no room to tack in the narrow water near";
+/// Begins the note about a canal or a lock, where sailing is rarely allowed.
+const CANAL_NOTE: &str = "through the canal or lock near";
+
+/// The water a stretch runs through, as it bears on sail or engine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Water {
+    Open,
+    /// Sailed, but no tacking: the engine takes over where she would have to.
+    Narrow,
+    /// A canal or a lock: under engine all the way.
+    Canal,
+}
+
+/// Cut a way where it enters and leaves canals: each piece, and whether it
+/// is one. Looked at every 50 m.
+fn canal_runs(c: &autoroute::Corridor, pts: &[[f64; 2]]) -> Vec<(Vec<[f64; 2]>, bool)> {
+    let mut runs: Vec<(Vec<[f64; 2]>, bool)> = Vec::new();
+    for w in pts.windows(2) {
+        let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        let n = if c.canals.is_empty() { 1 } else { ((len / (50.0 * c.k)).ceil() as usize).max(1) };
+        for i in 0..n {
+            let canal = c.in_canal(lerp(w[0], w[1], (i as f64 + 0.5) / n as f64));
+            if runs.last().is_none_or(|r| r.1 != canal) {
+                let from = lerp(w[0], w[1], i as f64 / n as f64);
+                if let Some(r) = runs.last_mut().filter(|r| r.0.last() != Some(&from)) {
+                    r.0.push(from);
+                }
+                runs.push((vec![from], canal));
+            }
+        }
+        if let Some(r) = runs.last_mut() {
+            r.0.push(w[1]);
+        }
+    }
+    runs
 }
 
 fn lerp(a: [f64; 2], b: [f64; 2], f: f64) -> [f64; 2] {
@@ -550,13 +843,123 @@ pub fn should_adopt(
 /// them — and, when the way round lies outside the first box (a peninsula,
 /// an island group), searching wider boxes before giving up. The error then
 /// says how far afield the search went.
+///
+/// The way is sought for the lowest and the highest water forecast in the
+/// next `hours`. If there is none so deep, the one the chart alone would
+/// allow is given, and says at the top how much less water it may have.
+#[allow(clippy::too_many_arguments)]
 pub fn find_corridor(
     chart_dir: &std::path::Path,
     start: LatLon,
     finish: LatLon,
+    hours: u32,
+    cache_dir: &std::path::Path,
     safety: &SafetyConfig,
     progress: &mut impl FnMut(String),
+    under_cables: &mut Option<autoroute::CableWay>,
 ) -> Result<autoroute::Corridor, String> {
+    progress("Getting the water level…".into());
+    let water = if autoroute::crosses_date_line(start, finish) {
+        Err(String::new())
+    } else {
+        WaterLevel::fetch(start, finish, hours, cache_dir)
+    };
+    let now = Utc::now().timestamp_millis();
+    let shift = |us: bool| {
+        water.as_ref().ok()?.shift(us, now, now + hours as i64 * 3_600_000).filter(|s| s.lower_m >= 0.1 || s.higher_m >= 0.1)
+    };
+    let mut met = None;
+    let found = search_corridor(chart_dir, start, finish, safety, &shift, &mut met, progress, under_cables);
+    let Some(met) = met else {
+        return found.map(|mut c| {
+            if let Err(why) = &water {
+                c.warnings.push(format!("THE WATER LEVEL IS NOT KNOWN ({why}): the route goes by the charted depths. Check the tide, and what the wind has done to the water"));
+            } else if hours >= MOST_HOURS {
+                c.warnings.push("the water level is forecast for the first week only. After that the route goes by the charted depths".into());
+            }
+            c
+        });
+    };
+    match found {
+        Ok(mut c) => {
+            c.warnings.push(water_note(&met, hours >= MOST_HOURS));
+            Ok(c)
+        }
+        Err(e) if isochrone::this_plan_cancelled() => Err(e),
+        Err(e) => {
+            progress("Not deep enough at the lowest water. Trying the charted depths…".into());
+            let mut c = search_corridor(chart_dir, start, finish, safety, &|_| None, &mut None, progress, under_cables)
+                .map_err(|_| e)?;
+            c.warnings.insert(0, shallow_warning(&met));
+            Ok(c)
+        }
+    }
+}
+
+/// What a route found for the forecast's own water allowed for.
+fn water_note(s: &Shift, beyond: bool) -> String {
+    let mut parts = Vec::new();
+    if s.lower_m >= 0.1 {
+        parts.push(format!("{:.1} m less water than charted ({})", up_to_dm(s.lower_m), local_time(s.lowest_at.1)));
+    }
+    if s.higher_m >= 0.1 {
+        parts.push(format!("{:.1} m less height under bridges ({})", up_to_dm(s.higher_m), local_time(s.highest_at.1)));
+    }
+    let beyond = if beyond { " for the first week. After that it goes by the charted depths" } else { "" };
+    format!("allows for {}, as forecast{beyond}", parts.join(" and "))
+}
+
+fn shallow_warning(s: &Shift) -> String {
+    let mut parts = Vec::new();
+    if s.lower_m >= 0.1 {
+        parts.push(format!("the water may be {:.1} m lower than charted, lowest {}", up_to_dm(s.lower_m), local_time(s.lowest_at.1)));
+    }
+    if s.higher_m >= 0.1 {
+        parts.push(format!("bridges {:.1} m lower over the water, lowest {}", up_to_dm(s.higher_m), local_time(s.highest_at.1)));
+    }
+    format!(
+        "NOT ENOUGH WATER OR HEIGHT AT ALL HOURS: {}, and no way clears that. Check the \
+         shallowest parts and the bridges for the hour you pass",
+        parts.join("; ")
+    )
+}
+
+/// Rounded up to the decimetre, so it is never said smaller than it is.
+fn up_to_dm(m: f64) -> f64 {
+    (m * 10.0 - 1e-6).ceil() / 10.0
+}
+
+/// As far as the sea level is forecast.
+const MOST_HOURS: u32 = 168;
+
+/// How long the forecast has to reach for a passage at `kt`, with half as
+/// much again for the way round, and `wait` hours before leaving.
+fn hours_for(start: LatLon, finish: LatLon, kt: f64, wait: u32) -> u32 {
+    let nm = crate::geo::distance_m(start, finish) / crate::geo::METRES_PER_NM;
+    ((nm * 1.5 / kt).ceil() as u32 + 3 + wait).min(MOST_HOURS)
+}
+
+/// The charts a passage is planned on are the United States' own (NOAA
+/// names its cells US…), which count depths from another low water.
+fn us_charts(sources: &[ChartSource<'_>]) -> bool {
+    sources.iter().filter(|s| s.info.name.starts_with("US")).count() * 2 > sources.len()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_corridor(
+    chart_dir: &std::path::Path,
+    start: LatLon,
+    finish: LatLon,
+    safety: &SafetyConfig,
+    shift: &dyn Fn(bool) -> Option<Shift>,
+    met: &mut Option<Shift>,
+    progress: &mut impl FnMut(String),
+    under_cables: &mut Option<autoroute::CableWay>,
+) -> Result<autoroute::Corridor, String> {
+    // Before any chart is read: the box between the ends would be the world.
+    if autoroute::crosses_date_line(start, finish) {
+        return Err(autoroute::PlanError::DateLine.to_string());
+    }
     let mut searched_nm = 0.0;
     let mut disconnected = false;
     for (attempt, &factor) in autoroute::MARGIN_FACTORS.iter().enumerate() {
@@ -564,14 +967,27 @@ pub fn find_corridor(
             return Err("cancelled".into());
         }
         if attempt > 0 {
-            progress("no way through nearby — searching a wider area".into());
+            progress("No way through nearby. Searching further around…".into());
         }
-        let found = with_chart_sources(chart_dir, start, finish, factor, |sources| {
-            progress(format!("finding safe water across {} chart(s)", sources.len()));
-            autoroute::corridor(sources, start, finish, safety, factor)
+        let (found, unread) = with_chart_sources(chart_dir, start, finish, factor, |sources| {
+            progress("Finding safe water…".into());
+            *met = shift(us_charts(sources));
+            let safety = &met.map_or(*safety, |s| safety.allowing_for(&s));
+            let found = autoroute::corridor(sources, start, finish, safety, factor);
+            use autoroute::PlanError::{Disconnected, Unreachable};
+            if under_cables.is_none() && matches!(found, Ok(_) | Err(Unreachable | Disconnected)) {
+                let nm = found.as_ref().ok().map(|c| c.nm());
+                *under_cables =
+                    autoroute::way_under_cables(sources, start, finish, safety, factor, nm);
+            }
+            found
         })?;
         match found {
-            Ok(c) => return Ok(c),
+            Ok(mut c) => {
+                // First, where it will be read.
+                c.warnings.splice(0..0, unread);
+                return Ok(c);
+            }
             Err(e @ (autoroute::PlanError::Unreachable | autoroute::PlanError::Disconnected)) => {
                 let span_nm = crate::geo::distance_m(start, finish) / crate::geo::METRES_PER_NM;
                 searched_nm = (span_nm * factor).max(8.0);
@@ -581,14 +997,26 @@ pub fn find_corridor(
             Err(e) => return Err(e.to_string()),
         }
     }
+    let canals = if safety.use_canals { "" } else { ". Canals and locks are switched off under Where to?" };
     if disconnected {
-        return Err(autoroute::PlanError::Disconnected.to_string());
+        return Err(format!("{}{canals}", autoroute::PlanError::Disconnected));
     }
     Err(format!(
         "no safe water connects the two points at {:.1} m draft, searching {searched_nm:.0} NM \
-         around them — check the draft in the Boat window, and that both points are in charted water",
+         around them — check the draft in the Boat window, and that both points are in charted \
+         water{canals}",
         safety.draft_m
     ))
+}
+
+/// The offer of a way under cables of unknown height, in words.
+pub fn cable_way_text(way: &autoroute::CableWay) -> String {
+    format!(
+        "There is a {:.0} NM way under an overhead cable near {}. The chart does not give its \
+         height, so it was not used.",
+        way.nm,
+        crate::nav::pointfx::place_label(way.at.lat, way.at.lon)
+    )
 }
 
 /// The motor route from a chart directory: the corridor itself, as a route.
@@ -596,68 +1024,140 @@ pub fn motor_plan_from_chart_dir(
     chart_dir: &std::path::Path,
     start: LatLon,
     finish: LatLon,
+    leave: Option<DateTime<Utc>>,
+    cache_dir: &std::path::Path,
     safety: &SafetyConfig,
     mut progress: impl FnMut(String),
+    under_cables: &mut Option<autoroute::CableWay>,
 ) -> Result<autoroute::Planned, String> {
-    let corridor = find_corridor(chart_dir, start, finish, safety, &mut progress)?;
+    let hours = hours_for(start, finish, 4.0, hours_until(leave, Utc::now()));
+    let corridor =
+        find_corridor(chart_dir, start, finish, hours, cache_dir, safety, &mut progress, under_cables)?;
     Ok(autoroute::route_from_corridor(&corridor, start, finish))
 }
 
-/// The whole job from a chart directory — what both the CLI and the UI
-/// button run, on whatever thread they own.
-///
-/// Charts first: finding the corridor needs no network, and a passage with
+/// What a sailing passage is planned from.
+pub struct PlanRequest<'a> {
+    pub chart_dir: &'a std::path::Path,
+    pub start: LatLon,
+    pub finish: LatLon,
+    /// When to leave; now, if that is not given or has gone by.
+    pub leave: Option<DateTime<Utc>>,
+    /// How far ahead of leaving to fetch the forecast.
+    pub hours: u32,
+    pub cache_dir: &'a std::path::Path,
+    pub polar_text: &'a str,
+    pub polar_name: &'a str,
+    pub config: &'a RoutingConfig,
+    pub safety: &'a SafetyConfig,
+    pub use_waves: bool,
+    pub use_currents: bool,
+    pub name: &'a str,
+}
+
+/// Hours from now until `leave`, rounded up.
+pub fn hours_until(leave: Option<DateTime<Utc>>, now: DateTime<Utc>) -> u32 {
+    leave.map_or(0, |t| ((t - now).num_minutes().max(0) as u32).div_ceil(60))
+}
+
+/// Everything fetched and found for a passage, before it is sailed.
+struct Passage {
+    corridor: autoroute::Corridor,
+    polar: Polar,
+    forecast: GribForecast,
+    members: Vec<(&'static str, GribForecast)>,
+    waves: Option<WaveForecast>,
+    currents: Option<super::currents::CurrentForecast>,
+    /// What could not be had.
+    warnings: Vec<String>,
+}
+
+impl Passage {
+    fn job<'a>(&'a self, ask: &'a PlanRequest<'_>, depart: DateTime<Utc>) -> WxJob<'a> {
+        WxJob {
+            corridor: &self.corridor,
+            depart,
+            polar: &self.polar,
+            polar_name: ask.polar_name,
+            forecast: &self.forecast,
+            waves: self.waves.as_ref(),
+            currents: self.currents.as_ref(),
+            config: ask.config,
+            safety: ask.safety,
+        }
+    }
+
+    fn plan(&self, ask: &PlanRequest<'_>, depart: DateTime<Utc>) -> Result<WxPlanned, WxError> {
+        let job = self.job(ask, depart);
+        let mut planned = plan(&job, ask.name)?;
+        check_against_models(&job, &mut planned, &self.members);
+        planned.warnings.extend(self.warnings.iter().cloned());
+        Ok(planned)
+    }
+}
+
+/// Charts first: finding the corridor needs no weather, and a passage with
 /// no safe water should say so before downloading a forecast for it. The
 /// forecast is then fetched for the corridor's own area, which may be far
-/// wider than the straight line between the ends.
-#[allow(clippy::too_many_arguments)]
-pub fn plan_from_chart_dir(
-    chart_dir: &std::path::Path,
-    start: LatLon,
-    finish: LatLon,
-    hours: u32,
-    grib_cache: &std::path::Path,
-    polar_text: &str,
-    polar_name: &str,
-    config: &RoutingConfig,
-    safety: &SafetyConfig,
-    use_waves: bool,
-    use_currents: bool,
-    name: &str,
-    mut progress: impl FnMut(String),
-) -> Result<WxPlanned, String> {
-    let polar = Polar::parse(polar_text).map_err(|e| e.to_string())?;
-
-    progress("loading charts".into());
-    let corridor = find_corridor(chart_dir, start, finish, safety, &mut progress)?;
+/// wider than the straight line between the ends. `wait` is how many hours
+/// the boat may stay beyond the hour she was to leave.
+fn prepare(
+    ask: &PlanRequest<'_>,
+    wait: u32,
+    progress: &mut impl FnMut(String),
+    under_cables: &mut Option<autoroute::CableWay>,
+) -> Result<Passage, String> {
+    let polar = Polar::parse(ask.polar_text).map_err(|e| e.to_string())?;
+    super::grib::sweep_cache(ask.cache_dir, std::time::SystemTime::now());
+    progress("Reading the charts…".into());
+    let until = hours_until(ask.leave, Utc::now());
+    // Every departure offered has to be seen to its end.
+    let hours = ask.hours + until + wait;
+    let wet = hours_for(ask.start, ask.finish, 4.0, wait + until);
+    let corridor = find_corridor(
+        ask.chart_dir, ask.start, ask.finish, wet, ask.cache_dir, ask.safety, progress, under_cables,
+    )?;
     let corridor_ll: Vec<LatLon> = corridor.points.iter().map(|p| to_latlon(*p)).collect();
     let area = super::grib::GeoBox::around(&corridor_ll, 0.75);
 
-    progress(format!("fetching {}", super::grib::GribSource::NoaaGfs025.label()));
-    let forecast = GribForecast::fetch(
-        super::grib::GribSource::NoaaGfs025,
-        area,
-        hours,
-        grib_cache,
-        &mut progress,
-    )
-    .map_err(|e| e.to_string())?;
+    // Every model that covers the passage; NOAA's own files, one model but
+    // from another service, when they cannot be had.
+    progress("Getting the wind forecast…".into());
+    let near = super::grib::GeoBox::around(&corridor_ll, 0.3);
+    let mut wind_warning = None;
+    let (forecast, members) = match super::ensemble::Ensemble::fetch(near, hours, ask.cache_dir) {
+        Ok(e) => (e.plan, e.members),
+        Err(why) => {
+            log::warn!("wxroute: no ensemble: {why}");
+            progress("Getting the wind forecast from NOAA…".into());
+            let one = GribForecast::fetch(
+                super::grib::GribSource::NoaaGfs025,
+                area,
+                hours,
+                ask.cache_dir,
+                &mut *progress,
+            )
+            .map_err(|e| e.to_string())?;
+            wind_warning = Some(format!("planned on one weather model only (GFS): {why}"));
+            (one, Vec::new())
+        }
+    };
 
     // Waves are a refinement, so their failure is a warning, not an error:
     // the wave file for a run sometimes lags the atmosphere by an hour.
     let mut wave_warning = None;
-    let waves = if use_waves {
-        progress("fetching waves".into());
+    let waves = if ask.use_waves {
+        progress("Getting the wave forecast…".into());
         match WaveForecast::fetch(
             super::grib::GribSource::NoaaGfs025,
             area,
             hours,
-            grib_cache,
-            &mut progress,
+            ask.cache_dir,
+            &mut *progress,
         ) {
             Ok(w) => Some(w),
             Err(e) => {
-                wave_warning = Some(format!("waves unavailable, routing on wind alone: {e}"));
+                wave_warning = Some(format!("planned without the waves: {e}"));
                 None
             }
         }
@@ -666,12 +1166,12 @@ pub fn plan_from_chart_dir(
     };
 
     let mut current_warning = None;
-    let currents = if use_currents {
-        progress("fetching currents".into());
+    let currents = if ask.use_currents {
+        progress("Getting the current forecast…".into());
         match super::currents::CurrentForecast::fetch(area, hours) {
             Ok(c) => Some(c),
             Err(e) => {
-                current_warning = Some(format!("currents unavailable, routing without: {e}"));
+                current_warning = Some(format!("planned without the currents, and without wind against current: {e}"));
                 None
             }
         }
@@ -680,38 +1180,214 @@ pub fn plan_from_chart_dir(
     };
 
     progress(format!(
-        "routing {:.0} NM",
+        "Finding the fastest way over {:.0} NM…",
         polyline_len(&corridor.points) / (crate::geo::METRES_PER_NM * corridor.k)
     ));
-    let mut planned = plan(
-        &WxJob {
-            corridor: &corridor,
-            depart: Utc::now(),
-            polar: &polar,
-            polar_name,
-            forecast: &forecast,
-            waves: waves.as_ref(),
-            currents: currents.as_ref(),
-            config,
-            safety,
+    let warnings = wind_warning.into_iter().chain(wave_warning).chain(current_warning).collect();
+    Ok(Passage { corridor, polar, forecast, members, waves, currents, warnings })
+}
+
+/// Hours after the one asked for at which leaving is tried.
+const LEAVE_IN_H: [i64; 9] = [0, 3, 6, 9, 12, 15, 18, 21, 24];
+
+/// The passage begun at one hour, or why it cannot be.
+pub struct Departure {
+    pub at: DateTime<Utc>,
+    pub plan: Result<WxPlanned, String>,
+}
+
+/// The whole job from a chart directory — what both the CLI and the UI
+/// button run, on whatever thread they own: the passage if the boat leaves
+/// at the hour asked for, and every three hours for a day after. The first
+/// is always that hour; later ones the forecast does not see to their end are left out. An error
+/// if none can be sailed.
+pub fn plan_from_chart_dir(
+    ask: &PlanRequest<'_>,
+    mut progress: impl FnMut(String),
+    under_cables: &mut Option<autoroute::CableWay>,
+) -> Result<Vec<Departure>, String> {
+    let passage = prepare(ask, LEAVE_IN_H[LEAVE_IN_H.len() - 1] as u32, &mut progress, under_cables)?;
+    progress("Comparing departure times…".into());
+    let out = departures(&passage, ask, Utc::now());
+    if isochrone::this_plan_cancelled() {
+        return Err("cancelled".into());
+    }
+    if out.iter().all(|d| d.plan.is_err()) {
+        let mut first = out.first().and_then(|d| d.plan.as_ref().err().cloned()).unwrap_or_default();
+        if let Some(t) = ask.leave.filter(|t| out.first().is_some_and(|d| d.at == *t)) {
+            let why = first.trim_end_matches('.');
+            first = format!("No route if you leave {}: {why}.", local_time(t.timestamp_millis()));
+        }
+        return Err(match out.last().filter(|_| out.len() > 1) {
+            Some(last) => format!("{first} Leaving at any hour up to {} is no better.", local_time(last.at.timestamp_millis())),
+            None => first,
+        });
+    }
+    Ok(out)
+}
+
+fn departures(passage: &Passage, ask: &PlanRequest<'_>, now: DateTime<Utc>) -> Vec<Departure> {
+    let chosen = ask.leave.filter(|t| *t > now);
+    let now = chosen.unwrap_or(now);
+    let times: Vec<DateTime<Utc>> = LEAVE_IN_H.iter().map(|h| now + chrono::Duration::hours(*h)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let under = isochrone::plan_of_this_thread();
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(times.len());
+    let mut done: Vec<(usize, Result<WxPlanned, WxError>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    isochrone::join_plan(under);
+                    let mut mine = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(at) = times.get(i) else { return mine };
+                        mine.push((i, passage.plan(ask, *at)));
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().expect("a planning thread")).collect()
+    });
+    done.sort_by_key(|d| d.0);
+    let seen_to = passage.forecast.valid_span().map_or(i64::MIN, |s| s.1);
+    let waves_to = passage.waves.as_ref().and_then(|w| w.steps().last().copied());
+    let seen_to = seen_to.min(waves_to.unwrap_or(i64::MAX));
+    done.into_iter()
+        .filter(|(i, plan)| match plan {
+            Ok(p) => *i == 0 || p.arrival.timestamp_millis() <= seen_to,
+            Err(_) => *i == 0 || times[*i].timestamp_millis() <= seen_to,
+        })
+        .map(|(i, plan)| Departure {
+            at: times[i],
+            plan: plan.map_err(|e| match over_limit(&e) {
+                // Its own words are about leaving now.
+                Some(why) if i > 0 || chosen.is_some() => why,
+                _ => e.to_string(),
+            }),
+        })
+        .collect()
+}
+
+/// The departure worth waiting for: the shortest passage, if it saves a
+/// tenth and twenty minutes on the first that can be sailed at all.
+pub fn best_to_leave(departures: &[Departure]) -> Option<usize> {
+    let took = |d: &Departure| d.plan.as_ref().ok().map(|p| (p.arrival - d.at).num_minutes());
+    let first = departures.iter().find_map(took)?;
+    let (i, best) = departures
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| Some((i, took(d)?)))
+        .min_by_key(|(i, minutes)| (*minutes, *i))?;
+    (best * 10 <= first * 9 && best + 20 <= first).then_some(i)
+}
+
+impl Departure {
+    /// The strongest wind on the way, knots, and the hours under engine.
+    pub fn wind_and_engine(&self) -> (f64, f64) {
+        let Ok(p) = &self.plan else { return (0.0, 0.0) };
+        let mut t = self.at;
+        let (mut wind, mut engine) = (0.0f64, 0.0);
+        for leg in &p.route.legs {
+            let Some(plan) = &leg.plan else { continue };
+            wind = wind.max(plan.tws_kt);
+            if motored(leg) {
+                engine += (plan.eta - t).num_seconds() as f64 / 3600.0;
+            }
+            t = plan.eta;
+        }
+        (wind, engine)
+    }
+}
+
+/// The rest of a route being followed: the marks ahead, and whether the leg
+/// to each was planned under engine.
+pub type Remaining = Vec<(LatLon, bool)>;
+
+/// The rest of `route` from leg `leg` on.
+pub fn remaining(route: &Route, marks: &super::model::WaypointSet, leg: usize) -> Remaining {
+    route.legs.iter().skip(leg).filter_map(|l| Some((marks.get(l.to)?.position, motored(l)))).collect()
+}
+
+/// The newest forecast's word on a route under way.
+pub enum Replanned {
+    /// The route still holds; when it now arrives.
+    Keep(DateTime<Utc>),
+    /// There is a better one, and why.
+    Better(Box<WxPlanned>, String),
+    /// It leads into more weather than the crew's limits, and so does every
+    /// other way.
+    NoWay(String),
+}
+
+/// Plan again from where the boat is, and hold it against the rest of the
+/// route she is on, both sailed in the newest forecast. §8.4: only a gain
+/// worth changing course for is offered — or a way round weather the old
+/// route would now meet.
+pub fn replan(
+    ask: &PlanRequest<'_>,
+    rest: &Remaining,
+    mut progress: impl FnMut(String),
+) -> Result<Replanned, String> {
+    let passage = prepare(ask, 0, &mut progress, &mut None)?;
+    compare(&passage, ask, rest, Utc::now()).map_err(|e| e.to_string())
+}
+
+fn compare(passage: &Passage, ask: &PlanRequest<'_>, rest: &Remaining, now: DateTime<Utc>) -> Result<Replanned, WxError> {
+    const WORTH_MIN: i64 = 10;
+    let job = passage.job(ask, now);
+    let pts: Vec<[f64; 2]> = std::iter::once(ask.start).chain(rest.iter().map(|r| r.0)).map(merc).collect();
+    let water = water_of(&passage.corridor, &pts, rest.iter().map(|r| r.1));
+    let old = retime(&job, &passage.forecast, &pts, &water, true);
+    let new = passage.plan(ask, now);
+    match (old, new) {
+        (Err(e), Ok(new)) => {
+            let why = over_limit(&e).ok_or(e)?;
+            Ok(Replanned::Better(Box::new(new), format!("THE NEW FORECAST GOES OVER YOUR LIMITS ON THIS ROUTE — {why}. This one keeps within them")))
+        }
+        (Err(e), Err(other)) => match over_limit(&e) {
+            Some(why) => Ok(Replanned::NoWay(format!(
+                "THE NEW FORECAST GOES OVER YOUR LIMITS AHEAD — {why}. No other way there keeps within them: think of shelter"
+            ))),
+            None => Err(other),
         },
-        name,
-    )
-    .map_err(|e| e.to_string())?;
-    if let Some(w) = wave_warning {
-        planned.warnings.push(w);
+        (Ok(old), new) => {
+            let old = Utc.timestamp_millis_opt(old).single().unwrap_or(now);
+            let Ok(new) = new else { return Ok(Replanned::Keep(old)) };
+            let gain = (old - new.arrival).num_minutes();
+            if gain >= WORTH_MIN && should_adopt(new.arrival, old, now, ask.config.reroute_margin, false) {
+                let text = format!("The new forecast has a better way: {gain} min sooner");
+                Ok(Replanned::Better(Box::new(new), text))
+            } else {
+                Ok(Replanned::Keep(old))
+            }
+        }
     }
-    if let Some(w) = current_warning {
-        planned.warnings.push(w);
-    }
-    Ok(planned)
+}
+
+/// How old a followed route's forecast grows before it is looked at again.
+const REPLAN_AFTER_H: i64 = 3;
+
+/// Is it time to hold a followed route against a newer forecast? `looked` is
+/// the last time that was done.
+pub fn replan_due(route: &Route, looked: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    let Some(made) = route.generated.as_ref().filter(|g| g.grib_source.is_some()) else { return false };
+    let last = looked.map_or(made.generated_at, |l| l.max(made.generated_at));
+    // A boat still waiting for the hour she was planned to leave at is not
+    // under way.
+    let leaves = route.legs.first().and_then(|l| {
+        let p = l.plan.as_ref()?;
+        Some(p.eta - chrono::Duration::seconds((l.distance_nm / p.expected_stw_kt.max(0.5) * 3600.0) as i64))
+    });
+    now - last >= chrono::Duration::hours(REPLAN_AFTER_H) && leaves.is_none_or(|t| now >= t)
 }
 
 /// Load every chart touching the passage box and hand the sources to `f`.
 ///
 /// A callback rather than a return value because the sources borrow the
 /// catalog, the keys and the decryptor: the whole chain has to outlive the
-/// use, and the closure scope is the honest way to say so. The box is the
+/// use, and the closure scope is the honest way to say so. With its answer
+/// comes a warning naming any chart that could not be read. The box is the
 /// same [`autoroute::passage_box`] the grid is built on, so no part of the
 /// grid is left to coarser charts than it should be.
 pub fn with_chart_sources<T>(
@@ -720,7 +1396,7 @@ pub fn with_chart_sources<T>(
     finish: LatLon,
     margin_factor: f64,
     f: impl FnOnce(&[ChartSource<'_>]) -> T,
-) -> Result<T, String> {
+) -> Result<(T, Option<String>), String> {
     use crate::cache::CachedDecryptor;
     use crate::decrypt::KeyStore;
     use crate::senc::ChartCatalog;
@@ -742,7 +1418,7 @@ pub fn with_chart_sources<T>(
     let decryptor = Mutex::new(decryptor);
     let builder = TileBuilder::with_cache(&catalog, &keys, &decryptor, &chart_cache, &coverage_cache);
     let mut loaded = Vec::new();
-    let mut skipped = 0usize;
+    let mut unread = catalog.unreadable.clone();
     for info in catalog.charts.iter().filter(|c| {
         c.extent_mercator.min_x <= max[0]
             && c.extent_mercator.max_x >= min[0]
@@ -755,21 +1431,35 @@ pub fn with_chart_sources<T>(
         match builder.load_chart(info) {
             Ok(chart) => loaded.push((chart, info)),
             Err(e) => {
-                skipped += 1;
+                unread.push(info.name.clone());
                 log::warn!("route: skipping {}: {e}", info.name);
             }
         }
-    }
-    if skipped > 0 {
-        // Their water stays closed on the grid, which is safe; it may also
-        // be why no route is found.
-        log::warn!("route: {skipped} chart(s) could not be read and count as land");
     }
     let sources: Vec<ChartSource> = loaded
         .iter()
         .map(|(data, info)| ChartSource { data, info })
         .collect();
-    Ok(f(&sources))
+    Ok((f(&sources), unread_warning(&unread)))
+}
+
+/// What to say about charts that could not be read. Water only they cover
+/// stays closed, but where a coarser chart lies beneath, the route goes by
+/// that one — and knows nothing of the rocks only the missing chart shows.
+fn unread_warning(names: &[String]) -> Option<String> {
+    const NAMED: usize = 5;
+    if names.is_empty() {
+        return None;
+    }
+    let more = match names.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Some(format!(
+        "CHARTS NOT READ: {}{more}. Dangers only they show are not avoided — do not use the \
+         route where they lie until they load",
+        names[..names.len().min(NAMED)].join(", ")
+    ))
 }
 
 fn merc(p: LatLon) -> [f64; 2] {
@@ -780,6 +1470,98 @@ fn merc(p: LatLon) -> [f64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The names, but not two hundred of them.
+    #[test]
+    fn charts_that_could_not_be_read_are_named() {
+        assert_eq!(unread_warning(&[]), None);
+        let names: Vec<String> = (1..=7).map(|i| format!("DK{i}")).collect();
+        assert!(unread_warning(&names[..1]).unwrap().contains("DK1. "));
+        assert!(unread_warning(&names).unwrap().contains("DK5 and 2 more"));
+    }
+
+    struct Stream(f64, f64);
+    impl isochrone::CurrentField for Stream {
+        fn current(&self, _: [f64; 2], _: i64) -> (f64, f64) {
+            (self.0, self.1)
+        }
+        fn max_speed_ms(&self) -> f64 {
+            self.0.hypot(self.1)
+        }
+    }
+
+    /// Two miles east in a flat calm, 4 kn under engine, against 6 kn of
+    /// stream: nobody arrives, and the route has to say so instead of giving
+    /// half an hour. Against 2 kn it is 2 NM at 2 kn made good, an hour; with
+    /// 2 kn behind her, 20 minutes.
+    #[test]
+    fn a_stream_she_cannot_stem_is_reported() {
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let config = RoutingConfig { motor_speed_kt: None, ..RoutingConfig::default() };
+        let calm = ConstantWind { from_deg: 0.0, tws_kt: 0.0 };
+        let pts = [here(), sail_from(here(), 90.0, 2.0)];
+        let kn = crate::geo::METRES_PER_NM / 3600.0;
+        let go = |set_kt: f64| {
+            let stream = Stream(set_kt * kn, 0.0);
+            let input = IsochroneInput { current: Some(&stream), ..timing_input(&polar, &calm, None, &config) };
+            let (hours, notes, _) = hours_and_notes(&input, &pts);
+            (hours, notes.iter().filter(|n| n.contains("runs against the boat")).count())
+        };
+        assert_eq!(go(-6.0).1, 1);
+        let (against, with) = (go(-2.0), go(2.0));
+        assert_eq!((against.1, with.1), (0, 0));
+        assert!((against.0 - 1.0).abs() < 0.01, "{against:?}");
+        assert!((with.0 - 1.0 / 3.0).abs() < 0.01, "{with:?}");
+        // Two knots of wind does not sail her against two of stream either:
+        // the engine takes that hour too, and the route says so.
+        let light = ConstantWind { from_deg: 0.0, tws_kt: 2.0 };
+        let stream = Stream(-2.0 * kn, 0.0);
+        let input = IsochroneInput { current: Some(&stream), ..timing_input(&polar, &light, None, &config) };
+        let (hours, notes, _) = hours_and_notes(&input, &pts);
+        assert!((hours - 1.0).abs() < 0.01, "{hours} h");
+        assert_eq!(notes.iter().filter(|n| n.contains("too light to sail against the stream")).count(), 1, "{notes:?}");
+    }
+
+    /// Two miles east under engine at 4 kn with 3 kn setting south: she holds
+    /// the line by heading up, and √(4² − 3²) = 2.65 kn is left along it.
+    /// Five knots across is more than she makes: no holding the line at all.
+    #[test]
+    fn a_stream_across_the_leg_slows_her() {
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let config = RoutingConfig { motor_speed_kt: None, ..RoutingConfig::default() };
+        let calm = ConstantWind { from_deg: 0.0, tws_kt: 0.0 };
+        let pts = [here(), sail_from(here(), 90.0, 2.0)];
+        let go = |set_kt: f64| {
+            let stream = Stream(0.0, set_kt * crate::geo::METRES_PER_NM / 3600.0);
+            let input = IsochroneInput { current: Some(&stream), ..timing_input(&polar, &calm, None, &config) };
+            let (hours, notes, _) = hours_and_notes(&input, &pts);
+            (hours, notes.iter().filter(|n| n.contains("runs against the boat")).count())
+        };
+        for south_or_north in [-3.0, 3.0] {
+            let (hours, said) = go(south_or_north);
+            assert!((hours - 2.0 / 7f64.sqrt()).abs() < 0.01 && said == 0, "{hours}");
+        }
+        assert_eq!(go(-5.0).1, 1);
+    }
+
+    /// Four miles, the first two in 12 kn and the last two in a calm: the
+    /// engine runs, and the wind was 12 kn, though no one chunk says both.
+    #[test]
+    fn a_leg_tells_of_its_engine_and_its_strongest_wind() {
+        struct Dies(f64);
+        impl isochrone::WindField for Dies {
+            fn wind(&self, p: [f64; 2], _: i64) -> (crate::nav::angles::Bam, f64) {
+                (0, if p[0] < self.0 { 12.0 } else { 0.0 })
+            }
+        }
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let config = RoutingConfig::default();
+        let pts = [here(), sail_from(here(), 90.0, 3.9)];
+        let wind = Dies((pts[0][0] + pts[1][0]) / 2.0 - 1.0);
+        let (_, _, legs) = hours_and_notes(&timing_input(&polar, &wind, None, &config), &pts);
+        assert!(legs[0].motoring);
+        assert_eq!(legs[0].tws_kt, 12.0);
+    }
 
     #[test]
     fn the_shipped_polar_parses_and_sails() {
@@ -813,6 +1595,9 @@ mod tests {
             finish: to_latlon(pts[1]),
             points: pts,
             warnings: Vec::new(),
+            cables: Vec::new(),
+            canals: Vec::new(),
+            lanes: Vec::new(),
         }
     }
 
@@ -867,18 +1652,18 @@ mod tests {
         let mut notes = Vec::new();
         let ground_nm = crate::geo::distance_m(c.start, c.finish) / crate::geo::METRES_PER_NM;
 
-        let reach = time_polyline(&input(&BEAM), &c.points, 0, c.k, &mut notes);
+        let reach = time_polyline(&input(&BEAM), &c.points, 0, Water::Open, &mut notes).unwrap();
         let hours = reach.last().unwrap().time_ms as f64 / 3.6e6;
         let speed = polar.speed_kt(90.0, 12.0).unwrap();
         assert!((hours - ground_nm / speed).abs() < 0.05 * hours, "{hours} h");
 
         let vmg = polar.vmg_at(12.0);
-        let beat = time_polyline(&input(&HEAD), &c.points, 0, c.k, &mut notes);
+        let beat = time_polyline(&input(&HEAD), &c.points, 0, Water::Open, &mut notes).unwrap();
         let beat_h = beat.last().unwrap().time_ms as f64 / 3.6e6;
         let expected = ground_nm / vmg.beat_vmg_kt as f64;
         assert!((beat_h - expected).abs() < 0.03 * expected, "beat {beat_h} h, expected {expected} h");
 
-        let run = time_polyline(&input(&ASTERN), &c.points, 0, c.k, &mut notes);
+        let run = time_polyline(&input(&ASTERN), &c.points, 0, Water::Open, &mut notes).unwrap();
         let run_h = run.last().unwrap().time_ms as f64 / 3.6e6;
         let expected = ground_nm / vmg.run_vmg_kt as f64;
         assert!((run_h - expected).abs() < 0.03 * expected, "run {run_h} h, expected {expected} h");
@@ -992,6 +1777,9 @@ mod tests {
             finish: to_latlon(*pts.last().unwrap()),
             points: pts,
             warnings: Vec::new(),
+            cables: Vec::new(),
+            canals: Vec::new(),
+            lanes: Vec::new(),
         }
     }
 
@@ -1084,8 +1872,7 @@ mod tests {
     }
 
     const NO_BETTER_WAY: &str = "no better way was found across";
-    const OVER_LIMITS: &str = "wind or sea over your limits in confined water";
-    const NO_WIND: &str = "no sailing wind for part of the route";
+    const NO_WIND: &str = "too little wind to sail part of the route";
     const OUTRUNS: &str = "the passage outruns the forecast";
 
     // ---- errors ----
@@ -1379,6 +2166,249 @@ mod tests {
         }
     }
 
+    /// Twenty miles east, 5 kn under engine where there is no wind. Models
+    /// that give the same northerly agree; one that gives a calm arrives
+    /// hours later, and is named; one with gusts over the limit is named
+    /// first, with the limit; one that ends before the passage has no say in
+    /// the arrival, but is heard on the weather until then.
+    #[test]
+    fn a_plan_says_where_the_weather_models_differ() {
+        use crate::nav::ensemble::{answer, Ensemble};
+        let nm = 1852.0 / 56f64.to_radians().cos();
+        let c = open_corridor(56.0, 11.0, [20.0 * nm, 0.0], 200.0);
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let config = RoutingConfig { motor_speed_kt: Some(4.0), max_gust_kt: 30.0, ..Default::default() };
+        let safety = SafetyConfig::default();
+        let steady = |kt: f32, gust: f32, hours: usize| vec![(kt, 0.0, Some(gust)); hours];
+        let checked = |models: &[(&str, Vec<(f32, f32, Option<f32>)>)]| {
+            let e = Ensemble::for_test(&answer(4, 24, models), &[55.0, 57.0], &[10.0, 13.0]).unwrap();
+            let job = WxJob {
+                corridor: &c,
+                depart: Utc.timestamp_millis_opt(0).single().unwrap(),
+                polar: &polar,
+                polar_name: "default",
+                forecast: &e.plan,
+                waves: None,
+                currents: None,
+                config: &config,
+                safety: &safety,
+            };
+            let mut p = plan(&job, "test").unwrap();
+            check_against_models(&job, &mut p, &e.members);
+            p
+        };
+        let (ec, icon, gfs) = ("ecmwf_ifs025", "icon_seamless", "gfs_seamless");
+        let same = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(12.0, 15.0, 1))]);
+        assert_eq!(same.agreement.as_deref(), Some("2 weather models agree within 1 min"), "{:?}", same.warnings);
+        assert_eq!(count(&same.warnings, "model"), 0);
+
+        // 20 NM at 4 kn is 5 h; a beam reach in 12 kn takes about 3.
+        let calm = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(0.0, 0.0, 24))]);
+        assert_eq!(calm.agreement, None);
+        let said = calm.warnings.iter().find(|w| w.starts_with("the weather models disagree")).expect("said");
+        assert!(said.contains("(ECMWF) and") && said.ends_with(&format!("{} (GFS)", local_time(5 * H))), "{said}");
+
+        let gusty = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(12.0, 33.5, 24))]);
+        assert!(gusty.warnings[0].starts_with("1 OF 3 WEATHER MODELS GO OVER YOUR LIMITS — GFS: gusts 34 kn"), "{:?}", gusty.warnings);
+        assert_eq!(gusty.agreement, None);
+
+        let short = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 24)), (gfs, steady(12.0, 33.5, 2))]);
+        let rest = checked(&[(ec, steady(12.0, 15.0, 24)), (icon, steady(12.0, 15.0, 2)), (gfs, steady(12.0, 33.5, 24))]);
+        assert!(rest.warnings[0].starts_with("1 OF 3 WEATHER MODELS"), "{:?}", rest.warnings);
+        assert!(short.warnings[0].starts_with("1 OF 3 WEATHER MODELS GO OVER YOUR LIMITS — GFS: gusts 34 kn"), "{:?}", short.warnings);
+    }
+
+    #[test]
+    fn the_water_notes_never_understate() {
+        // Rounded up: 0.41 m short is half a metre, 0.4 is 0.4.
+        assert_eq!(up_to_dm(0.41), 0.5);
+        assert_eq!(up_to_dm(0.4), 0.4);
+        // Each names what it is about, and only that.
+        let at = (LatLon::new(55.0, 11.0), 0);
+        let shift = |lower_m, higher_m| Shift { lower_m, lowest_at: at, higher_m, highest_at: at };
+        let low = shallow_warning(&shift(0.41, 0.0));
+        assert!(low.contains("may be 0.5 m lower than charted") && !low.contains("bridges 0"), "{low}");
+        let high = shallow_warning(&shift(0.0, 0.72));
+        assert!(high.contains("bridges 0.8 m lower") && !high.contains("than charted"), "{high}");
+        let note = water_note(&shift(0.41, 0.72), true);
+        assert!(note.contains("0.5 m less water") && note.contains("0.8 m less height") && note.contains("first week"), "{note}");
+        assert!(!water_note(&shift(0.41, 0.0), false).contains("height"));
+        // Half a day of sailing at 4 kn for 48 NM, and a day's wait more.
+        let (a, b) = (LatLon::new(55.0, 11.0), LatLon::new(55.8, 11.0));
+        let sailing = hours_for(a, b, 4.0, 0);
+        assert!(sailing >= 12, "{sailing}");
+        assert_eq!(hours_for(a, b, 4.0, 24), sailing + 24);
+    }
+
+    /// A passage over open water in the given hourly winds, `(kn, gust)`
+    /// from north, no two models of which differ.
+    fn passage(nm_east: f64, winds: Vec<(f32, f32)>) -> Passage {
+        use crate::nav::ensemble::{answer, Ensemble};
+        let nm = 1852.0 / 56f64.to_radians().cos();
+        let winds: Vec<_> = winds.into_iter().map(|(kt, gust)| (kt, 0.0, Some(gust))).collect();
+        let text = answer(4, winds.len(), &[("ecmwf_ifs025", winds)]);
+        Passage {
+            corridor: open_corridor(56.0, 11.0, [nm_east * nm, 0.0], 200.0),
+            polar: Polar::parse(DEFAULT_POLAR).unwrap(),
+            forecast: Ensemble::for_test(&text, &[55.0, 57.0], &[10.0, 13.0]).unwrap().plan,
+            members: Vec::new(),
+            waves: None,
+            currents: None,
+            warnings: vec!["said for every departure".into()],
+        }
+    }
+
+    fn asking<'a>(p: &Passage, config: &'a RoutingConfig, safety: &'a SafetyConfig) -> PlanRequest<'a> {
+        PlanRequest {
+            chart_dir: std::path::Path::new(""),
+            start: p.corridor.start,
+            finish: p.corridor.finish,
+            leave: None,
+            hours: 48,
+            cache_dir: std::path::Path::new(""),
+            polar_text: "",
+            polar_name: "default",
+            config,
+            safety,
+            use_waves: false,
+            use_currents: false,
+            name: "test",
+        }
+    }
+
+    fn epoch(h: i64) -> DateTime<Utc> {
+        Utc.timestamp_millis_opt(h * H).single().unwrap()
+    }
+
+    /// Calm for six hours, then a fair 12 kn: 20 NM at 4 kn under engine is
+    /// 5 h, on a beam reach about 3. So leaving at 06:00 is the one to wait
+    /// for, the first of those equally quick. The forecast ends at 24:00,
+    /// and a departure that would arrive after it is not offered.
+    #[test]
+    fn departures_are_compared_and_the_quickest_is_named() {
+        let p = passage(20.0, (0..25).map(|h| if h < 6 { (0.0, 0.0) } else { (12.0, 15.0) }).collect());
+        let config = RoutingConfig { motor_speed_kt: Some(4.0), ..Default::default() };
+        let safety = SafetyConfig::default();
+        let d = departures(&p, &asking(&p, &config, &safety), epoch(0));
+        assert_eq!(d.iter().map(|d| d.at).collect::<Vec<_>>(), [0, 3, 6, 9, 12, 15, 18, 21].map(epoch));
+        let hours = |i: usize| (d[i].plan.as_ref().unwrap().arrival - d[i].at).num_minutes() as f64 / 60.0;
+        assert!((hours(0) - 5.0).abs() < 0.1, "{}", hours(0));
+        assert!(hours(2) < 3.6, "{}", hours(2));
+        let best = best_to_leave(&d).expect("worth waiting for");
+        assert!(best == 2 || (hours(best) < hours(2) && best > 2), "{best}");
+        let (wind, engine) = d[0].wind_and_engine();
+        assert!(engine > 4.5 && wind < 1.0, "{wind} {engine}");
+        assert_eq!(d[2].wind_and_engine().1, 0.0);
+        assert!(d.iter().all(|d| count(&d.plan.as_ref().unwrap().warnings, "said for every departure") == 1));
+        // Asked to leave at 09:00, she is offered that hour first and later
+        // ones after it, none before; an hour gone by means now.
+        let first = |leave: i64, now: i64| {
+            departures(&p, &PlanRequest { leave: Some(epoch(leave)), ..asking(&p, &config, &safety) }, epoch(now))[0].at
+        };
+        assert_eq!(first(9, 0), epoch(9));
+        assert_eq!(first(9, 12), epoch(12));
+        // The same wind all day: nothing to wait for.
+        let p = passage(20.0, vec![(12.0, 15.0); 25]);
+        assert_eq!(best_to_leave(&departures(&p, &asking(&p, &config, &safety), epoch(0))), None);
+    }
+
+    /// Gusts over the limit until 08:00: now, 03:00 and 06:00 are refused,
+    /// each with its reason, and 09:00 is not.
+    #[test]
+    fn a_departure_over_the_limits_says_so_and_a_later_one_is_offered() {
+        let p = passage(20.0, (0..40).map(|h| (12.0, if h <= 8 { 33.5 } else { 15.0 })).collect());
+        let config = RoutingConfig { max_gust_kt: 30.0, ..Default::default() };
+        let safety = SafetyConfig::default();
+        let d = departures(&p, &asking(&p, &config, &safety), epoch(0));
+        assert_eq!(d.iter().map(|d| d.plan.is_ok()).collect::<Vec<_>>()[..4], [false, false, false, true]);
+        for d in &d[..3] {
+            assert!(d.plan.as_ref().err().unwrap().contains("gusts 34 kn"));
+        }
+        let at_three = PlanRequest { leave: Some(epoch(3)), ..asking(&p, &config, &safety) };
+        let refused = departures(&p, &at_three, epoch(0)).remove(0).plan.err().unwrap();
+        assert!(refused.starts_with("gusts 34 kn"), "{refused}");
+        assert_eq!(best_to_leave(&d), None, "the first that can be sailed is not worth waiting past");
+    }
+
+    /// Under way, 20 NM to go. The straight way there is as good as any:
+    /// kept. A dog-leg ten miles south costs hours: the straight one is
+    /// offered. Gusts over the limit on every way there: no way.
+    #[test]
+    fn a_followed_route_is_kept_unless_there_is_much_to_gain() {
+        let config = RoutingConfig { max_gust_kt: 30.0, ..Default::default() };
+        let safety = SafetyConfig::default();
+        let p = passage(20.0, vec![(12.0, 15.0); 25]);
+        let ask = asking(&p, &config, &safety);
+        let straight = vec![(ask.finish, false)];
+        let Replanned::Keep(at) = compare(&p, &ask, &straight, epoch(0)).unwrap() else { panic!("not kept") };
+        assert!((2.0..4.0).contains(&((at - epoch(0)).num_minutes() as f64 / 60.0)));
+        let round = vec![(LatLon::new(56.0 - 10.0 / 60.0, 11.3), false), (ask.finish, false)];
+        let Replanned::Better(new, why) = compare(&p, &ask, &round, epoch(0)).unwrap() else { panic!("no better way") };
+        assert!(why.contains("min sooner") && new.arrival <= at + chrono::Duration::minutes(2), "{why}");
+        let p = passage(20.0, vec![(12.0, 33.5); 25]);
+        let Replanned::NoWay(why) = compare(&p, &ask, &straight, epoch(0)).unwrap() else { panic!("a way through") };
+        assert!(why.contains("gusts 34 kn"), "{why}");
+    }
+
+    /// Three hours after it was made or last looked at, and only a route
+    /// that came from a forecast.
+    #[test]
+    fn a_followed_route_is_looked_at_every_three_hours() {
+        let p = passage(20.0, vec![(12.0, 15.0); 25]);
+        let (config, safety) = (RoutingConfig::default(), SafetyConfig::default());
+        let mut route = p.plan(&asking(&p, &config, &safety), epoch(0)).unwrap().route;
+        route.generated.as_mut().unwrap().generated_at = epoch(0);
+        assert!(!replan_due(&route, None, epoch(2)));
+        assert!(replan_due(&route, None, epoch(3)));
+        assert!(!replan_due(&route, Some(epoch(2)), epoch(4)));
+        assert!(replan_due(&route, Some(epoch(2)), epoch(5)));
+        // Planned at midnight to leave at 08:00: not before that.
+        let mut later = p.plan(&asking(&p, &config, &safety), epoch(8)).unwrap().route;
+        later.generated.as_mut().unwrap().generated_at = epoch(0);
+        assert!(!replan_due(&later, None, epoch(7)));
+        assert!(replan_due(&later, None, epoch(9)));
+        route.generated = None;
+        assert!(!replan_due(&route, None, epoch(99)));
+    }
+
+    /// Twenty miles east on a beam reach, with a canal from mile 8 to mile
+    /// 14: six miles at 5 kn, so 1 h 12 min, under engine; sails before it
+    /// and after it.
+    #[test]
+    fn a_canal_is_motored_and_the_water_either_side_sailed() {
+        let nm = 1852.0 / 56f64.to_radians().cos();
+        let mut c = open_corridor(56.0, 11.0, [20.0 * nm, 0.0], 200.0);
+        let config = RoutingConfig { motor_speed_kt: Some(5.0), ..Default::default() };
+        let safety = SafetyConfig::default();
+        let wind = steady_forecast(0.0, 12.0, 48 * H);
+        let motored = |p: &WxPlanned| {
+            let mut t = p.route.legs[0].plan.as_ref().unwrap().eta;
+            let mut runs: Vec<(bool, f64)> = Vec::new();
+            for (i, l) in p.route.legs.iter().enumerate() {
+                let plan = l.plan.as_ref().unwrap();
+                let on = plan.point_of_sail == PointOfSail::Motor;
+                let h = if i == 0 { 0.0 } else { (plan.eta - t).num_seconds() as f64 / 3600.0 };
+                t = plan.eta;
+                match runs.last_mut() {
+                    Some(r) if r.0 == on => r.1 += h,
+                    _ => runs.push((on, h)),
+                }
+            }
+            runs
+        };
+        let open = plan_with(&c, &config, &safety, &wind);
+        assert!(motored(&open).iter().all(|r| !r.0));
+
+        let [x, y] = c.points[0];
+        let q = [[8.0, -1.0], [14.0, -1.0], [14.0, 1.0], [8.0, 1.0]].map(|p: [f64; 2]| [x + p[0] * nm, y + p[1] * nm]);
+        c.canals = vec![[q[0], q[1], q[2]], [q[0], q[2], q[3]]];
+        let through = plan_with(&c, &config, &safety, &wind);
+        let runs = motored(&through);
+        assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), [false, true, false], "{runs:?}");
+        assert!((runs[1].1 - 1.2).abs() < 0.03, "{runs:?}");
+        assert_eq!(count(&through.warnings, CANAL_NOTE), 1, "{:?}", through.warnings);
+    }
+
     /// The forecast warning is for a passage that sails past the last
     /// field. Arriving at the moment of the last field sails nothing on a
     /// frozen forecast; arriving after it does.
@@ -1566,11 +2596,11 @@ mod tests {
     // ---- time_polyline(): confined water, timed through the polar ----
 
     /// A point `nm` miles of ground from 56°N 11°E along `bearing_deg`, in
-    /// the plane, by the scale at the start — the scale the timing uses.
+    /// the plane, by the scale half way.
     fn sail_from(a: [f64; 2], bearing_deg: f64, nm: f64) -> [f64; 2] {
-        let lat = Projection::to_wgs84(a[0], a[1]).0;
-        let d = nm * crate::geo::METRES_PER_NM / lat.to_radians().cos();
         let r = bearing_deg.to_radians();
+        let lat = Projection::to_wgs84(a[0], a[1]).0 + nm * r.cos() / 120.0;
+        let d = nm * crate::geo::METRES_PER_NM / lat.to_radians().cos();
         [a[0] + d * r.sin(), a[1] + d * r.cos()]
     }
 
@@ -1605,50 +2635,168 @@ mod tests {
     /// Hours to sail `pts` from time 0, and what the timing said.
     fn hours_and_notes(input: &IsochroneInput<'_>, pts: &[[f64; 2]]) -> (f64, Vec<String>, Vec<isochrone::PlannedPoint>) {
         let mut notes = Vec::new();
-        let out = time_polyline(input, pts, 0, 1.0, &mut notes);
+        let out = time_polyline(input, pts, 0, Water::Open, &mut notes).unwrap();
         assert_eq!(out.len(), pts.len() - 1, "one point per vertex after the first");
         (out.last().unwrap().time_ms as f64 / 3.6e6, notes, out)
     }
 
-    /// A wind over the limit in confined water is sailed, not refused — the
-    /// corridor is the only way through — at the polar's speed (clamped at
-    /// its top band: 7.3 kn on the beam), and the route says so, once.
-    #[test]
-    fn wind_over_the_limit_in_confined_water_is_sailed_and_reported_once() {
-        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
-        let config = RoutingConfig::default();
-        let gale = ConstantWind { from_deg: 0.0, tws_kt: 40.0 };
-        let a = here();
-        // Two legs, 3 NM east then 3 NM more: several chunks over the limit.
-        let pts = [a, sail_from(a, 90.0, 3.0), sail_from(sail_from(a, 90.0, 3.0), 90.0, 3.0)];
-        let (h, notes, _) = hours_and_notes(&timing_input(&polar, &gale, None, &config), &pts);
-        assert_eq!(count(&notes, OVER_LIMITS), 1, "{notes:?}");
-        assert_eq!(count(&notes, NO_WIND), 0, "{notes:?}");
-        let v = polar.speed_kt(90.0, 40.0).unwrap();
-        assert!((v - 7.3).abs() < 1e-5, "{v}");
-        assert!((h - 6.0 / v).abs() < 0.002 * h, "{h} h, expected {} h", 6.0 / v);
+    /// What breaks a limit on the way along `pts`, if anything does.
+    fn broken_on(input: &IsochroneInput<'_>, pts: &[[f64; 2]], narrow: bool) -> Option<isochrone::LimitBroken> {
+        match time_polyline(input, pts, 0, if narrow { Water::Narrow } else { Water::Open }, &mut Vec::new()) {
+            Ok(_) => None,
+            Err(WxError::OverLimit { broken, .. }) => Some(broken),
+            Err(e) => panic!("{e}"),
+        }
     }
 
-    /// The limits are "over": wind at exactly the limit, or a sea at exactly
-    /// it, is within them — as the engine's own §7.5 wall has it. A sea over
-    /// the limit is reported in light wind too; a calm sea never is.
+    /// Weather over a limit is refused in narrow and in open water alike, and
+    /// "over" means over: wind, gust or sea at exactly the limit passes.
     #[test]
-    fn the_limits_are_what_is_over_them() {
+    fn weather_over_a_limit_is_refused_and_named() {
+        use isochrone::LimitBroken::{Gust, Waves, Wind};
+        struct Gusty(f64, f64);
+        impl isochrone::WindField for Gusty {
+            fn wind(&self, _: [f64; 2], _: i64) -> (crate::nav::angles::Bam, f64) {
+                (0, self.0)
+            }
+            fn gust(&self, _: [f64; 2], _: i64) -> Option<f64> {
+                Some(self.1)
+            }
+        }
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let config = RoutingConfig { max_tws_kt: 25.0, max_gust_kt: 35.0, max_wave_m: 2.5, ..Default::default() };
+        let pts = [here(), sail_from(here(), 90.0, 3.0)];
+        for narrow in [true, false] {
+            let go = |kt: f64, gust: f64, hs: f64| {
+                let (wind, sea) = (Gusty(kt, gust), ConstantWaves { hs_m: hs });
+                broken_on(&timing_input(&polar, &wind, Some(&sea), &config), &pts, narrow)
+            };
+            assert_eq!(go(25.0, 35.0, 2.5), None);
+            assert_eq!(go(26.0, 26.0, 1.0), Some(Wind { kt: 26.0, max: 25.0 }));
+            assert_eq!(go(20.0, 36.0, 1.0), Some(Gust { kt: 36.0, max: 35.0 }));
+            assert_eq!(go(12.0, 15.0, 2.6), Some(Waves { m: 2.6, max: 2.5 }));
+        }
+    }
+
+    /// 25 kn of wind over 2 kn of current running up into it is 50, and the
+    /// normal limit 40: refused under engine and under sail alike, with the
+    /// current named. The same wind with the current is sailed.
+    #[test]
+    fn wind_against_current_is_refused_in_every_water() {
         let polar = Polar::parse(DEFAULT_POLAR).unwrap();
         let config = RoutingConfig::default();
-        let a = here();
-        let pts = [a, sail_from(a, 90.0, 1.5)];
-        let at_limit = ConstantWind { from_deg: 0.0, tws_kt: config.max_tws_kt };
-        let (_, notes, _) = hours_and_notes(&timing_input(&polar, &at_limit, None, &config), &pts);
-        assert_eq!(count(&notes, OVER_LIMITS), 0, "{notes:?}");
-
-        let breeze = ConstantWind { from_deg: 0.0, tws_kt: 12.0 };
-        for (hs, warned) in [(config.max_wave_m, 0), (1.0, 0), (0.0, 0), (5.0, 1)] {
-            let sea = ConstantWaves { hs_m: hs };
-            let (_, notes, _) = hours_and_notes(&timing_input(&polar, &breeze, Some(&sea), &config), &pts);
-            assert_eq!(count(&notes, OVER_LIMITS), warned, "Hs {hs}: {notes:?}");
-            assert_eq!(count(&notes, NO_WIND), 0, "Hs {hs}: {notes:?}");
+        let wind = ConstantWind { from_deg: 0.0, tws_kt: 25.0 };
+        let pts = [here(), sail_from(here(), 90.0, 3.0)];
+        for narrow in [true, false] {
+            let go = |set_deg| {
+                let current = isochrone::ConstantCurrent { set_deg, drift_kt: 2.0 };
+                let input = IsochroneInput { current: Some(&current), ..timing_input(&polar, &wind, None, &config) };
+                broken_on(&input, &pts, narrow)
+            };
+            assert!(matches!(go(0.0), Some(isochrone::LimitBroken::Opposed { .. })), "{:?}", go(0.0));
+            assert_eq!(go(180.0), None);
         }
+    }
+
+    /// A gale waiting only at the far end is met there, not on the way.
+    #[test]
+    fn a_gale_at_the_destination_is_refused() {
+        struct East(f64);
+        impl isochrone::WindField for East {
+            fn wind(&self, p: [f64; 2], _: i64) -> (crate::nav::angles::Bam, f64) {
+                (0, if p[0] > self.0 { 45.0 } else { 12.0 })
+            }
+        }
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let config = RoutingConfig::default();
+        let b = sail_from(here(), 90.0, 3.0);
+        let wind = East(b[0] - 10.0);
+        assert!(broken_on(&timing_input(&polar, &wind, None, &config), &[here(), b], true).is_some());
+    }
+
+    /// South of the line and west of Greenwich is the same sea: a passage
+    /// mirrored in the equator, with the wind mirrored too, takes as long.
+    #[test]
+    fn a_passage_is_the_same_length_in_either_hemisphere() {
+        let hours = |lat: f64, lon: f64, north: f64, wind_from: f64| {
+            let c = open_corridor(lat, lon, [40_000.0, north], 100.0);
+            let ms = 12.0 * 1852.0 / 3600.0;
+            let to = (wind_from + 180.0).to_radians();
+            let (u, v) = ((ms * to.sin()) as f32, (ms * to.cos()) as f32);
+            let forecast = GribForecast::synthetic(
+                vec![0, 48 * H],
+                vec![lat + 5.0, lat - 5.0],
+                vec![lon - 5.0, lon + 5.0],
+                vec![vec![u; 4], vec![u; 4]],
+                vec![vec![v; 4], vec![v; 4]],
+            );
+            let p = plan_with(&c, &RoutingConfig::default(), &SafetyConfig::default(), &forecast);
+            *etas_ms(&p).last().unwrap() as f64 / H as f64
+        };
+        for from in [60.0, 150.0] {
+            let north = hours(33.0, 11.0, 30_000.0, from);
+            let south = hours(-33.0, -71.0, -30_000.0, 180.0 - from);
+            assert!((north - south).abs() < 0.02 * north, "{north} h north, {south} h south");
+        }
+    }
+
+    /// The bug this guards against: open water closed to the isochrones by a
+    /// gale fell back to the charted route, straight through it. The whole
+    /// plan is refused, and says why, where and what to do.
+    #[test]
+    fn no_plan_goes_through_a_gale() {
+        let c = open_corridor(56.0, 11.0, [100_000.0, 0.0], 100.0);
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let (config, safety) = (RoutingConfig::default(), SafetyConfig::default());
+        let go = |kt: f64| {
+            let forecast = steady_forecast(0.0, kt, 48 * H);
+            plan(
+                &WxJob {
+                    corridor: &c,
+                    depart: Utc.timestamp_millis_opt(0).single().unwrap(),
+                    polar: &polar,
+                    polar_name: "default",
+                    forecast: &forecast,
+                    waves: None,
+                    currents: None,
+                    config: &config,
+                    safety: &safety,
+                },
+                "test",
+            )
+            .map(|p| p.route.legs.len())
+            .map_err(|e| e.to_string())
+        };
+        assert!(go(20.0).is_ok());
+        let said = go(45.0).unwrap_err();
+        assert!(said.contains("your limit is 25") && said.contains("Leave later"), "{said}");
+    }
+
+    /// Dead to windward for 3 NM. In open water that is a beat; in narrow
+    /// water it is motored at the boat's own speed, or 4 kn if none is given,
+    /// and said once. A beam reach through the same water is still sailed.
+    #[test]
+    fn narrow_water_is_motored_where_she_would_have_to_tack() {
+        let polar = Polar::parse(DEFAULT_POLAR).unwrap();
+        let (a, wind) = (here(), ConstantWind { from_deg: 90.0, tws_kt: 12.0 });
+        let time = |bearing: f64, motor: Option<f64>, narrow: bool| {
+            let config = RoutingConfig { motor_speed_kt: motor, ..Default::default() };
+            let mid = sail_from(a, bearing, 3.0);
+            let pts = [a, mid, sail_from(mid, bearing, 3.0)];
+            let mut notes = Vec::new();
+            let out = time_polyline(&timing_input(&polar, &wind, None, &config), &pts, 0, if narrow { Water::Narrow } else { Water::Open }, &mut notes).unwrap();
+            let all = out.iter().all(|p| p.motoring);
+            (out[1].time_ms as f64 / 3.6e6, all, count(&notes, NARROW_NOTE))
+        };
+        for (motor, kt) in [(None, 4.0), (Some(6.0), 6.0)] {
+            let (h, motored, notes) = time(90.0, motor, true);
+            assert!((h - 6.0 / kt).abs() < 0.01 * h, "{h} h at {kt} kn");
+            assert_eq!((motored, notes), (true, 1));
+        }
+        let (h, motored, notes) = time(90.0, None, false);
+        assert!(h > 1.5 && !motored && notes == 0, "a beat: {h} h");
+        let (_, motored, notes) = time(0.0, None, true);
+        assert_eq!((motored, notes), (false, 0), "a reach is sailed");
     }
 
     /// §5's heuristic: a sea of Hs costs speed by 1/(1 + c·Hs²) — at the
@@ -1681,7 +2829,7 @@ mod tests {
         let plain = RoutingConfig::default();
         let (flat, _, _) = hours_and_notes(&timing_input(&polar, &wind, None, &plain), &pts);
         for (hs, coef) in [(0.0, f64::INFINITY), (f64::INFINITY, 0.0), (3.0, 0.0), (0.0, 0.03)] {
-            let config = RoutingConfig { wave_penalty_coef: coef, ..RoutingConfig::default() };
+            let config = RoutingConfig { wave_penalty_coef: coef, max_wave_m: f64::INFINITY, ..RoutingConfig::default() };
             let sea = ConstantWaves { hs_m: hs };
             let (h, notes, _) = hours_and_notes(&timing_input(&polar, &wind, Some(&sea), &config), &pts);
             assert_eq!(count(&notes, NO_WIND), 0, "Hs {hs}, c {coef}: {notes:?}");
@@ -1748,7 +2896,7 @@ mod tests {
         let gybe = RoutingConfig { gybe_penalty_day_s: 300, ..free.clone() };
         let end = |config: &RoutingConfig| {
             let mut notes = Vec::new();
-            time_polyline(&timing_input(&polar, &wind, None, config), &pts, 0, 1.0, &mut notes)
+            time_polyline(&timing_input(&polar, &wind, None, config), &pts, 0, Water::Open, &mut notes).unwrap()
                 .last()
                 .unwrap()
                 .time_ms
@@ -1771,7 +2919,7 @@ mod tests {
         let tack = RoutingConfig { tack_penalty_day_s: 200, ..free.clone() };
         let end = |config: &RoutingConfig| {
             let mut notes = Vec::new();
-            time_polyline(&timing_input(&polar, &wind, None, config), &pts, 0, 1.0, &mut notes)
+            time_polyline(&timing_input(&polar, &wind, None, config), &pts, 0, Water::Open, &mut notes).unwrap()
                 .last()
                 .unwrap()
                 .time_ms
@@ -1870,7 +3018,7 @@ mod tests {
             let a = here();
             let b = [a[0] + dx, a[1] + dy];
             let mut notes = Vec::new();
-            let out = time_polyline(&timing_input(&polar, &calm, None, &config), &[a, b], depart_ms, 1.0, &mut notes);
+            let out = time_polyline(&timing_input(&polar, &calm, None, &config), &[a, b], depart_ms, Water::Open, &mut notes).unwrap();
             let s = (out[0].time_ms - depart_ms) as f64 / 1000.0;
             let ground = crate::geo::distance_m(to_latlon(a), to_latlon(b));
             let expected = ground / (4.0 * crate::geo::METRES_PER_NM / 3600.0);

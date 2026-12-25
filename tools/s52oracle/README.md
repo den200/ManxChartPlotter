@@ -119,10 +119,17 @@ so they stay visible without burying real bugs.
 
 - **Light description and sector arc** — Manx builds both in
   `tiles/builder.rs` (`litdsn01`, `light_sector_info`) rather than returning
-  `TX(...)`/`CA(...)` from the CS procedure, so its IR carries the bare symbol.
+  `TX(...)`/`CA(...)` from the CS procedure. The dump carries both beside the
+  instructions (`light_text`, `light_arc`) and the differ compares them. A
+  sector under one degree is the one difference: an all-round light in
+  OpenCPN, a sector in Manx, since narrow leading sectors are real. (Manx
+  also draws the sector legs shorter, which is not compared.)
 - **Soundings drawn as text** — OpenCPN composes a depth from per-digit symbols
   (`SY(SOUNDG21);SY(SOUNDG12)`); Manx draws it as one text instruction,
-  consistently, everywhere soundings appear.
+  consistently, everywhere soundings appear. The dump names the digits Manx
+  chose (`sounding`) and the differ compares them. Whole numbers from 10 to 30
+  stand half a digit further left in OpenCPN, which adds 0.01 to every depth
+  against rounding and so sees a fraction.
 - **DEPARE01 depth shade where DRVAL2 is absent** — *this one is an OpenCPN
   defect, not a Manx choice.* `s52cnsy.cpp:621-631` declares `double drval1,
   drval2;` and only assigns `drval2` from the attribute, with the intended

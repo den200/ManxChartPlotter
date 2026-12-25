@@ -595,16 +595,6 @@ impl Feature {
         }
     }
 
-    /// Get SCAMAX (scale maximum) - the largest scale at which feature should display.
-    /// Returns None if attribute not present (no upper limit).
-    pub fn scamax(&self) -> Option<f64> {
-        match self.attributes.get("SCAMAX") {
-            Some(AttributeValue::Integer(v)) => Some(*v as f64),
-            Some(AttributeValue::Float(v)) => Some(*v),
-            _ => None,
-        }
-    }
-
     /// Check if this is land
     pub fn is_land(&self) -> bool {
         self.object_class == ObjectClass::LandArea

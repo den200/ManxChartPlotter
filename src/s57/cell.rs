@@ -18,6 +18,9 @@ use super::iso8211::{Field, Module, Value};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CellError {
+    /// S-57 Appendix B.1: an update with edition number 0 cancels its cell.
+    #[error("the chart has been withdrawn by its producer")]
+    Cancelled,
     #[error(transparent)]
     Iso(#[from] super::iso8211::Iso8211Error),
     #[error("S-57: {0}")]
@@ -273,6 +276,22 @@ impl Decoder<'_> {
             .collect())
     }
 
+    /// A record's coordinates, which a producer may spread over several
+    /// fields, and whether they are soundings. `None` when it has none.
+    fn all_coords(&self, rec: &super::iso8211::Record) -> Result<Option<(Vec<[i32; 3]>, bool)>> {
+        for (tag, three_d) in [("SG2D", false), ("SG3D", true)] {
+            let mut fields = rec.fields_named(tag).peekable();
+            if fields.peek().is_some() {
+                let mut all = Vec::new();
+                for f in fields {
+                    all.extend(self.coords(f, three_d)?);
+                }
+                return Ok(Some((all, three_d)));
+            }
+        }
+        Ok(None)
+    }
+
     fn coords(&self, f: &Field, three_d: bool) -> Result<Vec<[i32; 3]>> {
         Ok(self
             .m
@@ -291,6 +310,43 @@ fn ruin(row: &HashMap<String, Value>) -> i64 {
     int(row, "RUIN").max(1)
 }
 
+/// The update files beside a base cell (`.001`, `.002`, …), in order.
+///
+/// They need not start at 001: a base re-issued with updates 1 to 5 already
+/// in it is followed by `.006`. An exchange set may give each its own
+/// numbered folder, `CELL/<edition>/0/CELL.000`, `…/1/CELL.001`; OpenCPN
+/// looks for those too.
+pub fn update_files(base: &std::path::Path) -> Vec<(u32, std::path::PathBuf)> {
+    let dir = match base.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => std::path::Path::new("."),
+    };
+    let numbered = |p: &std::path::Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let listed = |dir: &std::path::Path| {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path())
+    };
+    let mut dirs = vec![dir.to_path_buf()];
+    if let Some(edition) = dir.parent().filter(|_| numbered(dir)) {
+        dirs.extend(listed(edition).filter(|p| p != dir && numbered(p) && p.is_dir()));
+    }
+    let mut found: Vec<_> = dirs
+        .iter()
+        .flat_map(|d| listed(d))
+        .filter(|p| p.file_stem() == base.file_stem())
+        .filter_map(|p| {
+            let ext = p.extension()?.to_str()?;
+            let n = ext.bytes().all(|b| b.is_ascii_digit()).then(|| ext.parse().ok())??;
+            (ext.len() == 3 && n > 0).then_some((n, p))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
 impl Cell {
     /// Read a base cell (`.000`) and apply the update files beside it.
     pub fn open(path: &std::path::Path) -> Result<Self> {
@@ -301,13 +357,17 @@ impl Cell {
             })
         };
         let mut cell = Self::parse_base(&read(path)?)?;
-        for n in 1..=999u32 {
-            let upd = path.with_extension(format!("{n:03}"));
-            if !upd.exists() {
-                break;
+        for (n, upd) in update_files(path) {
+            if n > cell.dataset.update + 1 {
+                // OpenCPN carries on past a missing update too.
+                log::warn!(
+                    "S-57 {}: update(s) {:03} to {:03} are missing; the chart may not be complete",
+                    path.display(),
+                    cell.dataset.update + 1,
+                    n - 1
+                );
             }
-            let bytes = read(&upd)?;
-            cell.apply_update(&bytes)?;
+            cell.apply_update(&read(&upd)?)?;
         }
         Ok(cell)
     }
@@ -331,6 +391,9 @@ impl Cell {
             let updn = row.get("UPDN").and_then(Value::as_int).unwrap_or(0) as u32;
             if (edtn != 0 && edtn != self.dataset.edition) || updn <= self.dataset.update {
                 return Ok(());
+            }
+            if edtn == 0 && row.contains_key("EDTN") {
+                return Err(CellError::Cancelled);
             }
         }
         self.read_records(&m, true)?;
@@ -387,8 +450,11 @@ impl Cell {
                         if let Some(a) = rec.field("ATTV") {
                             merge_attrs(&mut v.attrs, d.attrs(a, false)?);
                         }
-                        if let Some(p) = rec.field("VRPT") {
-                            let items = d.vector_ptrs(p)?;
+                        if rec.field("VRPT").is_some() {
+                            let mut items = Vec::new();
+                            for p in rec.fields_named("VRPT") {
+                                items.extend(d.vector_ptrs(p)?);
+                            }
                             match rec.field("VRPC") {
                                 Some(c) => {
                                     let r = d.row(c)?;
@@ -397,10 +463,9 @@ impl Cell {
                                 None => v.ptrs = items,
                             }
                         }
-                        let (coords, three_d) = match (rec.field("SG2D"), rec.field("SG3D")) {
-                            (Some(c), _) => (Some(d.coords(c, false)?), false),
-                            (_, Some(c)) => (Some(d.coords(c, true)?), true),
-                            _ => (None, v.three_d),
+                        let (coords, three_d) = match d.all_coords(rec)? {
+                            Some((c, three_d)) => (Some(c), three_d),
+                            None => (None, v.three_d),
                         };
                         match (rec.field("SGCC"), coords) {
                             (Some(c), items) => {
@@ -421,11 +486,9 @@ impl Cell {
                             rver: int(&row, "RVER") as u32,
                             ..Default::default()
                         };
-                        if let Some(c) = rec.field("SG2D") {
-                            v.coords = d.coords(c, false)?;
-                        } else if let Some(c) = rec.field("SG3D") {
-                            v.coords = d.coords(c, true)?;
-                            v.three_d = true;
+                        if let Some((coords, three_d)) = d.all_coords(rec)? {
+                            v.coords = coords;
+                            v.three_d = three_d;
                         }
                         for p in rec.fields_named("VRPT") {
                             v.ptrs.extend(d.vector_ptrs(p)?);
@@ -460,8 +523,11 @@ impl Cell {
                         if let Some(a) = rec.field("NATF") {
                             merge_attrs(&mut fe.natf, d.attrs(a, true)?);
                         }
-                        if let Some(p) = rec.field("FSPT") {
-                            let items = d.spatial_ptrs(p)?;
+                        if rec.field("FSPT").is_some() {
+                            let mut items = Vec::new();
+                            for p in rec.fields_named("FSPT") {
+                                items.extend(d.spatial_ptrs(p)?);
+                            }
                             match rec.field("FSPC") {
                                 Some(c) => {
                                     let r = d.row(c)?;
@@ -474,8 +540,11 @@ impl Cell {
                             let r = d.row(c)?;
                             edit_list(&mut fe.fspt, int(&r, "FSUI"), int(&r, "FSIX"), int(&r, "NSPT"), &[]);
                         }
-                        if let Some(p) = rec.field("FFPT") {
-                            let items = d.feature_ptrs(p)?;
+                        if rec.field("FFPT").is_some() {
+                            let mut items = Vec::new();
+                            for p in rec.fields_named("FFPT") {
+                                items.extend(d.feature_ptrs(p)?);
+                            }
                             match rec.field("FFPC") {
                                 Some(c) => {
                                     let r = d.row(c)?;
@@ -564,6 +633,45 @@ mod tests {
         assert!((-72.0..-69.0).contains(&lon) && (40.0..43.5).contains(&lat), "{lon},{lat}");
     }
 
+    /// Coordinates spread over two fields read as they do in one.
+    #[test]
+    fn coordinates_in_several_fields_are_all_read() {
+        let whole = Module::parse(&fixture("000")).unwrap();
+        let mut split = Module::parse(&fixture("000")).unwrap();
+        let mut cut = 0;
+        for rec in &mut split.records {
+            for (tag, row) in [("SG2D", 8), ("SG3D", 12)] {
+                let Some(i) = rec.fields.iter().position(|f| f.tag == tag && f.data.len() > row) else { continue };
+                let rest = rec.fields[i].data.split_off(row);
+                rec.fields.insert(i + 1, Field { tag: tag.into(), data: rest });
+                cut += 1;
+            }
+        }
+        assert!(cut > 0, "nothing to split");
+        let read = |m: &Module| {
+            let mut cell = Cell::default();
+            cell.read_records(m, false).unwrap();
+            let mut all: Vec<_> = cell.vectors.values().map(|v| (v.name, v.coords.clone())).collect();
+            all.sort();
+            all
+        };
+        assert!(read(&whole) == read(&split));
+    }
+
+    /// The layout with a folder for the base and one for each update.
+    #[test]
+    fn updates_in_their_own_numbered_folders_are_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let edition = dir.path().join("ENC_ROOT/US/US4MA1BD/30");
+        for n in ["000", "001", "002", "003"] {
+            let own = edition.join(n.trim_start_matches("00"));
+            std::fs::create_dir_all(&own).unwrap();
+            std::fs::write(own.join(format!("US4MA1BD.{n}")), fixture(n)).unwrap();
+        }
+        let cell = Cell::open(&edition.join("0/US4MA1BD.000")).unwrap();
+        assert_eq!(cell.dataset.update, 3);
+    }
+
     #[test]
     fn updates_apply_in_sequence() {
         let path = std::path::PathBuf::from(format!(
@@ -579,6 +687,44 @@ mod tests {
                 assert!(cell.vectors.contains_key(&p.name), "dangling {:?} after updates", p.name);
             }
         }
+    }
+
+    /// An update for another edition, or one the cell already holds, changes
+    /// nothing (S-57 Appendix B.1, 5.7: updates apply to one edition, in
+    /// order).
+    #[test]
+    fn an_update_that_is_not_the_next_one_is_left_out() {
+        let mut cell = Cell::parse_base(&fixture("000")).unwrap();
+        let mut other = fixture("001");
+        let edition = format!("US4MA1BD.001\x1f{}\x1f", cell.dataset.edition).into_bytes();
+        let at = other.windows(edition.len()).position(|w| w == edition).expect("name and edition") + 13;
+        other[at] += 1;
+        cell.apply_update(&other).unwrap();
+        assert_eq!((cell.updates_applied, cell.dataset.update), (0, 0));
+
+        for n in ["001", "002"] {
+            cell.apply_update(&fixture(n)).unwrap();
+        }
+        let before: Vec<_> = cell.live_features().map(|f| f.rcid).collect();
+        for n in ["001", "002"] {
+            cell.apply_update(&fixture(n)).unwrap();
+        }
+        assert_eq!((cell.updates_applied, cell.dataset.update), (2, 2));
+        assert_eq!(cell.live_features().map(|f| f.rcid).collect::<Vec<_>>(), before);
+    }
+
+    /// S-57 Appendix B.1, "Dataset cancellation": an update whose EDTN is 0
+    /// withdraws the cell, which must not go on being shown as current.
+    #[test]
+    fn an_update_to_edition_zero_withdraws_the_cell() {
+        let mut update = fixture("001");
+        let name = b"US4MA1BD.001\x1f";
+        let at = update.windows(name.len()).position(|w| w == name).unwrap() + name.len();
+        for b in update[at..].iter_mut().take_while(|b| **b != 0x1f) {
+            *b = b'0';
+        }
+        let mut cell = Cell::parse_base(&fixture("000")).unwrap();
+        assert!(matches!(cell.apply_update(&update), Err(CellError::Cancelled)));
     }
 
     /// A cell cut short anywhere — a download that stopped, a card pulled

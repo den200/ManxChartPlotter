@@ -9,7 +9,7 @@ use crate::senc::{Feature, s57_code_to_acronym};
 
 use super::cs::{execute_cs, CsContext};
 use super::instruction::RenderInstruction;
-use super::lookup::{DisplayCategory, DisplayPriority, GeometryType, LookupEntry, LookupTables, TableName};
+use super::lookup::{DisplayCategory, GeometryType, LookupEntry, LookupTables, TableName};
 use super::parser::parse_chartsymbols;
 use super::settings::MarinerSettings;
 
@@ -44,6 +44,7 @@ fn settings_hash(settings: &MarinerSettings) -> u64 {
     settings.show_standard.hash(&mut hasher);
     settings.show_other.hash(&mut hasher);
     settings.show_text.hash(&mut hasher);
+    settings.show_buoy_names.hash(&mut hasher);
     settings.show_soundings.hash(&mut hasher);
     settings.safety_depth.to_bits().hash(&mut hasher);
     settings.safety_contour.to_bits().hash(&mut hasher);
@@ -157,7 +158,7 @@ impl S52Engine {
             .iter()
             .filter(|f| f.type_code == 43)
             .filter_map(|f| f.valdco());
-        super::cs::select_safety_contour(depths, self.settings.safety_contour as f64)
+        super::cs::select_safety_contour(depths, crate::s52::settings::metres(self.settings.safety_contour))
     }
 
     fn bypass_display_category_filter(&self, type_code: u16) -> bool {
@@ -310,18 +311,11 @@ impl S52Engine {
         let category_hidden = !self.settings.should_show(entry.display_category)
             && !self.bypass_display_category_filter(feature.type_code)
             && !self.is_promoted_safety_contour(feature, ctx.safety_contour);
-        // UDWHAZ03 promotes an isolated danger to DISPLAYBASE
-        // (s52cnsy.cpp sets `m_DisplayCat = DISPLAYBASE`), but whether it is
-        // one is only known once its CS has run. Rocks, wrecks and
-        // obstructions are category OTHER, so testing the category first
-        // hid the ISODGR51 danger symbol under the Standard display.
-        const OBSTRN: u16 = 86;
-        const UWTROC: u16 = 153;
-        const WRECKS: u16 = 159;
-        let may_be_isolated_danger = geom_type == GeometryType::Point
-            && matches!(feature.type_code, OBSTRN | UWTROC | WRECKS)
-            && !ctx.is_empty();
-        if category_hidden && !may_be_isolated_danger {
+        // UDWHAZ03 promotes a danger to DISPLAYBASE (s52cnsy.cpp sets
+        // `m_DisplayCat = DISPLAYBASE`). Rocks, wrecks and obstructions are
+        // category OTHER, so the category alone would hide them.
+        let promoted = category_hidden && super::cs::is_danger(&entry.instruction, feature, &self.settings, ctx);
+        if category_hidden && !promoted {
             return None;
         }
 
@@ -361,17 +355,7 @@ impl S52Engine {
             }
         }
 
-        let mut category = entry.display_category;
-        if category_hidden {
-            let isolated = expanded.iter().any(
-                |i| matches!(i, RenderInstruction::Symbol { name, .. } if name == "ISODGR51"),
-            );
-            if !isolated {
-                self.resolve_cache.lock().unwrap().insert(resolve_key, None);
-                return None;
-            }
-            category = DisplayCategory::Displaybase;
-        }
+        let category = if promoted { DisplayCategory::Displaybase } else { entry.display_category };
 
         let resolved = Some(ResolvedFeature {
             priority: entry.display_priority.as_u8(),
@@ -468,95 +452,6 @@ impl S52Engine {
             .unwrap_or(0)
     }
 
-    /// Check if a feature should be rendered at the given scale.
-    ///
-    /// Returns Some(lookup_entry) if feature should be rendered, None to skip.
-    /// DISPLAYBASE and GROUP1 features bypass SCAMIN (always visible for safety).
-    pub fn should_render(
-        &self,
-        feature: &Feature,
-        geom_type: GeometryType,
-        view_scale: f64,
-    ) -> Option<&LookupEntry> {
-        // 1. Lookup in chartsymbols.xml first (need category for SCAMIN bypass)
-        let acronym = s57_code_to_acronym(feature.type_code);
-        let table = TableName::preferred_ext(
-            geom_type,
-            self.settings.symbolized_boundaries,
-            self.settings.simplified_points,
-        );
-        let entry = self.tables.lookup_best_fast(acronym, geom_type, table, feature)?;
-
-        // 2. SCAMIN/SCAMAX check - bypass for safety-critical features
-        let is_safety = entry.display_category == DisplayCategory::Displaybase
-            || entry.display_priority == DisplayPriority::Group1;
-
-        if !is_safety {
-            if let Some(scamin) = feature.scamin() {
-                if view_scale > scamin {
-                    return None;
-                }
-            }
-            if let Some(scamax) = feature.scamax() {
-                if view_scale < scamax {
-                    return None;
-                }
-            }
-        }
-
-        // 3. Display category check
-        if !self.settings.should_show(entry.display_category)
-            && !self.bypass_display_category_filter(feature.type_code)
-        {
-            return None;
-        }
-
-        Some(entry)
-    }
-
-    /// Check if an object class should be rendered (quick check without attributes)
-    pub fn should_render_class(
-        &self,
-        type_code: u16,
-        geom_type: GeometryType,
-    ) -> bool {
-        let acronym = s57_code_to_acronym(type_code);
-        let table = TableName::preferred_ext(
-            geom_type,
-            self.settings.symbolized_boundaries,
-            self.settings.simplified_points,
-        );
-
-        // Look up first entry for this class
-        if let Some(entries) = self.tables.lookup(acronym, geom_type, table) {
-            if let Some(entry) = entries.first() {
-                return self.settings.should_show(entry.display_category)
-                    || self.bypass_display_category_filter(type_code);
-            }
-        }
-
-        // Unknown class - default to showing it
-        true
-    }
-
-    /// Get display category for an object class by type code
-    pub fn get_display_category(
-        &self,
-        type_code: u16,
-        geom_type: GeometryType,
-    ) -> Option<DisplayCategory> {
-        let acronym = s57_code_to_acronym(type_code);
-        let table = TableName::preferred_ext(
-            geom_type,
-            self.settings.symbolized_boundaries,
-            self.settings.simplified_points,
-        );
-        self.tables
-            .lookup(acronym, geom_type, table)?
-            .first()
-            .map(|e| e.display_category)
-    }
-
     /// Get color from lookup tables by name
     pub fn get_color(&self, name: &str) -> Option<[f32; 4]> {
         self.tables.get_color_f32(name)
@@ -565,33 +460,6 @@ impl S52Engine {
     /// Get color index for a token name (for palette-indexed rendering)
     pub fn get_color_index(&self, name: &str) -> Option<u16> {
         self.tables.get_color_index(name)
-    }
-
-    /// Get area color index for a feature from chartsymbols.xml.
-    /// Returns the palette color index from the first AC instruction, or None if not found.
-    /// Also handles CS() instructions that may return AC() results.
-    pub fn get_area_color_index(&self, feature: &Feature) -> Option<u16> {
-        let instructions = self.get_instructions(feature, GeometryType::Area)?;
-        for instr in &instructions {
-            if let super::instruction::RenderInstruction::AreaColor { color, .. } = instr {
-                return self.get_color_index(color);
-            }
-        }
-        // If no direct AC found, try CS procedures that may produce AC results
-        for instr in &instructions {
-            if let super::instruction::RenderInstruction::ConditionalSymbology { procedure } = instr {
-                if let Some(cs_instructions) =
-                    super::cs::execute_cs(procedure, feature, &self.settings, CsContext::EMPTY)
-                {
-                    for cs_instr in &cs_instructions {
-                        if let super::instruction::RenderInstruction::AreaColor { color, .. } = cs_instr {
-                            return self.get_color_index(color);
-                        }
-                    }
-                }
-            }
-        }
-        None
     }
 
     /// Get parsed render instructions for a feature.
@@ -609,55 +477,6 @@ impl S52Engine {
         );
         let entry = self.tables.lookup_best_fast(acronym, geom_type, table, feature)?;
         Some(super::instruction::RenderInstruction::parse_all(&entry.instruction))
-    }
-
-    /// Get area color for a feature from chartsymbols.xml.
-    /// Returns the first AC instruction color, or None if not found.
-    /// Also handles CS() instructions that may return AC() results.
-    pub fn get_area_color(&self, feature: &Feature) -> Option<[f32; 4]> {
-        let instructions = self.get_instructions(feature, GeometryType::Area)?;
-        for instr in &instructions {
-            if let super::instruction::RenderInstruction::AreaColor { color, .. } = instr {
-                return self.get_color(color);
-            }
-        }
-        // If no direct AC found, try CS procedures that may produce AC results
-        for instr in &instructions {
-            if let super::instruction::RenderInstruction::ConditionalSymbology { procedure } = instr {
-                if let Some(cs_instructions) =
-                    super::cs::execute_cs(procedure, feature, &self.settings, CsContext::EMPTY)
-                {
-                    for cs_instr in &cs_instructions {
-                        if let super::instruction::RenderInstruction::AreaColor { color, .. } = cs_instr {
-                            return self.get_color(color);
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Get line style parameters for a feature from chartsymbols.xml.
-    /// Returns (pattern, width, color_rgba) from the first LS instruction found.
-    pub fn get_line_style_params(
-        &self,
-        feature: &Feature,
-    ) -> Option<(super::instruction::LinePattern, u8, [f32; 4])> {
-        let instructions = self.get_instructions(feature, GeometryType::Line)?;
-        for instr in instructions {
-            if let super::instruction::RenderInstruction::LineStyle {
-                pattern,
-                width,
-                color,
-            } = instr
-            {
-                if let Some(rgba) = self.get_color(&color) {
-                    return Some((pattern, width, rgba));
-                }
-            }
-        }
-        None
     }
 
     /// Summary for debugging
@@ -742,32 +561,6 @@ mod tests {
             .as_ref()
             .map(|r| r.instructions.iter().map(|i| i.to_s52()).collect())
             .unwrap_or_default()
-    }
-
-    #[test]
-    fn test_engine_load() {
-        let engine = S52Engine::load(CHARTSYMBOLS).expect("Failed to load");
-
-        // Check display category for ROADWY (code 116, should be "Other")
-        let cat = engine.get_display_category(116, GeometryType::Line);
-        assert_eq!(cat, Some(DisplayCategory::Other));
-
-        // Default settings show the OTHER category ("ENC display: All"), so
-        // roads render; selecting STANDARD hides them again.
-        assert!(engine.should_render_class(116, GeometryType::Line));
-        let mut engine_std = engine;
-        let mut settings = engine_std.settings.clone();
-        settings.show_other = false;
-        engine_std.set_settings(settings.clone());
-        assert!(!engine_std.should_render_class(116, GeometryType::Line));
-        settings.show_other = true;
-        engine_std.set_settings(settings);
-        let engine = engine_std;
-
-        // Coastlines (code 30) should always render (Displaybase)
-        let cat = engine.get_display_category(30, GeometryType::Line);
-        assert_eq!(cat, Some(DisplayCategory::Displaybase));
-        assert!(engine.should_render_class(30, GeometryType::Line));
     }
 
     /// Rocks are category OTHER, but UDWHAZ03 promotes an isolated danger to
@@ -996,8 +789,6 @@ mod tests {
         );
         assert!(standard.resolve_feature(&m_nsys(), GeometryType::Area).is_none());
         assert!(standard.resolve_feature(&road(&[]), GeometryType::Line).is_none());
-        assert!(standard.should_render(&road(&[]), GeometryType::Line, 10_000.0).is_none());
-        assert!(standard.should_render(&m_qual(), GeometryType::Area, 10_000.0).is_some());
 
         // Under "All", M_QUAL is still the quality switch's to show.
         let all = with_settings(engine_showing(true, true), |s| s.show_quality_of_data = true);
@@ -1021,7 +812,7 @@ mod tests {
     /// object whose SYMINS happens to draw ISODGR51 keeps its own category:
     /// SYMINS01 hands the string back and promotes nothing.
     #[test]
-    fn only_danger_classes_are_promoted_by_the_isolated_danger_symbol() {
+    fn only_dangers_are_promoted() {
         let base = engine_showing(false, false);
         let newobj = feature(
             163,
@@ -1034,6 +825,42 @@ mod tests {
         // The same display does promote a rock in deep water.
         let resolved = base.resolve_feature_ctx(&rock(5.0), GeometryType::Point, &water(20.0));
         assert_eq!(s52(&resolved), ["SY(ISODGR51)"]);
+
+        // And an area obstruction as much as a point one: UDWHAZ03 is called
+        // before OBSTRN04 asks what shape the object is.
+        let foul = |valsou: f64| {
+            feature(86, ObjectClass::Obstruction, FeatureType::Area, &[("VALSOU", AttributeValue::Float(valsou))])
+        };
+        let shown = |valsou, around: f64| base.resolve_feature_ctx(&foul(valsou), GeometryType::Area, &water(around));
+        let danger = shown(5.0, 20.0);
+        assert!(s52(&danger).contains(&"SY(ISODGR51)".to_string()), "{:?}", s52(&danger));
+        assert_eq!(danger.unwrap().category, DisplayCategory::Displaybase);
+        assert!(shown(5.0, 2.0).is_none(), "shallow all round: no isolated danger");
+
+        // A wreck that stands dry in deep water keeps its own symbol, and is
+        // shown all the same; so is an obstruction charted as a line.
+        let wreck = feature(
+            159,
+            ObjectClass::Wreck,
+            FeatureType::Point,
+            &[("CATWRK", AttributeValue::Integer(5)), ("WATLEV", AttributeValue::Integer(2))],
+        );
+        let shown = |f: &Feature, geom, around| base.resolve_feature_ctx(f, geom, &water(around));
+        assert_eq!(s52(&shown(&wreck, GeometryType::Point, 20.0)), ["SY(WRECKS01)"]);
+        assert!(shown(&wreck, GeometryType::Point, 2.0).is_none());
+        let foul = feature(86, ObjectClass::Obstruction, FeatureType::Line, &[("VALSOU", AttributeValue::Float(5.0))]);
+        assert_eq!(s52(&shown(&foul, GeometryType::Line, 20.0)), ["LS(DOTT,2,CHBLK)"]);
+        assert!(shown(&foul, GeometryType::Line, 2.0).is_none());
+
+        // Distributed remains that cover and uncover are foul ground
+        // (SY(FOULGND1)): their row does not ask UDWHAZ03 at all.
+        let remains = feature(
+            159,
+            ObjectClass::Wreck,
+            FeatureType::Point,
+            &[("CATWRK", AttributeValue::Integer(3)), ("WATLEV", AttributeValue::Integer(3))],
+        );
+        assert!(shown(&remains, GeometryType::Point, 20.0).is_none());
 
         // NEWOBJ is STANDARD, so the Standard display draws its SYMINS as is.
         let standard = engine_showing(true, false);
@@ -1152,7 +979,8 @@ mod tests {
     fn display_category_follows_the_row_the_attributes_select() {
         let engine = engine(true);
         let floating = feature(86, ObjectClass::Obstruction, FeatureType::Point, &[("WATLEV", AttributeValue::Integer(7))]);
-        assert_eq!(engine.get_display_category(86, GeometryType::Point), Some(DisplayCategory::Other));
+        let sunken = feature(86, ObjectClass::Obstruction, FeatureType::Point, &[]);
+        assert_eq!(engine.display_category_for(&sunken, GeometryType::Point), Some(DisplayCategory::Other));
         assert_eq!(engine.display_category_for(&floating, GeometryType::Point), Some(DisplayCategory::Displaybase));
         assert_eq!(engine.display_category_for(&road(&[]), GeometryType::Line), Some(DisplayCategory::Other));
     }
@@ -1170,63 +998,16 @@ mod tests {
         assert_eq!(engine.resolve_feature(&coastline, GeometryType::Line).unwrap().priority, 7);
     }
 
-    /// SCAMIN hides an object once the display scale is *smaller* than it:
-    /// s52plib.cpp `ObjectRenderCheckCat` drops it only when
-    /// `chart_scale > Scamin`, so at exactly SCAMIN it still shows. SCAMAX
-    /// (S-57: the largest scale the object may be used at) is the mirror image.
     #[test]
-    fn scamin_and_scamax_bound_the_scales_an_object_shows_at() {
-        let engine = engine(true);
-        let roadway = road(&[("SCAMIN", AttributeValue::Integer(20_000))]);
-        assert!(engine.should_render(&roadway, GeometryType::Line, 19_999.0).is_some());
-        assert!(engine.should_render(&roadway, GeometryType::Line, 20_000.0).is_some());
-        assert!(engine.should_render(&roadway, GeometryType::Line, 20_001.0).is_none());
-
-        let roadway = road(&[("SCAMAX", AttributeValue::Integer(5_000))]);
-        assert!(engine.should_render(&roadway, GeometryType::Line, 4_999.0).is_none());
-        assert!(engine.should_render(&roadway, GeometryType::Line, 5_000.0).is_some());
-        assert!(engine.should_render(&roadway, GeometryType::Line, 5_001.0).is_some());
-
-        let returned = engine.should_render(&road(&[]), GeometryType::Line, 1.0e6);
-        assert_eq!(returned.map(|e| e.instruction.as_str()), Some("LS(SOLD,2,LANDF)"));
-    }
-
-    /// s52plib.cpp: "According to S52 specs, SCAMIN must not apply to GROUP1
-    /// objects, Meta Objects or DisplayCategoryBase objects" — either one
-    /// suffices.
-    #[test]
-    fn displaybase_or_group_one_objects_ignore_scamin() {
-        let engine = engine(true);
-        let scamin = ("SCAMIN", AttributeValue::Integer(1_000));
-        // A floating obstruction: DISPLAYBASE, priority "Point Symbol".
-        let floating = feature(
-            86,
-            ObjectClass::Obstruction,
-            FeatureType::Point,
-            &[("WATLEV", AttributeValue::Integer(7)), scamin.clone()],
-        );
-        assert!(engine.should_render(&floating, GeometryType::Point, 50_000.0).is_some());
-        // A dredged area: STANDARD, priority "Group 1".
-        let dredged = feature(46, ObjectClass::DredgedArea, FeatureType::Area, &[scamin.clone()]);
-        assert!(engine.should_render(&dredged, GeometryType::Area, 50_000.0).is_some());
-        // A road is neither, and SCAMIN applies.
-        assert!(engine.should_render(&road(&[scamin]), GeometryType::Line, 50_000.0).is_none());
-    }
-
-    #[test]
-    fn should_render_honours_the_display_category() {
+    fn the_standard_display_drops_the_other_category() {
         let standard = engine_showing(true, false);
-        assert!(standard.should_render(&road(&[]), GeometryType::Line, 10_000.0).is_none());
+        assert!(standard.resolve_feature(&road(&[]), GeometryType::Line).is_none());
         let coastline = feature(30, ObjectClass::Coastline, FeatureType::Line, &[]);
-        assert!(standard.should_render(&coastline, GeometryType::Line, 10_000.0).is_some());
+        assert!(standard.resolve_feature(&coastline, GeometryType::Line).is_some());
         // M_QUAL is OTHER; with the quality switch off it stays hidden.
-        assert!(standard.should_render(&m_qual(), GeometryType::Area, 10_000.0).is_none());
-        // M_CSCL is OTHER too, but passes the category filter: it carries no
-        // visible portrayal and the SCAMIN book-keeping needs it.
-        let cscl = feature(301, ObjectClass::CompilationScale, FeatureType::Area, &[]);
-        assert!(standard.should_render(&cscl, GeometryType::Area, 10_000.0).is_some());
-        assert!(standard.should_render_class(301, GeometryType::Area));
-        assert!(!standard.should_render_class(308, GeometryType::Area));
+        assert!(standard.resolve_feature(&m_qual(), GeometryType::Area).is_none());
+        // "ENC display: All" shows the road.
+        assert!(engine_showing(true, true).resolve_feature(&road(&[]), GeometryType::Line).is_some());
     }
 
     /// Colours come from the DAY_BRIGHT table, scaled to 0..1 with opaque
@@ -1242,45 +1023,6 @@ mod tests {
         assert_eq!(engine.get_color_index("CHBLK"), Some(2));
         assert_eq!(engine.get_color_index("LANDA"), Some(21));
         assert_eq!(engine.get_color_index("NOSUCH"), None);
-    }
-
-    /// LNDARE's area row is "AC(LANDA);TX(OBJNAM,…)"; DEPARE's is a CS call
-    /// that produces the fill.
-    #[test]
-    fn area_colour_comes_from_the_first_fill_direct_or_from_cs() {
-        let engine = engine(true);
-        let land = feature(71, ObjectClass::LandArea, FeatureType::Area, &[]);
-        let instructions = engine.get_instructions(&land, GeometryType::Area).unwrap();
-        assert_eq!(
-            instructions.iter().map(|i| i.to_s52()).collect::<Vec<_>>(),
-            ["AC(LANDA)", "TX(OBJNAM,1,2,3,'15118',-1,-1,CHBLK,26)"]
-        );
-        // <color name="LANDA" r="201" g="185" b="122"/>, index 21.
-        assert_eq!(engine.get_area_color(&land), Some([201.0 / 255.0, 185.0 / 255.0, 122.0 / 255.0, 1.0]));
-        assert_eq!(engine.get_area_color_index(&land), Some(21));
-
-        // 5..15 m resolves to DEPMS (152, 197, 242), the thirty-first colour.
-        let depth = depth_area(5.0, 15.0);
-        assert_eq!(engine.get_area_color(&depth), Some([152.0 / 255.0, 197.0 / 255.0, 242.0 / 255.0, 1.0]));
-        assert_eq!(engine.get_area_color_index(&depth), Some(30));
-
-        // COALNE has no area row at all; M_NSYS has one, but it only draws
-        // a boundary.
-        let coastline = feature(30, ObjectClass::Coastline, FeatureType::Line, &[]);
-        assert_eq!(engine.get_area_color(&coastline), None);
-        assert_eq!(engine.get_area_color_index(&coastline), None);
-        assert_eq!(engine.get_area_color(&m_nsys()), None);
-        assert_eq!(engine.get_area_color_index(&m_nsys()), None);
-    }
-
-    /// ROADWY's line row is LS(SOLD,2,LANDF); LANDF is (139, 102, 31).
-    #[test]
-    fn line_style_params_come_from_the_ls_row() {
-        let engine = engine(true);
-        let (pattern, width, rgba) = engine.get_line_style_params(&road(&[])).unwrap();
-        assert_eq!(pattern, crate::s52::instruction::LinePattern::Solid);
-        assert_eq!(width, 2);
-        assert_eq!(rgba, [139.0 / 255.0, 102.0 / 255.0, 31.0 / 255.0, 1.0]);
     }
 
     /// The summary reports the table sizes and which categories are shown.

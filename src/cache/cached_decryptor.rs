@@ -14,8 +14,8 @@ pub struct CachedDecryptor {
     /// `None` when the o-charts helper could not be started — free S-57
     /// charts still load; only encrypted cells are refused.
     decryptor: Option<ChartDecryptor>,
-    cache: SencCache,
-    cache_enabled: bool,
+    /// Converted S-57 cells on disk; `None` when there is nowhere to write.
+    cache: Option<SencCache>,
 }
 
 impl CachedDecryptor {
@@ -23,21 +23,13 @@ impl CachedDecryptor {
     ///
     /// Falls back to uncached if cache directory creation fails.
     pub fn new(decryptor: ChartDecryptor) -> Self {
-        let (cache, cache_enabled) = match SencCache::new() {
-            Ok(c) => (c, true),
-            Err(e) => {
-                log::warn!("Disk cache unavailable: {}. Running uncached.", e);
-                // Create a dummy cache that won't be used
-                (SencCache::with_dir(std::env::temp_dir().join("manx_dummy_cache"))
-                    .unwrap_or_else(|_| panic!("Failed to create even temp cache")),
-                 false)
-            }
-        };
+        let cache = SencCache::new()
+            .map_err(|e| log::warn!("Disk cache unavailable: {e}. Running uncached."))
+            .ok();
 
         Self {
             decryptor: Some(decryptor),
             cache,
-            cache_enabled,
         }
     }
 
@@ -50,12 +42,7 @@ impl CachedDecryptor {
             Ok(d) => Self::new(d),
             Err(e) => {
                 log::warn!("o-charts decryption unavailable ({e}); S-57 charts only");
-                let mut s = Self::uncached_placeholder();
-                if let Ok(cache) = SencCache::new() {
-                    s.cache = cache;
-                    s.cache_enabled = true;
-                }
-                s
+                Self { decryptor: None, cache: SencCache::new().ok() }
             }
         }
     }
@@ -68,17 +55,7 @@ impl CachedDecryptor {
     pub(crate) fn s57_only_in(dir: std::path::PathBuf) -> Self {
         Self {
             decryptor: None,
-            cache: SencCache::with_dir(dir).expect("a test cache folder"),
-            cache_enabled: true,
-        }
-    }
-
-    fn uncached_placeholder() -> Self {
-        Self {
-            decryptor: None,
-            cache: SencCache::with_dir(std::env::temp_dir().join("manx_dummy"))
-                .expect("temp dir should exist"),
-            cache_enabled: false,
+            cache: Some(SencCache::with_dir(dir).expect("a test cache folder")),
         }
     }
 
@@ -90,25 +67,50 @@ impl CachedDecryptor {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("cell");
         let mut h = std::collections::hash_map::DefaultHasher::new();
         crate::s57::ENCODER_VERSION.hash(&mut h);
-        for n in 0..=999u32 {
-            let p = path.with_extension(format!("{n:03}"));
-            let Ok(meta) = std::fs::metadata(&p) else { break };
+        let updates = crate::s57::cell::update_files(path);
+        for p in std::iter::once(path).chain(updates.iter().map(|(_, p)| p.as_path())) {
+            let Ok(meta) = std::fs::metadata(p) else { continue };
             meta.len().hash(&mut h);
             if let Ok(t) = meta.modified() {
                 t.hash(&mut h);
             }
         }
-        let key = format!("{}{stem}_{:016x}", crate::cache::FREE_PREFIX, h.finish());
-        if self.cache_enabled {
-            if let Ok(cached) = self.cache.read_cached(&key) {
-                return Ok(cached);
+        let contents = h.finish();
+        // Named for where the cell is as well as what is in it, so that the
+        // conversion of an earlier edition can be told from that of another
+        // copy of the cell in another folder, and removed.
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        path.hash(&mut h);
+        let cell_name = format!("{}{stem}_", crate::cache::FREE_PREFIX);
+        let of_this_cell = format!("{cell_name}{:016x}_", h.finish());
+        let key = format!("{of_this_cell}{contents:016x}");
+        // Up to 0.6.1 the name had no place in it.
+        let old_key = format!("{cell_name}{contents:016x}");
+        if let Some(cache) = &self.cache {
+            for name in [&key, &old_key] {
+                match cache.read_cached(name) {
+                    Ok(cached) if is_whole(&cached) => return Ok(cached),
+                    // Cut short by a power failure: convert it again.
+                    Ok(_) => log::warn!("The cached {stem} is damaged; converting it again"),
+                    Err(_) => {}
+                }
             }
         }
-        let cell = crate::s57::cell::Cell::open(path).map_err(|e| e.to_string())?;
-        let bytes = crate::s57::senc_encode::encode(&cell);
-        if self.cache_enabled {
-            if let Err(e) = self.cache.write_cache(&key, &bytes) {
+        let bytes = crate::guard::caught(stem, || {
+            crate::s57::cell::Cell::open(path)
+                .map(|cell| crate::s57::senc_encode::encode(&cell))
+                .map_err(|e| e.to_string())
+        })??;
+        if let Some(cache) = &self.cache {
+            if let Err(e) = cache.write_cache(&key, &bytes) {
                 log::warn!("Failed to cache {stem}: {e}");
+            } else {
+                cache.remove_where(|name| {
+                    let old_style = name.strip_prefix(&cell_name).is_some_and(|rest| {
+                        rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_hexdigit())
+                    });
+                    name != key && (name.starts_with(&of_this_cell) || old_style)
+                });
             }
         }
         Ok(bytes)
@@ -118,9 +120,7 @@ impl CachedDecryptor {
     pub fn uncached(decryptor: ChartDecryptor) -> Self {
         Self {
             decryptor: Some(decryptor),
-            cache: SencCache::with_dir(std::env::temp_dir().join("manx_dummy"))
-                .expect("temp dir should exist"),
-            cache_enabled: false,
+            cache: None,
         }
     }
 
@@ -144,25 +144,27 @@ impl CachedDecryptor {
         decryptor.decrypt_chart(chart_path.as_ref(), install_key)
     }
 
-    /// Get cache statistics.
-    pub fn cache_stats(&self) -> crate::cache::CacheStats {
-        self.cache.stats()
-    }
-
-    /// Check if caching is enabled.
-    pub fn is_cache_enabled(&self) -> bool {
-        self.cache_enabled
-    }
-
     /// Access the underlying decryptor (for restart, etc.)
     pub fn decryptor_mut(&mut self) -> Option<&mut ChartDecryptor> {
         self.decryptor.as_mut()
     }
+}
 
-    /// Clear the disk cache.
-    pub fn clear_cache(&self) -> std::io::Result<()> {
-        self.cache.clear()
+/// Whether a cached SENC is all there: records, each with its length, that
+/// end exactly where the file does, the last being the empty end record.
+pub(crate) fn is_whole(senc: &[u8]) -> bool {
+    let mut rest = senc;
+    while let Some(len) = rest.get(2..6) {
+        let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        if rest == [0; 6] && rest.len() < senc.len() {
+            return true;
+        }
+        if len < 6 || len > rest.len() {
+            return false;
+        }
+        rest = &rest[len..];
     }
+    rest.is_empty() && !senc.is_empty()
 }
 
 #[cfg(test)]
@@ -175,8 +177,7 @@ mod tests {
     fn without_helper(dir: &Path) -> CachedDecryptor {
         CachedDecryptor {
             decryptor: None,
-            cache: SencCache::with_dir(dir.to_path_buf()).unwrap(),
-            cache_enabled: true,
+            cache: Some(SencCache::with_dir(dir.to_path_buf()).unwrap()),
         }
     }
 
@@ -187,7 +188,7 @@ mod tests {
     fn a_licensed_cell_is_never_served_from_disk() {
         let dir = tempfile::tempdir().unwrap();
         let mut d = without_helper(dir.path());
-        d.cache.write_cache("DK4KATKS", b"senc bytes").unwrap();
+        d.cache.as_ref().unwrap().write_cache("DK4KATKS", b"senc bytes").unwrap();
         assert!(matches!(
             d.decrypt_chart("/charts/DK4KATKS.oesu", "key"),
             Err(crate::decrypt::DecryptError::BinaryNotFound(_))
@@ -207,16 +208,54 @@ mod tests {
         std::fs::copy(fixtures.join("US4MA1BD.000"), &cell).unwrap();
 
         let base = d.s57_senc(&cell).unwrap();
-        assert_eq!(d.cache_stats().file_count, 1);
+        assert_eq!(d.cache.as_ref().unwrap().stats().file_count, 1);
         std::fs::copy(fixtures.join("US4MA1BD.001"), cells.path().join("US4MA1BD.001")).unwrap();
         let updated = d.s57_senc(&cell).unwrap();
         assert_ne!(base, updated, "the update was not applied");
-        assert_eq!(d.cache_stats().file_count, 2);
+        assert_eq!(d.cache.as_ref().unwrap().stats().file_count, 1, "the conversion it replaces is gone");
 
         // And a repeat is answered from the cache, not converted again.
-        for entry in std::fs::read_dir(cache_dir.path()).unwrap() {
-            std::fs::write(entry.unwrap().path(), b"from the cache").unwrap();
+        let only_cached = || std::fs::read_dir(cache_dir.path()).unwrap().next().unwrap().unwrap().path();
+        const FROM_THE_CACHE: [u8; 8] = [1, 0, 8, 0, 0, 0, 7, 7];
+        std::fs::write(only_cached(), FROM_THE_CACHE).unwrap();
+        assert_eq!(d.s57_senc(&cell).unwrap(), FROM_THE_CACHE);
+
+        // A real conversion passes for whole.
+        assert!(is_whole(&base) && is_whole(&updated));
+
+        // Unless a power cut left it empty, zeroed or short.
+        for damaged in [&b""[..], &[0; 4096], &updated[..updated.len() - 3]] {
+            std::fs::write(only_cached(), damaged).unwrap();
+            assert_eq!(d.s57_senc(&cell).unwrap(), updated);
+            assert_eq!(std::fs::read(only_cached()).unwrap(), updated, "repaired");
         }
-        assert_eq!(d.s57_senc(&cell).unwrap(), b"from the cache");
+
+        // Another copy of the cell elsewhere keeps its own conversion.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let copy = elsewhere.path().join("US4MA1BD.000");
+        std::fs::copy(&cell, &copy).unwrap();
+        d.s57_senc(&copy).unwrap();
+        assert_eq!(d.cache.as_ref().unwrap().stats().file_count, 2);
+    }
+
+    /// A base re-issued with updates 1 to 5 in it is followed by `.006`:
+    /// found without the five before it, in order, and part of the key.
+    #[test]
+    fn updates_need_not_start_at_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["US4MA1BD.000", "US4MA1BD.007", "US4MA1BD.006", "US4MA1BD.TXT", "US5XX.001"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let found = crate::s57::cell::update_files(&dir.path().join("US4MA1BD.000"));
+        assert_eq!(found.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [6, 7]);
+
+        // The fixture's .001, renamed as the producer never would, is still
+        // tried: the number inside the file is what decides.
+        let fixtures = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/s57"));
+        std::fs::copy(fixtures.join("US4MA1BD.000"), dir.path().join("US4MA1BD.000")).unwrap();
+        std::fs::remove_file(dir.path().join("US4MA1BD.007")).unwrap();
+        std::fs::copy(fixtures.join("US4MA1BD.001"), dir.path().join("US4MA1BD.006")).unwrap();
+        let cell = crate::s57::cell::Cell::open(&dir.path().join("US4MA1BD.000")).unwrap();
+        assert_eq!(cell.updates_applied, 1);
     }
 }

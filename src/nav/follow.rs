@@ -178,9 +178,12 @@ impl Following {
                 // Not for the last mark: the route ends by arriving, and
                 // sailing past the end is something the crew should see.
                 let passed = !last
-                    && set
-                        .get(leg.from)
-                        .is_some_and(|from| passed_abeam(from.position, to.position, position));
+                    && set.get(leg.from).is_some_and(|from| {
+                        // Two marks in one place: the first was passed to
+                        // get here, and so was the second.
+                        geo::distance_m(from.position, to.position) <= 1.0
+                            || passed_abeam(from.position, to.position, position)
+                    });
                 if !passed {
                     break;
                 }
@@ -319,6 +322,33 @@ mod tests {
         }
         route.recompute_legs(&set);
         (route, set)
+    }
+
+    /// Two marks in one place, the boat having passed them outside their
+    /// circles: she is steered to the next one, not back.
+    #[test]
+    fn a_leg_of_no_length_does_not_hold_the_boat() {
+        let mut set = WaypointSet::default();
+        let mut route = Route::new("double");
+        for (name, lat) in [("a", 56.0), ("b", 56.2), ("b again", 56.2), ("c", 56.4)] {
+            route.waypoints.push(set.insert(Waypoint::new(name, lat, 11.0)));
+        }
+        route.recompute_legs(&set);
+        let mut follow = Following::start(&route, FollowConfig::default()).unwrap();
+        let g = follow.update(&route, &set, LatLon::new(56.25, 11.05), None, None).unwrap();
+        assert_eq!(g.to_name, "c");
+    }
+
+    /// The follower never steers by a route it was not started on.
+    #[test]
+    fn another_route_gives_no_guidance() {
+        let (route, set) = north_leg();
+        let mut follow = Following::start(&route, FollowConfig::default()).unwrap();
+        let mut other = route.clone();
+        other.id = uuid::Uuid::new_v4();
+        let at = LatLon::new(56.5, 11.0);
+        assert!(follow.update(&other, &set, at, None, None).is_none());
+        assert!(follow.update(&route, &set, at, None, None).is_some());
     }
 
     /// A 30 nm leg due east along 56°N. The rhumb line is the parallel

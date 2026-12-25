@@ -38,15 +38,24 @@ pub use lights::{
     light_render_info, light_sector_info, lights06, lights06_symbol, litdsn01, LightRenderInfo,
     LightSectorInfo, LightSymbol,
 };
-pub use obstrn::{obstrn04, obstrn04_instructions, obstrn04_symbol, Obstrn04Result, ObstrnSymbol};
+pub use obstrn::{obstrn04, obstrn04_instructions, Obstrn04Result, ObstrnSymbol};
 pub use qualin::qualin01_instructions;
 pub use quapos::quapos01_instructions;
 pub use resare::resare02_instructions;
 pub use restrn::restrn01_instructions;
 pub use slcons::slcons03_instructions;
-pub use sndfrm::{sndfrm02, sounding_color, sounding_color_rgb, SoundingRenderInfo};
+pub use sndfrm::{sndfrm02, sounding_color, SoundingRenderInfo};
 pub use topmar::topmar01_instructions;
-pub use wrecks::{wrecks02, wrecks02_instructions, wrecks02_symbol, Wrecks02Result, WrecksSymbol};
+pub use wrecks::wrecks02_instructions;
+
+/// Does a lookup row's instruction have UDWHAZ03 stand by this object as a
+/// danger in otherwise safe water? s52cnsy.cpp then moves it to DISPLAYBASE,
+/// whatever its shape, and also when it stands dry and keeps its ordinary
+/// symbol.
+pub fn is_danger(instruction: &str, feature: &Feature, settings: &MarinerSettings, ctx: &CsContext) -> bool {
+    (instruction.contains("CS(OBSTRN04") && obstrn::obstrn04_danger(feature, settings, ctx))
+        || (instruction.contains("CS(WRECKS02") && wrecks::wrecks02_danger(feature, settings, ctx))
+}
 
 use crate::s52::instruction::{RenderInstruction, SymbolRotation};
 use crate::s52::MarinerSettings;
@@ -143,20 +152,6 @@ fn symins01_instructions(feature: &Feature) -> Vec<RenderInstruction> {
         .into_iter()
         .filter(|i| !matches!(i, RenderInstruction::ConditionalSymbology { .. }))
         .collect()
-}
-
-/// Check if an instruction string contains a CS procedure reference.
-///
-/// Returns Some(procedure_name) if found, None otherwise.
-pub fn extract_cs_procedure(instruction: &str) -> Option<&str> {
-    // Look for CS(PROCNAME) pattern
-    if let Some(start) = instruction.find("CS(") {
-        let rest = &instruction[start + 3..];
-        if let Some(end) = rest.find(')') {
-            return Some(&rest[..end]);
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -458,16 +453,6 @@ mod tests {
         let feature = make_depare(0.0, 10.0);
         let settings = test_contours();
         assert!(execute_cs("UNKNOWN01", &feature, &settings, CsContext::EMPTY).is_none());
-    }
-
-    #[test]
-    fn test_extract_cs_procedure() {
-        assert_eq!(extract_cs_procedure("CS(DEPARE02)"), Some("DEPARE02"));
-        assert_eq!(
-            extract_cs_procedure("AC(DEPMD);CS(DEPARE02)"),
-            Some("DEPARE02")
-        );
-        assert_eq!(extract_cs_procedure("AC(LANDA)"), None);
     }
 
     fn make_slcons(catslc: Option<i32>) -> Feature {

@@ -87,6 +87,7 @@ pub struct TileWorkerHandle {
     request_tx: mpsc::Sender<TileRequest>,
     response_rx: mpsc::Receiver<TileResponse>,
     pick_rx: mpsc::Receiver<PickResponse>,
+    unread_rx: mpsc::Receiver<String>,
     pick_seq: AtomicU64,
     /// Bumped on every request. The worker compares it per tile and abandons
     /// the rest of a batch once it is stale, so a zoom does not wait behind a
@@ -116,6 +117,12 @@ impl TileWorkerHandle {
             latest = Some(r);
         }
         latest
+    }
+
+    /// The names of charts that were wanted and could not be read. What is
+    /// drawn is without them, which the crew has to be told.
+    pub fn poll_unread(&self) -> Vec<String> {
+        self.unread_rx.try_iter().collect()
     }
 
     /// Send a batch of tile build requests
@@ -164,6 +171,7 @@ pub fn spawn_tile_worker(
     let (request_tx, request_rx) = mpsc::channel::<TileRequest>();
     let (response_tx, response_rx) = mpsc::channel::<TileResponse>();
     let (pick_tx, pick_rx) = mpsc::channel::<PickResponse>();
+    let (unread_tx, unread_rx) = mpsc::channel::<String>();
     let generation = Arc::new(AtomicU64::new(0));
     let worker_generation = Arc::clone(&generation);
 
@@ -178,6 +186,7 @@ pub fn spawn_tile_worker(
                 request_rx,
                 response_tx,
                 pick_tx,
+                unread_tx,
                 worker_generation,
             );
         })
@@ -187,6 +196,7 @@ pub fn spawn_tile_worker(
         request_tx,
         response_rx,
         pick_rx,
+        unread_rx,
         pick_seq: AtomicU64::new(0),
         generation,
         _thread: thread,
@@ -203,6 +213,7 @@ fn worker_loop(
     request_rx: mpsc::Receiver<TileRequest>,
     response_tx: mpsc::Sender<TileResponse>,
     pick_tx: mpsc::Sender<PickResponse>,
+    unread_tx: mpsc::Sender<String>,
     generation: Arc<AtomicU64>,
 ) {
     // Wrap mutable resources in Mutex for thread-safe parallel access
@@ -264,6 +275,7 @@ fn worker_loop(
                 // thread wastefully parsed its own copy. Warming first gets
                 // both: each chart parsed once, and parsed in parallel.
                 let mut needed: Vec<u64> = Vec::new();
+                let unread;
                 {
                     let warm_start = profile.then(Instant::now);
                     let mut seen = std::collections::HashSet::new();
@@ -284,11 +296,10 @@ fn worker_loop(
                             return;
                         }
                         if let Some(info) = catalog.charts.iter().find(|c| c.id == id) {
-                            if let Err(e) = warmer.load_chart(info) {
-                                log::warn!("Skipping chart {}: {}", info.name, e);
-                            }
+                            warmer.load_or_report(info);
                         }
                     });
+                    unread = warmer.unread;
                     if let Some(start) = warm_start {
                         log::info!(
                             "profile.warm_charts: {} ms charts={}",
@@ -322,7 +333,9 @@ fn worker_loop(
                         } else {
                             builder
                         };
-                        let result = builder.build_cpu(tile_id).map_err(|e| e.to_string());
+                        let result = crate::guard::caught("drawing the chart", || builder.build_cpu(tile_id))
+                            .and_then(|built| built.map_err(|e| e.to_string()));
+                        unread.lock().unwrap().extend(builder.unread.into_inner().unwrap());
                         let _ = sender
                             .lock()
                             .unwrap()
@@ -333,6 +346,10 @@ fn worker_loop(
                                 settings_generation,
                             });
                     });
+
+                for name in unread.into_inner().unwrap() {
+                    let _ = unread_tx.send(name);
+                }
 
                 if let Some(start) = batch_start {
                     log::info!(
@@ -399,9 +416,12 @@ fn worker_loop(
                 {
                     chart_last_used.insert(info.id, chart_tick);
                     match builder.load_chart(info) {
-                        Ok(chart) => objects.extend(crate::pick::pick_at(
-                            &chart, info, mercator, tolerance_m,
-                        )),
+                        Ok(chart) => objects.extend(
+                            crate::guard::caught("the tap", || {
+                                crate::pick::pick_at(&chart, info, mercator, tolerance_m)
+                            })
+                            .unwrap_or_default(),
+                        ),
                         Err(e) => log::warn!("pick: skipping {}: {}", info.name, e),
                     }
                 }
@@ -416,5 +436,52 @@ fn worker_loop(
             }
             TileRequest::Shutdown => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::senc::{CellExtent, ChartInfo};
+    use std::time::Duration;
+
+    /// A chart that cannot be read is named, once per try, and the tile is
+    /// still drawn from what else there is.
+    #[test]
+    fn a_chart_that_cannot_be_read_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let extent = CellExtent { min_lat: 55.0, max_lat: 56.0, min_lon: 12.0, max_lon: 13.0 };
+        let mut catalog = ChartCatalog::new();
+        let gone = dir.path().join("GONE.000");
+        catalog.charts.push(ChartInfo::new(gone, "GONE".into(), 22_000, extent, 55.5, 12.5));
+        let worker = spawn_tile_worker(
+            Arc::new(catalog),
+            Arc::new(KeyStore::new()),
+            CachedDecryptor::s57_only_in(dir.path().join("cache")),
+            None,
+        );
+        let (x, y) = crate::tiles::latlon_to_mercator(55.5, 12.5);
+        let tile = TileId::from_mercator(x, y, 13);
+        let mpp = crate::tiles::meters_per_pixel(13) as f32;
+        let view = ViewParams {
+            meters_per_pixel: mpp,
+            ppmm: 4.0,
+            width_px: 256.0,
+            height_px: 256.0,
+            center_x: x as f32,
+            center_y: y as f32,
+        };
+        worker.request_tiles(vec![tile], view, None);
+        let mut built = Vec::new();
+        for _ in 0..200 {
+            built.extend(worker.poll_results());
+            if !built.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(built[0].result.is_ok());
+        assert_eq!(worker.poll_unread(), ["GONE"]);
+        worker.shutdown();
     }
 }
