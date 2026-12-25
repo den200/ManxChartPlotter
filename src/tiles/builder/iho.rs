@@ -3,13 +3,20 @@
 use s101::{Draw, Item, LineKind, Stroke};
 
 use super::*;
-use crate::iho::{category, priority, Drawn, PREFIX};
+use crate::iho::{category, priority, tint_name, Drawn, PREFIX};
 use crate::render::sectors::{SectorInstance, SECTOR_ARC, SECTOR_LEG};
 
 /// The unit of S-52 line widths, in millimetres. S-101 kept its multiples.
 const LINE_WIDTH_MM: f64 = 0.32;
 /// A line of text, in millimetres: the unit S-101 offsets come in.
 const TEXT_LINE_MM: f64 = 3.51;
+
+/// The width of a letter in the texts of dredged areas, in millimetres.
+const LETTER_MM: f64 = 2.0;
+/// A contour shorter than this on the screen gets no label.
+const CONTOUR_LABEL_MM: f64 = 25.0;
+/// The viewing group of the depths of dredged areas.
+const DREDGED_AREA: u32 = 13030;
 
 /// The lists of a tile that its charts add to.
 pub(super) struct Lists<'a> {
@@ -138,6 +145,29 @@ impl TileBuilder<'_> {
                 && (bounds.min_y..bounds.max_y).contains(&p[1])
                 && !point_in_any_triangle(*p, detailed_coverages)
         });
+        // How long the object is on the screen.
+        let extent = match (&feature.area_geometry, &feature.line_geometry) {
+            (Some(g), _) => area_bounds_global(g, ctx.info.ref_lat, ctx.info.ref_lon).map(|e| [e.max_x - e.min_x, e.max_y - e.min_y]),
+            (_, Some(g)) => {
+                let [a, b] = [(g.extent.min_y, g.extent.min_x), (g.extent.max_y, g.extent.max_x)]
+                    .map(|(lat, lon)| crate::tiles::latlon_to_mercator(lat, lon));
+                Some([b.0 - a.0, b.1 - a.1])
+            }
+            _ => None,
+        };
+        let length_mm = extent.map_or(0.0, |[w, h]| w.max(h)) / (self.view_meters_per_pixel * self.view_ppmm) as f64;
+        // Whether the area is as wide as a text at the place where it stands.
+        let has_room = |mm: f64| {
+            let (Some([x, y]), Some(g)) = (place, &feature.area_geometry) else { return false };
+            let half = mm / 2.0 * (self.view_meters_per_pixel * self.view_ppmm) as f64;
+            let mut ends = [false; 2];
+            g.for_each_triangle_global(ctx.info.ref_lat, ctx.info.ref_lon, |t| {
+                for (end, x) in ends.iter_mut().zip([x - half, x + half]) {
+                    *end = *end || point_in_any_triangle([x, y], &[t]);
+                }
+            });
+            ends == [true; 2]
+        };
         let position = place.map(|p| self.global_to_vertex(p, bounds));
         let mut sounding = false;
 
@@ -173,15 +203,23 @@ impl TileBuilder<'_> {
                 }
                 Draw::Symbol { name, rotation, true_north } => {
                     let Some(position) = position else { continue };
-                    // The digits of a depth. Manx writes depths as text.
-                    if name.starts_with("SOUND") {
-                        if let (false, Some(depth)) = (sounding, feature.attribute_float("VALSOU")) {
+                    // The digits of a depth, or of a contour. Manx writes
+                    // depths as text, in the mariner's unit.
+                    let contour = name.starts_with("SAFCON");
+                    if contour && length_mm < CONTOUR_LABEL_MM {
+                        continue;
+                    }
+                    if contour || name.starts_with("SOUND") {
+                        let depth = feature.attribute_float(if contour { "VALDCO" } else { "VALSOU" });
+                        if let (false, Some(depth)) = (sounding, depth) {
+                            // Zero would be written as a drying height.
+                            let depth = if contour && depth == 0.0 { f64::MIN_POSITIVE } else { depth };
                             let info = sndfrm02(depth, feature, &engine.settings);
                             to.packet.text_instances.push(SoundingInstance {
                                 position,
                                 depth: depth as f32,
                                 flags: info.to_flags(),
-                                scale: 1.8,
+                                scale: if contour { 1.3 } else { 1.8 },
                                 color_index: colour(info.color_token()),
                             });
                             sounding = true;
@@ -202,6 +240,11 @@ impl TileBuilder<'_> {
                 Draw::Text(text) => {
                     let group = item.groups.iter().find(|g| **g < 100).map_or(0, |g| *g as u8);
                     let (Some(position), false) = (position, self.should_skip_text(group)) else { continue };
+                    // The depth of a dredged area only when it fits in there:
+                    // a channel is a chain of small ones.
+                    if item.groups.contains(&DREDGED_AREA) && !has_room(text.text.len() as f64 * LETTER_MM) {
+                        continue;
+                    }
                     let lines = |mm: f64| (mm / TEXT_LINE_MM).round() as i32;
                     to.labels.push(TextParams {
                         position,
@@ -271,16 +314,20 @@ impl TileBuilder<'_> {
         let (Some(geom), Some(engine)) = (&feature.area_geometry, self.s52_engine) else { return };
         for (item, _) in items {
             let prio = priority(item);
-            let (mut colour, mut pattern) = (None, None);
+            let mut colour = None;
+            let pattern;
             match &item.draw {
-                Draw::Fill { colour: token, .. } => {
+                Draw::Fill { colour: token, transparency } => {
                     // "No data" only where no better chart has some.
                     let centre = area_bounds_global(geom, ctx.info.ref_lat, ctx.info.ref_lon)
                         .map(|b| [(b.min_x + b.max_x) / 2.0, (b.min_y + b.max_y) / 2.0]);
                     if token == "NODTA" && centre.is_some_and(|c| point_in_any_triangle(c, detailed_coverages)) {
                         return;
                     }
-                    colour = engine.get_color_index(token).map(u32::from);
+                    pattern = tint_name(token, *transparency).and_then(|name| crate::render::pattern_id_from_name(&name));
+                    if pattern.is_none() {
+                        colour = engine.get_color_index(token).map(u32::from);
+                    }
                 }
                 Draw::Pattern(name) => pattern = crate::render::pattern_id_from_name(&format!("{PREFIX}{name}")),
                 _ => continue,

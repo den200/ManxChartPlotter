@@ -154,6 +154,22 @@ fn atlas() -> Result<(PatternAtlasJson, image::RgbaImage), Box<dyn std::error::E
             };
             data.patterns.insert(format!("{}{name}", crate::iho::PREFIX), entry);
         }
+        // Cells of one colour that leave no gap: a see-through fill.
+        let tints = crate::iho::tints(&colours, 16);
+        let places = crate::iho::extend_sheet(&mut sheet, &tints.iter().map(|t| &t.2).collect::<Vec<_>>());
+        for ((name, colour, picture), rect) in tints.iter().zip(places) {
+            let entry = PatternEntry {
+                rect,
+                tile_size: picture.size.map(|px| (px as f32 / HPGL_SCALE) as u32),
+                pivot: [0; 2],
+                origin: [0; 2],
+                fill_type: "L".into(),
+                colour: colour.to_string(),
+                min_dist: 0,
+                max_dist: 0,
+            };
+            data.patterns.insert(name.clone(), entry);
+        }
     }
     Ok((data, sheet))
 }

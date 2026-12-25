@@ -779,7 +779,7 @@ fn dump_ir_mode(chart_path: &str, out_prefix: &str, limit: Option<usize>) {
         let depth_index =
             DepthAreaIndex::build(&chart.features, chart.header.ref_lat, chart.header.ref_lon);
         let chart_safety = engine.chart_safety_contour(&chart.features);
-        let s101 = engine.settings.s101.then(|| manx::iho::draw(&chart, &engine)).flatten();
+        let s101 = engine.settings.s101.then(|| manx::iho::draw(&chart, &engine, None)).flatten();
         if let Some(drawn) = &s101 {
             for complaint in &drawn.complaints {
                 eprintln!("{name}: {complaint}");

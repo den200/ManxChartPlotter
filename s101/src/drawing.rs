@@ -58,7 +58,34 @@ pub struct Item {
     pub priority: u8,
     /// Shown however far the chart is zoomed out.
     pub at_every_scale: bool,
+    /// When the object is there. Empty is always.
+    pub dates: Vec<Dates>,
     pub draw: Draw,
+}
+
+/// The first and the last day, as `20260401`, or `----0401` for every year.
+/// An unknown part is written `-`, and an unknown day is empty.
+pub type Dates = [String; 2];
+
+impl Item {
+    /// Whether the object is there on a day, written `20261225`. A season
+    /// can run over the new year.
+    pub fn is_there_on(&self, today: &str) -> bool {
+        let every_year = |d: &Dates| d.iter().any(|day| day.starts_with("----"));
+        let within = |[first, last]: &Dates| {
+            let from = if every_year(&[first.clone(), last.clone()]) { 4 } else { 0 };
+            let part = |day: &str| day.get(from..).unwrap_or("").to_owned();
+            let (today, first) = (part(today), part(&first.replace('-', "0")));
+            let last = if last.is_empty() { "9".repeat(8) } else { last.replace('-', "9") };
+            let last = part(&last);
+            if first > last { today >= first || today <= last } else { (first..=last).contains(&today) }
+        };
+        // One of the seasons, in one of the years.
+        [true, false].into_iter().all(|kind| {
+            let mut of_kind = self.dates.iter().filter(|d| every_year(d) == kind).peekable();
+            of_kind.peek().is_none() || of_kind.any(within)
+        })
+    }
 }
 
 /// `ScaleMinimum` of the rules for "at every scale".
@@ -69,6 +96,7 @@ struct State {
     groups: Vec<u32>,
     priority: u8,
     at_every_scale: bool,
+    dates: Vec<Dates>,
     stroke: Option<Stroke>,
     rotation: f64,
     true_north: bool,
@@ -98,6 +126,7 @@ pub(crate) fn parse(stream: &str) -> Vec<Item> {
             "ViewingGroup" => s.groups = value.split(',').filter_map(|v| v.trim().parse().ok()).collect(),
             "DrawingPriority" => s.priority = number(value).clamp(0.0, 30.0) as u8,
             "ScaleMinimum" => s.at_every_scale = value == EVERY_SCALE,
+            "Date" => s.dates.push([part().into(), part().into()]),
             "LineStyle" => {
                 let (_, interval, width, colour) = (part(), number(part()), number(part()), part());
                 let kind = match interval {
@@ -179,6 +208,7 @@ pub(crate) fn parse(stream: &str) -> Vec<Item> {
             groups: s.groups.clone(),
             priority: s.priority,
             at_every_scale: s.at_every_scale,
+            dates: s.dates.clone(),
             draw,
         }));
     }
@@ -202,9 +232,9 @@ mod tests {
              PointInstruction:LIGHTS11;ScaleMinimum:90000;DrawingPriority:3;ColorFill:DEPVS,0.5",
         );
         let symbol = Draw::Symbol { name: "LIGHTS11".into(), rotation: 45.0, true_north: true };
-        assert_eq!(items[0], Item { groups: vec![27010, 25020], priority: 24, at_every_scale: true, draw: symbol });
+        assert_eq!(items[0], Item { groups: vec![27010, 25020], priority: 24, at_every_scale: true, dates: vec![], draw: symbol });
         let fill = Draw::Fill { colour: "DEPVS".into(), transparency: 0.5 };
-        assert_eq!(items[1], Item { groups: vec![27010, 25020], priority: 3, at_every_scale: false, draw: fill });
+        assert_eq!(items[1], Item { groups: vec![27010, 25020], priority: 3, at_every_scale: false, dates: vec![], draw: fill });
     }
 
     #[test]
@@ -233,5 +263,31 @@ mod tests {
         let Draw::Text(text) = &items[0].draw else { panic!("no text: {items:?}") };
         assert_eq!((text.text.as_str(), text.offset, text.horizontal), ("a;b:c,d&e", [3.51, -7.02], 1));
         assert!(parse("TextInstruction:").is_empty(), "an empty text is nothing");
+    }
+
+    /// S-57 PERSTA and PEREND, DATSTA and DATEND: a season comes back every
+    /// year and can run over the new year; the days named belong to it.
+    #[test]
+    fn an_object_is_there_in_its_season() {
+        let there = |stream: &str, day: &str| parse(&format!("{stream};PointInstruction:X"))[0].is_there_on(day);
+        assert!(there("", "20261225"));
+        let summer = "Date:----0401,----1015;TimeValid:closedInterval";
+        for (day, is) in [("20260331", false), ("20260401", true), ("20291015", true), ("20261016", false)] {
+            assert_eq!(there(summer, day), is, "{day}");
+        }
+        let winter = "Date:----1101,----0315;TimeValid:closedInterval";
+        for (day, is) in [("20261225", true), ("20270315", true), ("20270316", false), ("20261031", false)] {
+            assert_eq!(there(winter, day), is, "{day}");
+        }
+        // A month with no day is all of the month.
+        assert!(there("Date:----04--,----09--", "20260930"));
+        assert!(!there("Date:----04--,----09--", "20261001"));
+        assert!(!there("Date:20270101;TimeValid:geSemiInterval", "20261225"));
+        assert!(there("Date:20270101;TimeValid:geSemiInterval", "20270101"));
+        assert!(there("Date:,20261225;TimeValid:leSemiInterval", "20261225"));
+        assert!(!there("Date:,20261224;TimeValid:leSemiInterval", "20261225"));
+        // In summer, and no more after 2026.
+        let last = format!("{summer};Date:,2026----;TimeValid:leSemiInterval");
+        assert!(there(&last, "20260701") && !there(&last, "20261225") && !there(&last, "20270701"));
     }
 }

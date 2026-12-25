@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use s101::symbols::{colours, Colours, Drawings, Symbol};
 use s101::{Draw, Item, Object, Primitive, Rules, Settings};
 
-use crate::s52::settings::{metres, DepthShadeMode};
+use crate::s52::settings::{metres, DepthShadeMode, DepthUnit};
 use crate::s52::{DisplayCategory, S52Engine};
 use crate::senc::{s57_code_to_acronym, AttributeValue, ChartData, FeatureType};
 
@@ -67,6 +67,26 @@ pub fn drawings() -> Option<&'static Drawings> {
             available().then(load).flatten()
         })
         .as_ref()
+}
+
+/// The see-through fills of the rules: colour and transparency.
+const TINTS: [(&str, f64); 3] = [("CHGRF", 0.5), ("NODTA", 0.5), ("TRFCF", 0.75)];
+
+/// The name of a see-through fill among the patterns, which is how Manx
+/// draws one. `None` when the colour hides what is below.
+pub fn tint_name(colour: &str, transparency: f64) -> Option<String> {
+    (transparency > 0.0).then(|| format!("{PREFIX}{colour},{transparency}"))
+}
+
+/// Name, colour and a patch of each see-through fill.
+pub fn tints(colours: &Colours, size: u32) -> Vec<(String, &'static str, s101::symbols::Picture)> {
+    let patch = |(colour, transparency): (&'static str, f64)| {
+        let [r, g, b] = *colours.get(colour)?;
+        let pixel = [r, g, b, ((1.0 - transparency) * 255.0).round() as u8];
+        let rgba = pixel.repeat((size * size) as usize);
+        Some((tint_name(colour, transparency)?, colour, s101::symbols::Picture { size: [size; 2], rgba }))
+    };
+    TINTS.into_iter().filter_map(patch).collect()
 }
 
 /// The colours of the IHO's symbols in one of Manx's palettes.
@@ -232,12 +252,15 @@ pub fn to_s52(item: &Item) -> String {
 }
 
 /// Whether the mariner has this switched on.
-fn is_shown(item: &Item, class: &str, engine: &S52Engine) -> bool {
+fn is_shown(item: &Item, class: &str, engine: &S52Engine, today: Option<&str>) -> bool {
     let s = &engine.settings;
     // Extras that S-52 leaves off until asked for, and Manx has no switch
-    // for: the shallow water pattern, "more information", "has a date", and
-    // the labels of contours.
-    if item.groups.iter().any(|g| matches!(g, 90000 | 90020 | 90021 | 90022 | 90030 | 90031)) {
+    // for: the shallow water pattern, "more information" and "has a date".
+    // The label of the safety contour (90030) is that of the contour itself.
+    if item.groups.iter().any(|g| matches!(g, 90000 | 90020 | 90021 | 90022 | 90030)) {
+        return false;
+    }
+    if today.is_some_and(|day| !item.is_there_on(day)) {
         return false;
     }
     match class {
@@ -329,15 +352,50 @@ fn settings_for(engine: &S52Engine) -> Settings {
     }
 }
 
-/// Runs the rules over a chart.
-pub fn draw(chart: &ChartData, engine: &S52Engine) -> Option<Drawn> {
+/// The day on board, `20261225`. `None` when the clock is plainly wrong, as
+/// on a Pi that has not found the time yet: then no season is over.
+fn today(now: chrono::DateTime<chrono::Local>) -> Option<String> {
+    use chrono::Datelike;
+    (now.year() >= 2026).then(|| now.format("%Y%m%d").to_string())
+}
+
+/// Makes a text of the rules short enough for a chart.
+fn tidy(text: &mut String, class: &str, feature: &crate::senc::Feature, engine: &S52Engine) {
+    // "by" and "bn" before the names of buoys and beacons say what the
+    // symbol shows.
+    if let Some(name) = text.strip_prefix("by ").or(text.strip_prefix("bn ")) {
+        *text = name.to_owned();
+    }
+    // `4.7m (20250421)`: the year will do, and the depth in the mariner's
+    // unit, like the soundings beside it.
+    if let ("DRGARE", Some(depth)) = (class, feature.attribute_float("DRVAL1")) {
+        let info = crate::s52::sndfrm02(depth, feature, &engine.settings);
+        let tenths = info.decimal_digit.map(|d| format!(".{d}")).unwrap_or_default();
+        let sign = if depth < 0.0 { "-" } else { "" };
+        let unit = match engine.settings.depth_unit {
+            DepthUnit::Meters => "m",
+            DepthUnit::Feet => "ft",
+            DepthUnit::Fathoms => "fm",
+        };
+        let year = text.split_once('(').and_then(|(_, date)| date.get(..4)).map(|y| format!(" ({y})")).unwrap_or_default();
+        *text = format!("{sign}{}{tenths} {unit}{year}", info.whole_part);
+    }
+}
+
+/// Runs the rules over a chart, for a day or for any.
+pub fn draw(chart: &ChartData, engine: &S52Engine, today: Option<&str>) -> Option<Drawn> {
     let cell = Cell::new(chart);
     let drawn = crate::guard::caught("the S-101 rules", || rules()?.draw(&cell, &settings_for(engine)).map_err(|e| log::warn!("{e}")).ok());
     let mut drawn = drawn.ok().flatten()?;
     let mut edges: HashMap<u32, u8> = HashMap::new();
     for (i, items) in drawn.objects.iter_mut().enumerate() {
         let object = &cell.objects[i];
-        items.retain(|item| is_shown(item, &object.class, engine));
+        items.retain(|item| is_shown(item, &object.class, engine, today));
+        for item in items.iter_mut() {
+            if let Draw::Text(text) = &mut item.draw {
+                tidy(&mut text.text, &object.class, &chart.features[i], engine);
+            }
+        }
         for item in items.iter() {
             let along = match &item.draw {
                 Draw::Stroke { edges, .. } if !edges.is_empty() => edges,
@@ -366,7 +424,8 @@ pub fn drawn(id: u64, chart: &ChartData, engine: &S52Engine) -> Option<Arc<Drawn
     if !engine.settings.s101 || !available() {
         return None;
     }
-    let settings = format!("{:?}", engine.settings);
+    let today = today(chrono::Local::now());
+    let settings = format!("{today:?} {:?}", engine.settings);
     let slot = {
         let mut kept = KEPT_CHARTS.lock().unwrap();
         let found = kept.iter().position(|(i, s, _)| *i == id && *s == settings);
@@ -379,7 +438,7 @@ pub fn drawn(id: u64, chart: &ChartData, engine: &S52Engine) -> Option<Arc<Drawn
         }
         slot
     };
-    slot.get_or_init(|| draw(chart, engine).map(Arc::new)).clone()
+    slot.get_or_init(|| draw(chart, engine, today.as_deref()).map(Arc::new)).clone()
 }
 
 #[cfg(test)]
@@ -457,9 +516,64 @@ mod tests {
         let chart = ChartData::parse(crate::s57::senc_encode::encode(&cell)).unwrap();
         let engine = S52Engine::load("assets/s52/chartsymbols.xml").unwrap();
         let start = std::time::Instant::now();
-        let drawn = draw(&chart, &engine).expect("the IHO files are there");
+        let drawn = draw(&chart, &engine, None).expect("the IHO files are there");
         eprintln!("{} features in {:?}", chart.features.len(), start.elapsed());
         assert_eq!(drawn.complaints, Vec::<String>::new());
         assert!(drawn.features.iter().filter(|f| !f.is_empty()).count() > chart.features.len() / 2);
+    }
+
+    #[test]
+    fn a_wrong_clock_hides_nothing() {
+        use chrono::TimeZone;
+        let at = |year| chrono::Local.with_ymd_and_hms(year, 7, 1, 12, 0, 0).unwrap();
+        assert_eq!(today(at(1970)), None);
+        assert_eq!(today(at(2027)).as_deref(), Some("20270701"));
+    }
+
+    /// 4.7 m is 15.4 ft and 2.57 fathoms.
+    #[test]
+    fn texts_are_short_and_in_the_mariners_unit() {
+        let mut engine = S52Engine::load("assets/s52/chartsymbols.xml").unwrap();
+        let mut area = crate::senc::Feature {
+            type_code: 46,
+            object_class: crate::senc::ObjectClass::Other,
+            feature_type: FeatureType::Area,
+            attributes: Default::default(),
+            area_geometry: None,
+            point_geometry: None,
+            line_geometry: None,
+            multipoint_geometry: None,
+        };
+        area.attributes.insert("DRVAL1", AttributeValue::Float(4.7));
+        for (unit, text) in [(DepthUnit::Meters, "4.7 m (2025)"), (DepthUnit::Feet, "15 ft (2025)"), (DepthUnit::Fathoms, "2.5 fm (2025)")] {
+            engine.settings.depth_unit = unit;
+            let mut label = "4.7m (20250421)".to_owned();
+            tidy(&mut label, "DRGARE", &area, &engine);
+            assert_eq!(label, text);
+        }
+        for (long, short) in [("by Middelgrund N", "Middelgrund N"), ("bn 7", "7"), ("Byfjorden", "Byfjorden")] {
+            let mut name = long.to_owned();
+            tidy(&mut name, "BOYLAT", &area, &engine);
+            assert_eq!(name, short);
+        }
+    }
+
+    /// Every see-through fill that the rules name must have its patch.
+    #[test]
+    #[ignore = "needs the IHO files: tools/fetch_s101.sh"]
+    fn every_see_through_fill_is_known() {
+        let mut found = 0;
+        for file in std::fs::read_dir(Path::new(FOLDER).join("Rules")).unwrap() {
+            let rules = std::fs::read(file.unwrap().path()).unwrap();
+            for fill in String::from_utf8_lossy(&rules).split("ColorFill:").skip(1) {
+                let end = fill.find(|c: char| !(c.is_ascii_alphanumeric() || ",.".contains(c))).unwrap_or(fill.len());
+                if let Some((colour, transparency)) = fill[..end].split_once(',') {
+                    let name = tint_name(colour, transparency.parse().unwrap()).unwrap();
+                    assert!(crate::render::pattern_id_from_name(&name).is_some(), "{name}");
+                    found += 1;
+                }
+            }
+        }
+        assert!(found >= 4, "{found}");
     }
 }

@@ -320,11 +320,18 @@ pub struct Drawings {
     pub patterns: Vec<(String, Pattern)>,
 }
 
+/// Two lines in one, for things that are not on a chart: a highlight and the
+/// edge of a change of scale.
+const NOT_USED: [&str; 2] = ["INDHLT02", "SCLBDY51"];
+
 fn folder<T>(folder: &Path, extension: &str, parse: impl Fn(&str) -> Result<T, String>) -> Result<Vec<(String, T)>, String> {
     let mut all = Vec::new();
     for entry in fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))? {
         let path = entry.map_err(|e| e.to_string())?.path();
         let (Some(name), true) = (path.file_stem(), path.extension().is_some_and(|e| e == extension)) else { continue };
+        if NOT_USED.iter().any(|n| name == *n) {
+            continue;
+        }
         let read = fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| parse(&text));
         match read {
             Ok(drawing) => all.push((name.to_string_lossy().into_owned(), drawing)),

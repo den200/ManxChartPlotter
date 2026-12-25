@@ -26,5 +26,14 @@ cargo test --lib iho:: -- --include-ignored
 MANX_S101=1 manx --dump-ir CHARTS OUT    # adds "s101" to each object
 ```
 
-Not there yet: transparent fills, dates of seasonal objects, and labels on
-contours. Depths are Manx's own text and not the IHO's digits.
+Manx differs from the IHO's rules on purpose in this:
+
+- Depths of dangers, contours and dredged areas are Manx's own text, in the
+  mariner's unit. The IHO's digits are always metres.
+- A dredged area names its depth and year, and only where that fits inside it.
+- "by" and "bn" before the names of buoys and beacons are left out.
+- Objects out of their season are not drawn. When the clock is plainly wrong
+  all are.
+- Light sectors are half the size, as in the S-52 engine.
+- The shallow water pattern and the marks for "more information" and "has a
+  date" are off, as S-52 has them until asked for.
