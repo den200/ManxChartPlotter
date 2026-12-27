@@ -209,19 +209,19 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], sound_fails: bool, actions: &
             egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
                 ui.set_max_width(area.width().min(560.0) - 24.0);
                 // The button first, so that no number of alarms can push it
-                // off the bottom of the screen.
-                if ringing {
-                    if ui
-                        .button(RichText::new("  Silence  ").strong())
-                        .on_hover_text("Stop the sound. The alarm stays here until it clears.")
-                        .clicked()
-                    {
-                        actions.push(UiAction::AlarmsSilence);
-                    }
-                    ui.add_space(4.0);
-                }
-                for a in shown {
+                // off the bottom of the screen. On the first alarm's row, for
+                // a low screen has the way back to the MOB to show as well.
+                for (i, a) in shown.iter().enumerate() {
                     ui.horizontal_wrapped(|ui| {
+                        if i == 0
+                            && ringing
+                            && ui
+                                .button(RichText::new("  Silence  ").strong())
+                                .on_hover_text("Stop the sound. The alarm stays here until it clears.")
+                                .clicked()
+                        {
+                            actions.push(UiAction::AlarmsSilence);
+                        }
                         ui.label(RichText::new(a.title).strong().color(theme.on_signal));
                         ui.label(RichText::new(&a.message).color(theme.on_signal));
                     });
@@ -285,12 +285,19 @@ pub fn mob_panel(
     safety: &mut SafetyView,
     actions: &mut Vec<UiAction>,
 ) {
+    // Above the button, and above whatever has risen at the bottom since.
+    let over_button = area.bottom() - if crate::render::ui::phone(ctx) { 10.0 } else { 76.0 };
+    let bottom = over_button.min(ctx.available_rect().bottom() - 10.0);
     egui::Area::new(egui::Id::new("mob-panel"))
-        .fixed_pos(egui::pos2(area.left() + 10.0, area.bottom() - if crate::render::ui::phone(ctx) { 10.0 } else { 76.0 }))
+        .fixed_pos(egui::pos2(area.left() + 10.0, bottom))
         .pivot(Align2::LEFT_BOTTOM)
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).stroke(Stroke::new(2.0_f32, mob_red())).show(ui, |ui| {
+            // All in one row on a low wide screen, where height is scarce.
+            let row = area.height() < 480.0 && area.width() > 760.0;
+            let frame = egui::Frame::popup(ui.style()).stroke(Stroke::new(2.0_f32, mob_red()));
+            let body = |ui: &mut egui::Ui| {
+                ui.set_max_width(area.width() - 40.0);
                 let since = mob.elapsed_s.map_or(String::new(), |t| format!("  {:02}:{:02}", t / 60, t % 60));
                 ui.label(
                     RichText::new(format!("MAN OVERBOARD{since}"))
@@ -315,10 +322,10 @@ pub fn mob_panel(
                         );
                     }
                     _ if mob.at.is_none() => {
-                        ui.label("Marked without a position fix — steer by the spotter.");
+                        ui.label("No position. Steer by the spotter.");
                     }
                     _ => {
-                        ui.label("No position fix now — steer by the spotter.");
+                        ui.label("No position. Steer by the spotter.");
                     }
                 }
                 ui.horizontal(|ui| {
@@ -331,7 +338,8 @@ pub fn mob_panel(
                         actions.push(UiAction::MobClear);
                     }
                 });
-            });
+            };
+            frame.show(ui, |ui| if row { ui.horizontal_wrapped(body) } else { ui.vertical(body) });
         });
 }
 

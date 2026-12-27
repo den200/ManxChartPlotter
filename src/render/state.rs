@@ -4590,6 +4590,47 @@ impl Drop for RenderState {
     }
 }
 
+impl super::hand::Chart for RenderState {
+    fn covered(&self, x: f32, y: f32) -> bool {
+        self.ui_covers(x, y)
+    }
+    fn grab(&mut self, x: f32, y: f32) -> bool {
+        self.route_drag_begin(x, y)
+    }
+    fn carry(&mut self, x: f32, y: f32) {
+        self.route_drag_to(x, y);
+        self.mark_dirty();
+    }
+    fn let_go(&mut self) {
+        self.core.route_drag_end();
+        self.mark_dirty();
+    }
+    fn tap(&mut self, x: f32, y: f32) {
+        self.tap_at_screen(x, y);
+    }
+    fn drag(&mut self, dx: f32, dy: f32) {
+        // Taking the chart in hand takes it off follow, or the next fix
+        // would undo the drag.
+        self.release_follow();
+        self.pan(dx, dy);
+    }
+    fn pan(&mut self, dx: f32, dy: f32) {
+        self.camera.pan(dx, dy);
+        self.mark_dirty();
+    }
+    fn zoom(&mut self, factor: f32, x: f32, y: f32) {
+        self.camera.zoom_at(factor, x, y);
+        self.mark_dirty();
+    }
+    fn twist(&mut self, angle: f64, x: f32, y: f32) {
+        self.twist_chart(angle, x, y);
+    }
+    fn held_at(&self) -> Option<(f32, f32)> {
+        let middle = (self.camera.viewport_width * 0.5, self.camera.viewport_height * 0.5);
+        self.core.follow_on().then_some(middle)
+    }
+}
+
 #[cfg(test)]
 mod slot_tests {
     /// On every alignment a device may ask for, slots neither overlap nor
@@ -4938,4 +4979,3 @@ mod sample_grid_tests {
         assert_eq!(g.fade(coarse, 64.0), 1.0);
     }
 }
-

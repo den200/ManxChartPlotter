@@ -364,7 +364,7 @@ fn choices(ui: &mut egui::Ui, view: &mut SheetView, field: &crate::render::ui::W
     {
         actions.push(UiAction::WeatherRefreshHere);
     }
-    ui.menu_button("Show", |ui| {
+    let menu = ui.menu_button("Show", |ui| {
         ui.label(RichText::new("On the chart").weak());
         for (on, name, action) in [
             (field.fill, "Wind as colours", UiAction::WindFillToggle),
@@ -385,6 +385,7 @@ fn choices(ui: &mut egui::Ui, view: &mut SheetView, field: &crate::render::ui::W
             }
         }
     });
+    crate::render::ui::menu_drawn(ui.ctx(), menu);
 }
 
 /// Earlier, now, later. `backwards`: into a row that fills from the right.

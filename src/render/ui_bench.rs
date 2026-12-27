@@ -16,6 +16,8 @@ pub struct Bench {
     /// The words of the last frame, where they stand, and the part of the
     /// screen they may show in.
     words: Vec<(String, Rect, Rect)>,
+    /// The same, line by line.
+    lines: Vec<(String, Rect)>,
 }
 
 impl Bench {
@@ -25,7 +27,7 @@ impl Bench {
         super::ui::style(&ctx);
         let mut views = Views::default();
         views.safety.notice_accepted = u32::MAX;
-        Self { ctx, screen: Rect::from_min_size(Pos2::ZERO, size.into()), views, words: Vec::new() }
+        Self { ctx, screen: Rect::from_min_size(Pos2::ZERO, size.into()), views, words: Vec::new(), lines: Vec::new() }
     }
 
     fn state(&self) -> UiState<'static> {
@@ -47,8 +49,9 @@ impl Bench {
         let (views, fleet) = (&mut self.views, crate::signalk::Fleet::default());
         let output = self.ctx.run(input, |ctx| super::ui_panels::build(ctx, state, views, &fleet, &mut actions));
         self.words.clear();
+        self.lines.clear();
         for shape in &output.shapes {
-            collect(&shape.shape, shape.clip_rect, &mut self.words);
+            collect(&shape.shape, shape.clip_rect, &mut self.words, &mut self.lines);
         }
         actions
     }
@@ -125,15 +128,42 @@ impl Bench {
         out
     }
 
+    /// Words written over other words.
+    pub fn piled_up(&self) -> Vec<String> {
+        let seen: Vec<(&str, Rect)> = self
+            .lines
+            .iter()
+            .map(|(t, r)| (t.as_str(), r.intersect(self.screen)))
+            .filter(|(t, r)| r.is_positive() && !t.trim().is_empty())
+            .collect();
+        let mut out = Vec::new();
+        for (i, (a, ra)) in seen.iter().enumerate() {
+            for (b, rb) in &seen[i + 1..] {
+                let both = ra.intersect(*rb);
+                if both.width() > 3.0 && both.height() > 3.0 {
+                    out.push(format!("\"{a}\" and \"{b}\" at {both:?}"));
+                }
+            }
+        }
+        out
+    }
+
     pub fn corner(&self) -> Pos2 {
         pos2(self.screen.left() + 3.0, self.screen.top() + 3.0)
     }
 }
 
-fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>, lines: &mut Vec<(String, Rect)>) {
     match shape {
-        egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), clip)),
-        egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out)),
+        egui::Shape::Text(t) => {
+            out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), clip));
+            for row in &t.galley.rows {
+                let words = row.glyphs.iter().map(|g| g.chr).collect::<String>();
+                let ink = row.glyphs.iter().fold(Rect::NOTHING, |r, g| r.union(g.logical_rect()));
+                lines.push((words, ink.translate(t.pos.to_vec2()).intersect(clip)));
+            }
+        }
+        egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, clip, out, lines)),
         _ => {}
     }
 }
@@ -302,6 +332,199 @@ mod tests {
         assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
+    /// The windows with something in them: long names, many of them, a
+    /// question standing. Empty they fitted; bought charts did not.
+    fn filled(v: &mut Views, state: &mut UiState) {
+        use super::super::ui::{FreeRow, PendingDownload};
+        use super::super::ui_logbook::{DayDetail, DayRow};
+        use super::super::ui_routes::{RouteRow, RouteWaypointRow};
+        use crate::shop::types::{Chart, Quantity, Slot};
+        v.shop.signed_in = true;
+        v.shop.email = "skipper@example-harbour.dk".into();
+        v.shop.system_name = Some("saloon-raspberry".into());
+        v.shop.systems = vec!["saloon-raspberry".into(), "sgl0123abcd".into(), "chart-table-laptop".into()];
+        v.shop.status = "The shop's answer could not be read. Try again in a minute, or sign in again.".into();
+        v.shop.charts = (0..6)
+            .map(|i| Chart {
+                id: i.to_string(),
+                name: "Denmark, Kattegat and the Western Baltic vector charts 2026".into(),
+                purchased: "2026-05-01".into(),
+                expires: "2027-05-01".into(),
+                expired: i == 2,
+                edition: crate::shop::types::Edition { year: 2026, major: 12, minor: 3 },
+                max_slots: 2,
+                quantities: vec![Quantity {
+                    id: "q".into(),
+                    slots: vec![Slot { assigned_system: "chart-table-laptop".into(), ..Default::default() }],
+                }],
+                ..Default::default()
+            })
+            .collect();
+        v.shop.grants.insert("1".into(), "Answered: this chart set is ready, 214 MB to download".into());
+        v.shop.pending = Some(PendingDownload {
+            chart_id: "1".into(),
+            chart_name: "Denmark, Kattegat and the Western Baltic vector charts 2026".into(),
+            because: "A newer edition is out.".into(),
+            new_slot: true,
+            slot_note: Some("This uses one of 2 licence slots, for good.".into()),
+            understood: false,
+            accepted: false,
+        });
+        v.free.folder = "/home/skipper/.local/share/manx/charts/noaa".into();
+        v.free.status = "Download failed: the server did not answer for a minute".into();
+        let newer = crate::shop::noaa::Remote { size: 214_000_000, last_modified: "b".into() };
+        let have = crate::shop::noaa::Installed { downloaded: "2026-12-01".into(), last_modified: "a".into() };
+        v.free.rows = [("MA", "Massachusetts"), ("PO", "Pacific islands"), ("NC", "North Carolina"), ("NY", "New York")]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (code, name))| FreeRow {
+                code,
+                name,
+                remote: Some(newer.clone()),
+                installed: (i < 2).then(|| have.clone()),
+            })
+            .collect();
+        v.free.active = Some(("NC".into(), 100_000_000, 214_000_000));
+        v.free.confirm_remove = Some("PO".into());
+        v.charts.at = "/home/skipper/very/long/way/down/to/the/charts/of/denmark".into();
+        v.charts.scanned = Some(v.charts.at.clone());
+        v.charts.entries = vec!["oeuSENC-DK-2026-12-3-base-hp".into(); 9];
+        v.charts.cells = 600;
+        v.charts.cells_partial = true;
+
+        let id = |n| uuid::Uuid::from_u128(n);
+        let waypoints: Vec<_> = (0..7)
+            .map(|i| RouteWaypointRow {
+                id: id(100 + i),
+                name: "WP 12".into(),
+                lat: 42.5,
+                lon: -170.85,
+                leg: (i > 0).then_some((123.45, 279.0)),
+            })
+            .collect();
+        v.routes.rows = (0..3)
+            .map(|i| RouteRow {
+                id: id(i),
+                name: if i == 1 { "Outer way".into() } else { "Sail to Marblehead Harbor and back by the outer way".into() },
+                legs: 6,
+                distance_nm: 1234.5,
+                active: i == 0,
+                visible: true,
+                provenance: Some("GFS run 2026-08-01 06Z · built-in cruiser, 38 ft".into()),
+                waypoints: waypoints.clone(),
+            })
+            .collect();
+        v.routes.status = "Added 3 routes from the boat's Signal K server".into();
+        v.routes.undo = Some("Moved Marblehead Harbor entrance".into());
+
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 30).unwrap();
+        let row = DayRow { day, summary: Default::default(), notes: 2, bytes: 48_000 };
+        let note = |text: &str| crate::nav::logbook::Note { t: 1_790_000_000, lat: None, lon: None, text: text.into() };
+        state.logbook.days = vec![row.clone(); 20];
+        state.logbook.today = Some(row.clone());
+        state.logbook.message = Some("Saved /home/skipper/Downloads/manx-log-2026-09-30.gpx".into());
+        state.logbook.detail = Some(DayDetail {
+            row,
+            notes: vec![note("Reefed. Swell from the north-west, everybody well, tea at four and the genoa sheet chafed.")],
+        });
+    }
+
+    const EVERY: [[f32; 2]; 6] = [TABLET, [800.0, 480.0], PHONE, PHONE_SIDEWAYS, [360.0, 640.0], [320.0, 568.0]];
+
+    #[test]
+    fn no_window_full_of_data_is_cut_off() {
+        use super::super::ui::ChartsTab;
+        let route = Some(uuid::Uuid::from_u128(1));
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 9, 30);
+        type Open = Box<dyn Fn(&mut Views)>;
+        let step = |n: u8| -> Open {
+            Box::new(move |v| {
+                v.shop.open = true;
+                v.shop.step = Some(n);
+            })
+        };
+        let tab = |t: ChartsTab| -> Open {
+            Box::new(move |v| {
+                v.shop.open = true;
+                v.charts.tab = t;
+            })
+        };
+        let windows: Vec<(&str, Open)> = vec![
+            ("sign in", Box::new(|v| (v.shop.open, v.shop.signed_in) = (true, false))),
+            ("system", step(2)),
+            ("bought charts", step(3)),
+            ("free charts", tab(ChartsTab::Free)),
+            ("folder", tab(ChartsTab::Folder)),
+            ("routes", Box::new(|v| v.routes.open = true)),
+            ("route list", Box::new(move |v| (v.routes.open, v.routes.editing) = (true, route))),
+            ("drawing", Box::new(move |v| (v.routes.selected, v.routes.editing) = (Some(1), route))),
+            ("log", Box::new(|v| v.logbook.open = true)),
+            ("log day", Box::new(move |v| (v.logbook.open, v.logbook.selected) = (true, day))),
+        ];
+        let mut bad = Vec::new();
+        for size in EVERY {
+            for (name, open) in &windows {
+                let mut b = Bench::new(size);
+                let mut state = b.state();
+                filled(&mut b.views, &mut state);
+                open(&mut b.views);
+                (0..4).for_each(|_| drop(b.show(&state, Vec::new())));
+                for what in b.cut_off() {
+                    bad.push(format!("{name} on {size:?}: {what}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Everything that can stand on the chart at once: the card of a tap, a
+    /// route followed, the forecast, a person overboard, alarms.
+    #[test]
+    fn what_stands_on_the_chart_does_not_stand_on_top_of_itself() {
+        use super::super::ui_safety::{AlarmLine, AnchorView, MobView};
+        let at = crate::geo::LatLon::new(42.6, -70.4);
+        let mut bad = Vec::new();
+        for &size in &EVERY[..5] {
+            for mix in 0..128 {
+                let on = |bit: u32| mix & (1 << bit) != 0;
+                let mut b = Bench::new(size);
+                let mut state = b.state();
+                if on(0) {
+                    state.mob = Some(MobView { at: Some(at), bearing_deg: Some(211.0), distance_m: Some(4200.0), elapsed_s: Some(754), own: None });
+                }
+                if on(1) {
+                    state.picked = Some(&[]);
+                    state.pick_geo = Some([42.34, -70.95]);
+                }
+                if on(2) {
+                    b.views.routes.guidance_waiting = Some("Waiting for the boat's position".into());
+                }
+                if on(3) {
+                    b.views.sheet.show = true;
+                }
+                if on(4) {
+                    state.alarms = vec![
+                        AlarmLine { title: "SHALLOW WATER", message: "1.8 m under the keel".into(), acknowledged: false },
+                        AlarmLine { title: "COLLISION", message: "NORDIC STAR in 7 min, 0.1 NM".into(), acknowledged: true },
+                    ];
+                }
+                if on(6) {
+                    // Marked without a position, and asked to clear it.
+                    let Some(mob) = &mut state.mob else { continue };
+                    (mob.at, mob.bearing_deg, mob.distance_m) = (None, None, None);
+                }
+                if on(5) {
+                    state.anchor = Some(AnchorView { at, radius_m: 40.0, distance_m: Some(3.0) });
+                }
+                (0..4).for_each(|_| drop(b.show(&state, Vec::new())));
+                for what in b.piled_up().into_iter().chain(b.cut_off()) {
+                    bad.push(format!("{mix:07b} on {size:?}: {what}"));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} of them\n{}", bad.len(), bad.join("\n"));
+    }
+
     /// A phone's bottom row: MOB and the four, whole, whatever is open; and
     /// one window at a time over the chart.
     #[test]
@@ -327,6 +550,26 @@ mod tests {
             assert!(b.views.search.open && !b.views.boat.open, "one at a time");
             assert!(b.tap("MOB").iter().any(|a| matches!(a, UiAction::MobMark)), "never covered");
         }
+    }
+
+    /// The card of a tap and a window share a phone's little room no better
+    /// than two windows do.
+    #[test]
+    fn on_a_phone_a_window_and_the_card_of_a_tap_replace_each_other() {
+        let mut b = Bench::new(PHONE);
+        b.views.boat.open = true;
+        b.settle();
+        let card = |b: &Bench, id| UiState { picked: Some(&[]), pick_geo: Some([42.3, -70.9]), pick_id: id, ..b.state() };
+        let first = card(&b, 1);
+        assert_eq!(b.show(&first, vec![]), []);
+        assert!(!b.views.boat.open);
+        b.views.shop.open = true;
+        assert_eq!(b.show(&first, vec![]), [UiAction::DismissPick]);
+        b.settle();
+        assert!(b.views.shop.open);
+        let second = card(&b, 2);
+        assert_eq!(b.show(&second, vec![]), []);
+        assert!(!b.views.shop.open);
     }
 
     /// The Pi's panel and a tablet keep the bar along the top.

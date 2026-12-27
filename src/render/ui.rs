@@ -1470,6 +1470,24 @@ pub struct Ui {
     chart_area: Option<egui::Rect>,
 }
 
+fn open_menu_id() -> egui::Id {
+    egui::Id::new("open-menu")
+}
+
+/// A menu's button drawn: `open` says whether its menu is.
+pub(super) fn menu_drawn<R>(ctx: &egui::Context, menu: egui::InnerResponse<Option<R>>) {
+    if menu.inner.is_some() {
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| d.insert_temp(open_menu_id(), pass));
+    }
+}
+
+/// Whether a menu or a drop-down list was open in the frame on the screen.
+fn menu_is_open(ctx: &egui::Context) -> bool {
+    let last = ctx.data(|d| d.get_temp::<u64>(open_menu_id()));
+    ctx.memory(|m| m.any_popup_open()) || last.is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
+}
+
 impl Ui {
     pub fn new(
         device: &wgpu::Device,
@@ -1557,7 +1575,13 @@ impl Ui {
     /// Whether a physical-pixel position is under the interface: a window
     /// or area, or one of the panels round the edge. The same test egui's
     /// `is_pointer_over_area` makes, for a position rather than the pointer.
+    ///
+    /// With a menu open the whole screen is: the tap beside it closes it,
+    /// and is not also a tap on the chart.
     pub fn covers(&self, x: f32, y: f32) -> bool {
+        if menu_is_open(&self.ctx) {
+            return true;
+        }
         let ppp = self.ctx.pixels_per_point().max(0.01);
         self.covers_point(egui::pos2(x / ppp, y / ppp))
     }
@@ -1716,7 +1740,12 @@ impl Edges {
     }
 
     /// Keep every panel and window clear of them.
-    fn reserve(self, ctx: &egui::Context) {
+    fn reserve(mut self, ctx: &egui::Context) {
+        // The keyboard comes up over the lower half and winit does not say
+        // how far; the field being typed in moves above it.
+        if cfg!(any(target_os = "ios", target_os = "android")) && ctx.wants_keyboard_input() {
+            self.bottom = self.bottom.max(ctx.screen_rect().height() * 0.45);
+        }
         let bare = || egui::Frame::none();
         if self.top > 0.5 {
             egui::TopBottomPanel::top("edge-top")
