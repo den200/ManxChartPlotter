@@ -17,64 +17,66 @@ pub struct Known {
     /// Short enough for a tile on a phone-sized bar.
     pub label: &'static str,
     pub quantity: Quantity,
+    /// What it is, in words, for the list it is chosen from.
+    pub about: &'static str,
 }
 
 macro_rules! known {
-    ($($path:literal => $label:literal, $q:ident;)*) => {
+    ($($path:literal => $label:literal, $q:ident $about:literal;)*) => {
         pub const KNOWN: &[Known] = &[
-            $(Known { path: $path, label: $label, quantity: Quantity::$q },)*
+            $(Known { path: $path, label: $label, quantity: Quantity::$q, about: $about },)*
         ];
     };
 }
 
 known! {
     // The four a helm looks at, and the order they are usually read in.
-    "navigation.speedOverGround"        => "SOG",        Speed;
-    "navigation.courseOverGroundTrue"   => "COG",        Angle;
-    "navigation.headingTrue"            => "HDG",        Angle;
-    "navigation.headingMagnetic"        => "HDG M",      Angle;
-    "environment.depth.belowTransducer" => "Depth",      Depth;
-    "environment.depth.belowKeel"       => "Below keel", Depth;
-    "environment.depth.belowSurface"    => "Depth surf", Depth;
+    "navigation.speedOverGround"        => "SOG",        Speed "speed over the ground";
+    "navigation.courseOverGroundTrue"   => "COG",        Angle "course over the ground, true";
+    "navigation.headingTrue"            => "HDG",        Angle "heading, true";
+    "navigation.headingMagnetic"        => "HDG M",      Angle "heading, magnetic";
+    "environment.depth.belowTransducer" => "Depth",      Depth "depth under the sounder";
+    "environment.depth.belowKeel"       => "Below keel", Depth "depth under the keel";
+    "environment.depth.belowSurface"    => "Depth surf", Depth "depth from the surface";
 
     // Sailing.
-    "environment.wind.speedApparent"    => "AWS",        Speed;
-    "environment.wind.angleApparent"    => "AWA",        RelativeAngle;
-    "environment.wind.speedTrue"        => "TWS",        Speed;
-    "environment.wind.angleTrueWater"   => "TWA",        RelativeAngle;
-    "environment.wind.directionTrue"    => "TWD",        Angle;
-    "navigation.speedThroughWater"      => "STW",        Speed;
-    "navigation.rateOfTurn"             => "ROT",        RateOfTurn;
-    "steering.rudderAngle"              => "Rudder",     RelativeAngle;
-    "navigation.attitude.roll"          => "Heel",       RelativeAngle;
-    "navigation.attitude.pitch"         => "Pitch",      RelativeAngle;
-    "navigation.magneticVariation"      => "Variation",  RelativeAngle;
+    "environment.wind.speedApparent"    => "AWS",        Speed "wind speed on board";
+    "environment.wind.angleApparent"    => "AWA",        RelativeAngle "wind angle on board";
+    "environment.wind.speedTrue"        => "TWS",        Speed "true wind speed";
+    "environment.wind.angleTrueWater"   => "TWA",        RelativeAngle "true wind angle to the bow";
+    "environment.wind.directionTrue"    => "TWD",        Angle "where the true wind comes from";
+    "navigation.speedThroughWater"      => "STW",        Speed "speed through the water";
+    "navigation.rateOfTurn"             => "ROT",        RateOfTurn "how fast she turns";
+    "steering.rudderAngle"              => "Rudder",     RelativeAngle "rudder angle";
+    "navigation.attitude.roll"          => "Heel",       RelativeAngle "how far she heels";
+    "navigation.attitude.pitch"         => "Pitch",      RelativeAngle "bow up or down";
+    "navigation.magneticVariation"      => "Variation",  RelativeAngle "compass variation here";
 
     // Water and weather.
-    "environment.water.temperature"     => "Sea temp",   Temperature;
-    "environment.outside.temperature"   => "Air temp",   Temperature;
-    "environment.outside.pressure"      => "Baro",       Pressure;
-    "environment.outside.humidity"      => "Humidity",   Ratio;
-    "environment.inside.temperature"    => "Cabin",      Temperature;
+    "environment.water.temperature"     => "Sea temp",   Temperature "water temperature";
+    "environment.outside.temperature"   => "Air temp",   Temperature "air temperature";
+    "environment.outside.pressure"      => "Baro",       Pressure "air pressure";
+    "environment.outside.humidity"      => "Humidity",   Ratio "air humidity";
+    "environment.inside.temperature"    => "Cabin",      Temperature "cabin temperature";
 
     // Log.
-    "navigation.log"                    => "Log",        Distance;
-    "navigation.trip.log"               => "Trip",       Distance;
+    "navigation.log"                    => "Log",        Distance "miles since the log was new";
+    "navigation.trip.log"               => "Trip",       Distance "miles this trip";
 
     // The boat's own systems, which matter most when they are wrong.
-    "electrical.batteries.house.voltage"        => "House V",  Voltage;
-    "electrical.batteries.house.current"        => "House A",  Current;
-    "electrical.batteries.house.capacity.stateOfCharge" => "House %", Ratio;
-    "electrical.batteries.start.voltage"        => "Start V",  Voltage;
-    "tanks.fuel.0.currentLevel"                 => "Fuel",     Ratio;
-    "tanks.freshWater.0.currentLevel"           => "Water",    Ratio;
-    "tanks.blackWater.0.currentLevel"           => "Waste",    Ratio;
-    "propulsion.port.revolutions"               => "RPM",      Revolutions;
-    "propulsion.port.coolantTemperature"        => "Coolant",  Temperature;
+    "electrical.batteries.house.voltage"        => "House V",  Voltage "house battery, volts";
+    "electrical.batteries.house.current"        => "House A",  Current "house battery, amps";
+    "electrical.batteries.house.capacity.stateOfCharge" => "House %", Ratio "house battery, charge";
+    "electrical.batteries.start.voltage"        => "Start V",  Voltage "engine battery, volts";
+    "tanks.fuel.0.currentLevel"                 => "Fuel",     Ratio "fuel tank";
+    "tanks.freshWater.0.currentLevel"           => "Water",    Ratio "fresh water tank";
+    "tanks.blackWater.0.currentLevel"           => "Waste",    Ratio "waste tank";
+    "propulsion.port.revolutions"               => "RPM",      Revolutions "engine speed";
+    "propulsion.port.coolantTemperature"        => "Coolant",  Temperature "engine coolant temperature";
 
     // Fix quality — worth a tile when the position looks wrong.
-    "navigation.gnss.satellites"                => "Sats",     Count;
-    "navigation.gnss.horizontalDilution"        => "HDOP",     Count;
+    "navigation.gnss.satellites"                => "Sats",     Count "satellites in use";
+    "navigation.gnss.horizontalDilution"        => "HDOP",     Count "how sure the position is: lower is better";
 }
 
 /// Not a Signal K path: the tile that draws apparent and true wind on a
@@ -132,6 +134,17 @@ pub fn label_for(path: &str) -> &str {
         Some(k) => k.label,
         None => path.rsplit('.').next().unwrap_or(path),
     }
+}
+
+/// What a tile shows, in words. A path Manx does not know is its own name.
+pub fn about(path: &str) -> &str {
+    if path == WIND_ROSE {
+        return "apparent and true wind, angle and speed";
+    }
+    if let Some(t) = ROUTE_TILES.iter().find(|t| t.0 == path) {
+        return t.2;
+    }
+    lookup(path).map_or(path, |k| k.about)
 }
 
 /// How to present a path's number. Unknown paths are shown as a bare count,

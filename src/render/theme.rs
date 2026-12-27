@@ -121,7 +121,7 @@ const DUSK: Theme = Theme {
     widget_hot: Color32::from_rgb(50, 56, 58),
     border: Color32::from_rgb(60, 66, 68),
     ink: Color32::from_rgb(150, 160, 162),
-    ink_dim: Color32::from_rgb(104, 113, 115),
+    ink_dim: Color32::from_rgb(126, 136, 138),
     accent: Color32::from_rgb(70, 118, 200),
     red: Color32::from_rgb(214, 70, 82),
     green: Color32::from_rgb(86, 178, 72),
@@ -140,8 +140,8 @@ const NIGHT: Theme = Theme {
     widget: Color32::from_rgb(20, 22, 23),
     widget_hot: Color32::from_rgb(30, 33, 34),
     border: Color32::from_rgb(34, 38, 39),
-    ink: Color32::from_rgb(88, 95, 97),
-    ink_dim: Color32::from_rgb(60, 65, 66),
+    ink: Color32::from_rgb(94, 101, 103),
+    ink_dim: Color32::from_rgb(78, 84, 86),
     accent: Color32::from_rgb(40, 64, 128),
     red: Color32::from_rgb(150, 42, 26),
     green: Color32::from_rgb(56, 104, 30),
@@ -197,8 +197,11 @@ impl Theme {
         v.hyperlink_color = self.accent;
         v.warn_fg_color = self.amber;
         v.error_fg_color = self.red;
-        v.selection.bg_fill = self.accent;
-        v.selection.stroke = Stroke::new(1.0_f32, self.on_signal_for(self.accent));
+        // What is switched on or chosen is tinted; filled with the accent is
+        // the one button a window is about (`ui::main_button`). The stroke is
+        // the words on it, and the edge of the field being typed in.
+        v.selection.bg_fill = mix(self.panel, self.accent, if self.dark() { 0.45 } else { 0.25 });
+        v.selection.stroke = Stroke::new(1.5_f32, if self.dark() { self.ink } else { mix(self.accent, self.ink, 0.35) });
         v.text_cursor.stroke = Stroke::new(2.0_f32, self.accent);
         if self.dark() {
             // A shadow is a dark smear on a dark ground: it only costs.
@@ -224,7 +227,9 @@ impl Theme {
             state.weak_bg_fill = fill;
             state.fg_stroke = Stroke::new(1.0_f32, self.ink);
         }
-        w.inactive.bg_stroke = Stroke::new(0.0_f32, Color32::TRANSPARENT);
+        // An edge to what can be tapped or typed in: a white field on a
+        // near-white window was not there to be seen.
+        w.inactive.bg_stroke = Stroke::new(1.0_f32, mix(self.widget, self.border, 0.5));
         w.hovered.bg_stroke = Stroke::new(1.0_f32, self.border);
         w.active.bg_stroke = Stroke::new(1.0_f32, self.ink_dim);
         w.open.bg_stroke = Stroke::new(1.0_f32, self.border);

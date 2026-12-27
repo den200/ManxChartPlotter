@@ -366,6 +366,24 @@ def build_cells(symbols, pal, sheet, accept, report):
     return cells
 
 
+def solid_danger(atlas, rect, pal):
+    """DANGER51 for a black-ground palette, drawn in place.
+
+    OpenCPN's bitmap is a half-transparent pale oval. On the day chart it
+    lightens the water under a sounding; on a black one it is a grey blob in
+    the very grey of the sounding, which cannot be read. S-52's own symbol for
+    it, DANGER01, is filled with DEPVS: so is this one, dots and shape kept.
+    """
+    x0, y0, w, h = rect
+    fill, dots = pal["DEPVS"], pal["CHBLK"]
+    for y in range(y0, y0 + h):
+        for x in range(x0, x0 + w):
+            a = atlas.getpixel((x, y))[3]
+            t = min(max((a - 128) / 79, 0), 1)  # 128 is the fill, 207 a dot
+            rgb = tuple(round(f + (d - f) * t) for f, d in zip(fill[:3], dots[:3]))
+            atlas.putpixel((x, y), rgb + (min(a * 2, 255),))
+
+
 def main():
     symbols, pal_day = parse_symbols()
 
@@ -419,6 +437,8 @@ def main():
             img = by_name.get(name)
             if img is not None:
                 atlas.paste(img, (p[0], p[1]))
+        if table != PALETTES[0][0]:
+            solid_danger(atlas, placed["DANGER51"][:4], palette(root, table))
         out_path = os.path.join(ROOT, "assets/symbols", out_name)
         atlas.save(out_path)
         written.append(out_name)

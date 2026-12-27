@@ -158,10 +158,10 @@ pub enum GribError {
 impl std::fmt::Display for GribError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            GribError::Download(e) => write!(f, "forecast download failed: {e}"),
+            GribError::Download(e) => write!(f, "Could not get the forecast: {e}"),
             GribError::Decode(e) => write!(f, "forecast file unreadable: {e}"),
             GribError::NoRunAvailable => {
-                write!(f, "no forecast run reachable — check the connection")
+                write!(f, "Could not get the forecast: no answer, check the internet connection")
             }
         }
     }
@@ -190,7 +190,7 @@ impl GribForecast {
         let now = Utc::now();
         let mut run = None;
         for candidate in candidate_runs(source, now) {
-            progress(format!("trying run {}", candidate.format("%Y-%m-%d %HZ")));
+            progress("Looking for the newest forecast…".into());
             match fetch_step(&agent, source, candidate, 0, area, cache_dir) {
                 Ok(bytes) => {
                     run = Some((candidate, bytes));
@@ -222,7 +222,7 @@ impl GribForecast {
             if crate::nav::isochrone::this_plan_cancelled() {
                 return Err(GribError::Download("cancelled".into()));
             }
-            progress(format!("forecast +{fh:03}h"));
+            progress(format!("Getting the wind forecast: {fh} of {last} hours"));
             let bytes = fetch_step(&agent, source, run, fh, area, cache_dir)?;
             forecast.absorb(&bytes)?;
             fh += step;
@@ -558,7 +558,7 @@ impl WaveForecast {
             if crate::nav::isochrone::this_plan_cancelled() {
                 return Err(GribError::Download("cancelled".into()));
             }
-            progress(format!("waves +{fh:03}h"));
+            progress(format!("Getting the wave forecast: {fh} of {last} hours"));
             let bytes = fetch_wave_step(&agent, source, run, fh, area, cache_dir)?;
             forecast.absorb(&bytes)?;
             fh += step;
@@ -730,7 +730,7 @@ fn fetch_cached(
     let mut response = agent
         .get(url)
         .call()
-        .map_err(|e| GribError::Download(e.to_string()))?;
+        .map_err(|e| GribError::Download(super::net_error(&e)))?;
     let mut bytes = Vec::new();
     use std::io::Read;
     response
@@ -1680,7 +1680,7 @@ pub(crate) mod tests {
     #[test]
     fn errors_read_as_sentences_with_their_cause() {
         let d = GribError::Download("timed out".into()).to_string();
-        assert!(d.contains("download") && d.contains("timed out"), "{d}");
+        assert!(d.contains("forecast") && d.contains("timed out"), "{d}");
         let d = GribError::Decode("bad section 5".into()).to_string();
         assert!(d.contains("bad section 5"), "{d}");
         let d = GribError::NoRunAvailable.to_string();

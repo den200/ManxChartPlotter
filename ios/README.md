@@ -31,7 +31,7 @@ With a free Apple ID the app stops after 7 days; press ▶ again.
 - [ ] Pan, pinch and turn with two fingers: does it feel like Apple Maps?
 - [ ] Nothing important is under the notch, the clock or the bottom bar.
 - [ ] Turn the device: the picture follows, not stretched.
-- [ ] Search: the keyboard comes, letters arrive, it goes away again.
+- [ ] Where to?: the keyboard comes, letters arrive, it goes away again.
 - [ ] Scroll a long window (Display) with a finger.
 - [ ] Leave the app for a minute, come back: it goes on where it was.
 - [ ] The device does not get hot after ten minutes.

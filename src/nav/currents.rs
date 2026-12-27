@@ -59,10 +59,10 @@ impl CurrentForecast {
         let text = agent
             .get(&url)
             .call()
-            .map_err(|e| format!("current fetch failed: {e}"))?
+            .map_err(|e| super::net_error(&e))?
             .body_mut()
             .read_to_string()
-            .map_err(|e| format!("current fetch failed: {e}"))?;
+            .map_err(|e| super::net_error(&e))?;
         let f = Self::from_json(&text, lats, lons)?;
         log::info!(
             "currents: {} — {} steps, {}×{} grid, max {:.1} kt",

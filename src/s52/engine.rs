@@ -44,6 +44,7 @@ fn settings_hash(settings: &MarinerSettings) -> u64 {
     settings.show_standard.hash(&mut hasher);
     settings.show_other.hash(&mut hasher);
     settings.show_text.hash(&mut hasher);
+    settings.show_buoy_names.hash(&mut hasher);
     settings.show_soundings.hash(&mut hasher);
     settings.safety_depth.to_bits().hash(&mut hasher);
     settings.safety_contour.to_bits().hash(&mut hasher);

@@ -120,6 +120,9 @@ pub fn notice(ctx: &Context, safety: &mut SafetyView, actions: &mut Vec<UiAction
             });
     }
     let mut open = true;
+    // The words scroll where there is no room for them; the button is under
+    // them and always in sight.
+    let words_room = (ctx.available_rect().height() - if first { 150.0 } else { 90.0 }).max(60.0);
     let mut window = egui::Window::new("Manx beta — not for navigation")
         .collapsible(false)
         .resizable(false)
@@ -129,48 +132,49 @@ pub fn notice(ctx: &Context, safety: &mut SafetyView, actions: &mut Vec<UiAction
     if !first {
         window = window.open(&mut open);
     }
-    window.show_fitted(ctx, |ui| {
-        ui.label(
-            "Manx is beta software. It is not a certified navigation system (it is not \
-             an ECDIS) and must not be your only means of navigation.",
-        );
-        ui.add_space(6.0);
-        for line in [
-            "Charts can be out of date or wrong. Positions, depths, AIS targets and alarms \
-             can be missing, late or wrong.",
-            "Automatic routes are suggestions. Check every leg against the chart, the \
-             pilot book and what you can see.",
-            "Keep a proper lookout at all times, and carry the charts and publications \
-             your boat is required to carry.",
-        ] {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("•");
-                ui.label(line);
-            });
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("•");
-            ui.label(crate::shop::eula::NOT_OFFICIAL);
-        });
-        ui.add_space(6.0);
-        ui.label(RichText::new("You use Manx at your own risk.").strong());
-        if !first {
-            // o-charts' conditions: the agreement can be had at any moment.
+    let shown = window.show_fitted(ctx, |ui| {
+        egui::ScrollArea::vertical().max_height(words_room).show(ui, |ui| {
+            ui.label(
+                "Manx is beta software. It is not a certified navigation system (it is not \
+                 an ECDIS) and must not be your only means of navigation.",
+            );
             ui.add_space(6.0);
-            if ui.button("o-charts licence agreement (EULA)").clicked() {
-                actions.push(UiAction::EulaRead);
+            for line in [
+                "Charts can be out of date or wrong. Positions, depths, AIS targets and alarms \
+                 can be missing, late or wrong.",
+                "Automatic routes are suggestions. Check every leg against the chart, the \
+                 pilot book and what you can see.",
+                "Keep a proper lookout at all times, and carry the charts and publications \
+                 your boat is required to carry.",
+                crate::shop::eula::NOT_OFFICIAL,
+            ] {
+                point(ui, "•", line);
             }
-        }
+            ui.add_space(6.0);
+            ui.label(RichText::new("You use Manx at your own risk.").strong());
+            if !first {
+                // o-charts' conditions: the agreement can be had at any moment.
+                ui.add_space(6.0);
+                if ui.button("o-charts licence agreement (EULA)").clicked() {
+                    actions.push(UiAction::EulaRead);
+                }
+            }
+        });
         if first {
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             ui.vertical_centered(|ui| {
-                if ui.button(RichText::new("  I understand  ").strong()).clicked() {
+                if ui.add(crate::render::ui::main_button("I understand")).clicked() {
                     safety.notice_accepted = NOTICE_VERSION;
                     actions.push(UiAction::SafetyChanged);
                 }
             });
         }
     });
+    // A tap on the shade brings the shade to the front: the notice goes
+    // back over it, or its button would be out of reach for good.
+    if let (true, Some(shown)) = (first, shown) {
+        ctx.move_to_top(shown.response.layer_id);
+    }
     if !open {
         safety.notice_open = false;
     }
@@ -247,27 +251,31 @@ pub fn mob_button(ctx: &Context, floor: egui::Rect, active: bool, actions: &mut 
         // anything at background order, and the sheet would hide it.
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
-            let size = Vec2::new(64.0, 44.0);
-            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-            let theme = crate::render::theme::current();
-            let fill = if response.hovered() { theme.red.gamma_multiply(0.85) } else { theme.red };
-            ui.painter().rect(rect, 8.0, fill, Stroke::new(2.0_f32, theme.on_signal));
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "MOB",
-                FontId::proportional(20.0),
-                theme.on_signal,
-            );
-            let response = response.on_hover_text(if active {
-                "Man overboard is marked — tap to mark again at the boat's position now"
-            } else {
-                "Man overboard: mark this position, sound the alarm, and show the way back"
-            });
-            if response.clicked() {
-                actions.push(UiAction::MobMark);
-            }
+            mob_face(ui, Vec2::new(72.0, 56.0), active, actions);
         });
+}
+
+/// The button itself: on the chart, or in a phone's bottom row.
+pub fn mob_face(ui: &mut egui::Ui, size: Vec2, active: bool, actions: &mut Vec<UiAction>) {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let theme = crate::render::theme::current();
+    let fill = if response.hovered() { theme.red.gamma_multiply(0.85) } else { theme.red };
+    ui.painter().rect(rect, 8.0, fill, Stroke::new(2.0_f32, theme.on_signal));
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "MOB",
+        FontId::proportional(20.0),
+        theme.on_signal,
+    );
+    let response = response.on_hover_text(if active {
+        "Man overboard is marked — tap to mark again at the boat's position now"
+    } else {
+        "Man overboard: mark this position, sound the alarm, and show the way back"
+    });
+    if response.clicked() {
+        actions.push(UiAction::MobMark);
+    }
 }
 
 /// The man overboard panel: time since, the way back, and the guide.
@@ -279,7 +287,7 @@ pub fn mob_panel(
     actions: &mut Vec<UiAction>,
 ) {
     egui::Area::new(egui::Id::new("mob-panel"))
-        .fixed_pos(egui::pos2(area.left() + 10.0, area.bottom() - 64.0))
+        .fixed_pos(egui::pos2(area.left() + 10.0, area.bottom() - if crate::render::ui::phone(ctx) { 10.0 } else { 76.0 }))
         .pivot(Align2::LEFT_BOTTOM)
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
@@ -288,7 +296,7 @@ pub fn mob_panel(
                 ui.label(
                     RichText::new(format!("MAN OVERBOARD{since}"))
                         .strong()
-                        .size(18.0)
+                        .size(22.0)
                         .color(mob_red()),
                 );
                 match (mob.bearing_deg, mob.distance_m) {
@@ -304,7 +312,7 @@ pub fn mob_panel(
                                 crate::geo::format_bearing(b)
                             ))
                             .strong()
-                            .size(18.0),
+                            .size(22.0),
                         );
                     }
                     _ if mob.at.is_none() => {
@@ -508,7 +516,8 @@ pub fn anchor_window(
                         let _ = ui.selectable_label(true, format!("{:.0} m", safety.anchor_radius_m));
                     }
                 });
-                let drop = ui.add_enabled(watch.has_fix, egui::Button::new("Anchor here"));
+                // In a row, or its words stand at the left of it.
+                let drop = ui.horizontal(|ui| ui.add_enabled(watch.has_fix, crate::render::ui::main_button("Anchor here"))).inner;
                 if drop.clicked() {
                     actions.push(UiAction::AnchorDrop);
                 }
@@ -610,11 +619,19 @@ fn heading(ui: &mut egui::Ui, text: &str) {
 
 fn steps(ui: &mut egui::Ui, lines: &[&str]) {
     for (i, line) in lines.iter().enumerate() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{}.", i + 1)).strong());
-            ui.label(*line);
-        });
+        point(ui, &format!("{}.", i + 1), line);
     }
+}
+
+/// A line of a list: its mark, and the words beside it however many rows
+/// they take.
+fn point(ui: &mut egui::Ui, mark: &str, line: &str) {
+    ui.horizontal_top(|ui| {
+        // A row of words is as high as the words, not as a button.
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.label(RichText::new(mark).strong());
+        ui.add(egui::Label::new(line).wrap());
+    });
 }
 
 /// Steps beside their course diagram; the diagram goes above on a narrow

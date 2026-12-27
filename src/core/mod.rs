@@ -394,7 +394,7 @@ impl Core {
                     }
                     (None, _) => {
                         self.views.routes.status =
-                            "Set a Signal K server under Instruments first".into();
+                            "Connect to the boat first, under More, Connection".into();
                     }
                     (_, None) => {}
                 }
@@ -410,19 +410,16 @@ impl Core {
                 match endpoints {
                     Some((name, a, b)) => self.spawn_wx_plan(a, b, format!("{name} (wx)"), false),
                     None => {
-                        self.views.weather.status = "that route has no endpoints".into();
+                        self.views.weather.status = "That route has no start and end".into();
                     }
                 }
-            }
-            UiAction::PlanRoute { from, to, sail } => {
-                self.plan_passage(&from, &to, sail);
             }
             UiAction::PlanCancel => {
                 // The workers notice at their next ring (or simply stay
                 // quiet when they finish); the UI is free at once.
                 crate::nav::isochrone::cancel_plans();
                 self.views.weather.busy = false;
-                self.views.weather.status = "planning cancelled".into();
+                self.views.weather.status = "Planning cancelled".into();
                 self.needs_redraw = true;
             }
             UiAction::SettingsChanged | UiAction::DisplayChanged | UiAction::SafetyChanged => self.save_settings(),
@@ -568,7 +565,7 @@ impl Core {
                     .transpose();
                 match result {
                     Ok(_) => {
-                        self.views.routes.status = "route deleted".into();
+                        self.views.routes.status = "Route deleted".into();
                         self.views.routes.visible.remove(&route_id);
                         if self.views.routes.editing == Some(route_id) {
                             self.views.routes.editing = None;
@@ -840,7 +837,7 @@ impl Core {
                     }
                     None => {
                         self.views.routes.status =
-                            "Set a Signal K server under Instruments first".into();
+                            "Connect to the boat first, under More, Connection".into();
                     }
                 }
             }
@@ -862,6 +859,9 @@ impl Core {
         // settings-level ones.
         for open in [
             &mut self.views.safety.guide_open,
+            &mut self.views.display.more_open,
+            &mut self.views.search.open,
+            &mut self.views.safety.anchor_open,
             &mut self.views.logbook.open,
             &mut self.views.safety.open,
             &mut self.views.display.open,
@@ -1006,9 +1006,9 @@ impl Core {
         // `MANX_SAFETY=window|anchor|guide` opens the Alarms window,
         // the Anchor window or
         // the man overboard guide, for captures.
-        // `MANX_GOTO=1` opens the Go to window, for captures.
+        // `MANX_GOTO=1` opens the Where to? window, for captures.
         if std::env::var("MANX_GOTO").is_ok_and(|v| v != "0") {
-            self.views.plan.open = true;
+            self.views.search.open = true;
         }
         match std::env::var("MANX_SAFETY").as_deref() {
             Ok("anchor") => self.views.safety.anchor_open = true,

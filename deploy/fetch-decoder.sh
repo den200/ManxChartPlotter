@@ -38,7 +38,8 @@ echo "$FILES" | while read -r digest name; do
     if [ -f "oeserverd/$PLATFORM/$name" ]; then
         cp "oeserverd/$PLATFORM/$name" "$DEST/$name"
     else
-        curl -fsSL -o "$DEST/$name" "$SOURCE/$PLATFORM/$name"
+        # GitHub answers 503 now and then.
+        curl -fsSL --retry 5 -o "$DEST/$name" "$SOURCE/$PLATFORM/$name"
     fi
     [ "$(sha256 "$DEST/$name")" = "$digest" ] || { echo "unexpected $name for $PLATFORM" >&2; exit 1; }
     chmod 755 "$DEST/$name"

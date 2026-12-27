@@ -58,10 +58,10 @@ pub(crate) enum RouteNetEvent {
 /// A finished plan, not yet in the store.
 pub(crate) struct ReadyPlan {
     view: crate::render::ui::DepartureView,
-    /// When to leave, unless that is now.
-    leave: Option<chrono::DateTime<chrono::Utc>>,
     route: Option<(crate::nav::Route, Vec<crate::nav::model::Waypoint>)>,
-    summary: String,
+    headline: String,
+    warnings: Vec<String>,
+    about: String,
 }
 
 pub(crate) fn local_hour(t: chrono::DateTime<chrono::Utc>) -> String {
@@ -97,13 +97,14 @@ pub(crate) fn ready_plans(
                 Ok(p) => p,
                 Err(why) => {
                     let view = DepartureView { label: format!("{when}: no"), hint: why, possible: false, best: false };
-                    return ReadyPlan { view, leave, route: None, summary: String::new() };
+                    return ReadyPlan { view, route: None, headline: String::new(), warnings: Vec::new(), about: String::new() };
                 }
             };
-            p.warnings.extend(assumed.clone());
+            p.warnings.splice(0..0, assumed.clone());
             if let (Some(refused), true) = (&refused, i == show) {
                 p.warnings.insert(0, refused.clone());
             }
+            gravest_first(&mut p.warnings);
             if leave.is_some() {
                 p.route.name = format!("{} (leave {})", p.route.name, d.at.with_timezone(&chrono::Local).format("%a %H:%M"));
             }
@@ -116,19 +117,33 @@ pub(crate) fn ready_plans(
                     possible: true,
                     best: best == Some(i),
                 },
-                leave,
-                summary: format!(
-                    "{}: arrival {}{}{}",
-                    p.route.name,
-                    p.arrival.with_timezone(&chrono::Local).format("%a %d %b %H:%M"),
-                    p.agreement.as_ref().map(|a| format!(" — {a}")).unwrap_or_default(),
-                    warnings_suffix(&p.warnings)
+                headline: format!(
+                    "{}Arrive {} · {under_way}",
+                    leave.map(|t| format!("Leave {} · ", local_hour(t))).unwrap_or_default(),
+                    local_hour(p.arrival)
                 ),
+                about: about(&p.route, p.agreement.as_deref()),
+                warnings: p.warnings,
                 route: Some((p.route, p.waypoints)),
             }
         })
         .collect();
     (plans, show)
+}
+
+/// The warnings in capitals before the rest, each as a sentence.
+fn gravest_first(warnings: &mut [String]) {
+    warnings.sort_by_key(|w| !crate::render::ui::is_grave(w));
+    for w in warnings {
+        let mut c = w.chars();
+        *w = c.next().map_or(String::new(), |first| first.to_uppercase().chain(c).collect());
+    }
+}
+
+fn about(route: &crate::nav::Route, agreement: Option<&str>) -> String {
+    let nm: f64 = route.legs.iter().map(|l| l.distance_nm).sum();
+    let agreement = agreement.map(|a| format!(" · {a}")).unwrap_or_default();
+    format!("{nm:.1} NM, {} waypoints{agreement}", route.waypoints.len())
 }
 
 /// What a sailing plan needs of the settings.
@@ -184,17 +199,6 @@ impl Drop for JobGuard {
     }
 }
 
-/// The planner's warnings, spelled out after its summary. "(2 warnings)" on
-/// its own hid the ones that matter most — a passage that outruns the
-/// forecast looks exactly as trustworthy as one that does not.
-pub(crate) fn warnings_suffix(warnings: &[String]) -> String {
-    if warnings.is_empty() {
-        String::new()
-    } else {
-        format!(" — warning: {}", warnings.join("; "))
-    }
-}
-
 impl Core {
     /// A sender for a worker about to be spawned. Taking one counts a job:
     /// its [`JobGuard`] reports the end, whatever the ending.
@@ -214,7 +218,7 @@ impl Core {
         let hours = self.views.weather.hours.min(48);
         self.views.wind.busy = true;
         self.views.wind.failed = false;
-        self.views.wind.status = "fetching…".into();
+        self.views.wind.status = "Getting the wind forecast…".into();
         self.views.wind.source = crate::nav::grib::GribSource::NoaaGfs025.label().into();
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
@@ -283,13 +287,13 @@ impl Core {
         if !(ui.wind.show || ui.wind.fill) || ui.wind.busy || ui.wind.failed || !loaded {
             return;
         }
-        let uncovered = "the wind field does not reach this view — press Here";
-        let past_end = "the wind field ends at";
+        let uncovered = "No wind forecast for this part of the chart yet. Press \"Update here\"";
+        let past_end = "The wind forecast ends";
         if let Some(last) = ends {
             let at = chrono::DateTime::from_timestamp_millis(last)
                 .map(|t| t.with_timezone(&chrono::Local).format("%a %H:%M").to_string())
                 .unwrap_or_default();
-            ui.wind.status = format!("{past_end} {at} — nothing to draw for the cursor's hour");
+            ui.wind.status = format!("{past_end} {at}");
         } else if drawn == 0 && !ui.wind.steps.is_empty() {
             ui.wind.status = uncovered.into();
         } else if ui.wind.status == uncovered || ui.wind.status.starts_with(past_end) {
@@ -304,7 +308,7 @@ impl Core {
         // blank.
         let days = self.views.weather.hours.div_ceil(24).clamp(3, 8);
         self.views.sheet.busy = true;
-        self.views.sheet.status = "fetching…".into();
+        self.views.sheet.status = "Getting the forecast…".into();
         // The place moves only when its forecast arrives: moved now, a
         // failed fetch would leave the old lanes under the new name.
         if self.views.sheet.data.is_none() {
@@ -329,7 +333,7 @@ impl Core {
     pub(crate) fn spawn_current_fetch(&mut self) {
         let area = self.eye.area;
         let hours = self.views.weather.hours.min(72);
-        self.views.sheet.current_status = "fetching the set…".into();
+        self.views.sheet.current_status = "Getting the current forecast…".into();
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -346,7 +350,7 @@ impl Core {
     /// the boat window.
     pub(crate) fn spawn_orc_search(&mut self, query: String, country: String) {
         self.views.boat.busy = true;
-        self.views.boat.status = "searching…".into();
+        self.views.boat.status = "Searching…".into();
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -399,9 +403,9 @@ impl Core {
         (safety, assumed)
     }
 
-    /// The menu bar's two fields, resolved and dispatched: an empty start
-    /// means the boat, both positions must parse, and the verb picks the
-    /// engine. Every refusal lands in the status line the bar shows.
+    /// Plan between two written positions: an empty start means the boat,
+    /// and `sail` picks the engine. Every refusal lands on the card under
+    /// the chart.
     pub(crate) fn plan_passage(&mut self, from: &str, to: &str, sail: bool) {
         // "From the boat" means from where she is now: a position last
         // heard some time ago would plan a passage from somewhere else.
@@ -430,26 +434,14 @@ impl Core {
                 }
                 // The window has done its job, and it sits where the route
                 // is about to be drawn: the card under the chart takes over.
-                self.views.plan.open = false;
+                self.views.search.open = false;
             }
             (None, _) if from.trim().is_empty() => {
-                // The card's own words: there is no pin by "from" any more;
-                // the start is set in the Go to window.
-                status(self, "No boat position yet. Connect to the boat, or open Go to… \
-                              and set where to start from.");
+                status(self, "Manx does not know where the boat is. Connect to her under More, \
+                              or set a start under Where to?");
             }
-            (None, _) => status(
-                self,
-                "can't read the start — try 56°24.6'N 10°58.8'E or 56.41, 10.98",
-            ),
-            (_, None) if to.trim().is_empty() => status(
-                self,
-                "Where to? Press \"Tap the chart\" beside To, or type a position.",
-            ),
-            (_, None) => status(
-                self,
-                "can't read the destination — try 56°24.6'N 10°58.8'E or 56.41, 10.98",
-            ),
+            (None, _) => status(self, "The start is not a position. Write it as 56°24.6'N 10°58.8'E or 56.41, 10.98"),
+            (_, None) => status(self, "The destination is not a position. Write it as 56°24.6'N 10°58.8'E or 56.41, 10.98"),
         }
     }
 
@@ -496,7 +488,7 @@ impl Core {
     pub(crate) fn show_plan(&mut self, index: usize) {
         let Some(plan) = self.ready_plans.get(index) else { return };
         let Some((route, waypoints)) = plan.route.clone() else { return };
-        let (leave, summary) = (plan.leave, plan.summary.clone());
+        let (headline, mut warnings, about) = (plan.headline.clone(), plan.warnings.clone(), plan.about.clone());
         self.ensure_route_store();
         let planned_id = route.id;
         let suggested = route.name.clone();
@@ -505,18 +497,7 @@ impl Core {
         // A name typed for one departure holds for the next one looked at.
         let name = asked.and_then(|p| p.given_name()).unwrap_or_else(|| suggested.clone());
         let followed = self.route_follow.as_ref().map(|f| f.route_id);
-        // Where the plan gives a time of arrival (the weather router's do),
-        // say it, and how long it takes.
-        let arrival = route.legs.last().and_then(|l| l.plan.as_ref()).map(|p| {
-            let minutes = (p.eta - leave.unwrap_or_else(chrono::Utc::now)).num_minutes();
-            format!(
-                "{}Arrive {} · {}",
-                leave.map(|t| format!("Leave {} · ", t.with_timezone(&chrono::Local).format("%a %H:%M"))).unwrap_or_default(),
-                p.eta.with_timezone(&chrono::Local).format("%a %H:%M"),
-                crate::render::ui::duration_text(minutes)
-            )
-        });
-        let mut summary = summary;
+        let details = asked.is_some_and(|p| p.details);
         if let Some(store) = self.route_store.as_mut() {
             if let Some(old) = before.filter(|id| *id != planned_id && Some(*id) != followed) {
                 let _ = store.delete_route(old);
@@ -526,13 +507,14 @@ impl Core {
             }
             if let Err(e) = store.upsert_route(route) {
                 log::warn!("wx: could not save: {e}");
-                summary = format!("THIS ROUTE COULD NOT BE SAVED and is lost when Manx closes: {e}. {summary}");
+                warnings.insert(0, format!("THIS ROUTE COULD NOT BE SAVED and is lost when Manx closes: {e}"));
             }
         }
         self.views.weather.busy = false;
-        self.views.weather.status = summary;
+        self.views.weather.status.clear();
         self.views.weather.departure = index;
-        self.views.weather.planned = Some(crate::render::ui::PlannedView { route_id: planned_id, arrival, name, suggested });
+        self.views.weather.planned =
+            Some(crate::render::ui::PlannedView { route_id: planned_id, headline, warnings, about, details, name, suggested });
         if let Some(old) = before {
             self.views.routes.visible.remove(&old);
         }
@@ -571,7 +553,7 @@ impl Core {
             let ui = &mut self.views;
             ui.weather.busy = true;
             ui.weather.departures.clear();
-            ui.weather.status = "looking for a better way from here…".into();
+            ui.weather.status = "Looking for a better way from here…".into();
         }
         // "… (replanned 14:20)", however often it is done.
         let name = format!(
@@ -655,9 +637,13 @@ impl Core {
             Ok(Replanned::NoWay(text)) => {
                 self.views.weather.reroute = Some(RerouteView { text, route_id: None });
             }
-            Ok(Replanned::Better(p, why)) => {
+            Ok(Replanned::Better(mut p, why)) => {
                 let id = p.route.id;
-                let text = format!("{why}. Arrive {}{}", local_hour(p.arrival), warnings_suffix(&p.warnings));
+                gravest_first(&mut p.warnings);
+                let mut text = format!("{why}. Arrive {}", local_hour(p.arrival));
+                for w in &p.warnings {
+                    text += &format!(". {w}");
+                }
                 if let Some(store) = self.route_store.as_mut() {
                     for wp in p.waypoints {
                         store.waypoints.insert(wp);
@@ -692,7 +678,7 @@ impl Core {
         self.ensure_route_store();
         self.save_settings();
         let Some(dir) = self.chart_root.clone() else {
-            self.views.weather.status = "no chart folder loaded — choose one under Charts".into();
+            self.views.weather.status = "There are no charts to plan on. Get some under More, Charts".into();
             return;
         };
         let set = self.wx_settings();
@@ -700,7 +686,7 @@ impl Core {
         self.views.weather.busy = true;
         self.views.weather.cable_way = None;
         self.views.weather.departures.clear();
-        self.views.weather.status = "starting…".into();
+        self.views.weather.status = "Reading the charts…".into();
         let (mut safety, assumed) = self.safety_from_boat();
         safety.allow_unknown_overhead = under_cables;
         let leave = self.views.plan.leaving(chrono::Utc::now());
@@ -769,17 +755,18 @@ impl Core {
     ) {
         self.ensure_route_store();
         let Some(dir) = self.chart_root.clone() else {
-            self.views.weather.status = "no chart folder loaded — choose one under Charts".into();
+            self.views.weather.status = "There are no charts to plan on. Get some under More, Charts".into();
             return;
         };
         self.drop_unsaved_plan();
         self.views.weather.busy = true;
         self.views.weather.cable_way = None;
         self.views.weather.departures.clear();
-        self.views.weather.status = "planning…".into();
+        self.views.weather.status = "Planning…".into();
         let (mut safety, assumed) = self.safety_from_boat();
         safety.allow_unknown_overhead = under_cables;
         let leave = self.views.plan.leaving(chrono::Utc::now());
+        let motor_kt = self.views.boat.motor_kt;
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
             let _done = JobGuard(tx.clone());
@@ -799,9 +786,13 @@ impl Core {
             }
             let _ = tx.send(match result {
                 Ok(mut p) => {
-                    p.warnings.extend(assumed);
+                    p.warnings.splice(0..0, assumed);
+                    gravest_first(&mut p.warnings);
                     p.route.name = name;
                     let nm: f64 = p.route.legs.iter().map(|l| l.distance_nm).sum();
+                    let time = (motor_kt > 0.0)
+                        .then(|| crate::render::ui::duration_text((nm / motor_kt * 60.0).round() as i64))
+                        .map(|t| format!(" · about {t} at {motor_kt:.1} kn"));
                     let plan = ReadyPlan {
                         view: crate::render::ui::DepartureView {
                             label: "Now".into(),
@@ -809,14 +800,9 @@ impl Core {
                             possible: true,
                             best: false,
                         },
-                        leave: None,
-                        summary: format!(
-                            "{}: {:.1} NM, {} waypoints{}",
-                            p.route.name,
-                            nm,
-                            p.route.waypoints.len(),
-                            warnings_suffix(&p.warnings)
-                        ),
+                        headline: format!("{nm:.1} NM{}", time.unwrap_or_default()),
+                        about: about(&p.route, None),
+                        warnings: p.warnings,
                         route: Some((p.route, p.waypoints)),
                     };
                     RouteNetEvent::WxPlanned { plans: vec![plan], show: 0 }
@@ -862,7 +848,7 @@ impl Core {
                     self.views.wind.source = source;
                     self.views.wind.steps = steps;
                     self.views.wind.status =
-                        run.map(|r| format!("run {}", r.format("%d %b %HZ"))).unwrap_or_default();
+                        run.map(|r| format!("Wind of {}", local_hour(r))).unwrap_or_default();
                     self.needs_redraw = true;
                 }
                 RouteNetEvent::CurrentFailed(msg) => {
@@ -886,9 +872,9 @@ impl Core {
                         crate::nav::pointfx::place_label(point.lat, point.lon);
                     self.views.sheet.source = point.source_label();
                     self.views.sheet.status = match &point.sea_failed {
-                        Some(why) => format!("waves, set and tide could not be fetched: {why}"),
+                        Some(why) => format!("No waves, current or tide: {why}"),
                         None if point.has_sea => String::new(),
-                        None => "no sea data here — waves, set and tide are ashore".into(),
+                        None => "No waves, current or tide here: this is not at sea".into(),
                     };
                     // A new place is a new picture: hand the cursor back
                     // to the present rather than leaving it parked on an
@@ -915,16 +901,16 @@ impl Core {
                         self.views.search.reading = None;
                         if self.views.weather.busy {
                             self.views.weather.busy = false;
-                            self.views.weather.status = "the planner stopped unexpectedly".into();
+                            self.views.weather.status = "The planner stopped unexpectedly. Please try again".into();
                         }
                         if self.views.boat.busy {
                             self.views.boat.busy = false;
-                            self.views.boat.status = "the search stopped unexpectedly".into();
+                            self.views.boat.status = "The search stopped unexpectedly. Please try again".into();
                         }
                         if self.views.sheet.busy {
                             self.views.sheet.busy = false;
                             self.views.sheet.status =
-                                "the forecast stopped unexpectedly".into();
+                                "The forecast stopped unexpectedly. Please try again".into();
                         }
                     }
                 }
@@ -935,9 +921,9 @@ impl Core {
                 RouteNetEvent::OrcResults(hits) => {
                     self.views.boat.busy = false;
                     self.views.boat.status = if hits.is_empty() {
-                        "no certificates match — try fewer letters or another country".into()
+                        "No certificate of that name. Try fewer letters or another country".into()
                     } else {
-                        format!("{} boat(s) found", hits.len())
+                        if hits.len() == 1 { "1 boat found".into() } else { format!("{} boats found", hits.len()) }
                     };
                     self.views.boat.results = hits;
                 }

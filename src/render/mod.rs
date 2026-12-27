@@ -54,6 +54,8 @@ mod camera;
 pub mod chart_view;
 pub mod ui;
 mod ui_instruments;
+#[cfg(test)]
+pub(crate) mod ui_bench;
 pub mod mariner;
 pub mod ui_ais;
 pub mod ui_boat;
