@@ -654,6 +654,21 @@ mod tests {
         assert_eq!(type_in(""), 2.04, "looked at, not changed");
     }
 
+    /// A crew whose sounder reads feet sets the shallow alarm in feet: ten
+    /// feet are 3.048 m.
+    #[test]
+    fn the_shallow_alarm_is_set_in_the_sounders_unit() {
+        let mut b = Bench::new(super::TABLET);
+        b.views.safety.open = true;
+        b.views.instruments.units.depth = crate::signalk::units::DepthUnit::Feet;
+        b.views.safety.depth_alarm_m = 1.524;
+        b.settle();
+        b.tap("5.0 ft");
+        b.type_text("10");
+        b.tap("Alarms");
+        assert!((b.views.safety.depth_alarm_m - 3.048).abs() < 0.001);
+    }
+
     /// A second tap on the same spot does not undo the first: the anchor
     /// watch, the man overboard mark.
     #[test]

@@ -425,6 +425,8 @@ pub fn window(
     actions: &mut Vec<UiAction>,
 ) {
     let before = safety.clone();
+    // Limits and readings in the unit the instruments show.
+    let depth = instruments.units.depth;
     let cpa_before = (instruments.cpa_alarm_nm, instruments.tcpa_alarm_min);
     let mut open = safety.open;
     egui::Window::new("Alarms")
@@ -456,12 +458,16 @@ pub fn window(
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut safety.depth_alarm, "Shallow: less than");
-                crate::render::ui::stepper_f32(ui, &mut safety.depth_alarm_m, 0.5, 0.5..=50.0, 1, " m");
+                let mut shown = depth.from_metres(safety.depth_alarm_m as f64);
+                let most = depth.from_metres(50.0);
+                if crate::render::ui::stepper(ui, &mut shown, 0.5, 0.5..=most, 1, &format!(" {}", depth.label())) {
+                    safety.depth_alarm_m = (shown / depth.from_metres(1.0)) as f32;
+                }
             });
             ui.label(
                 RichText::new(match watch.depth {
-                    Some(d) if d.below_keel => format!("Sounder now: {:.1} m under the keel", d.metres),
-                    Some(d) => format!("Sounder now: {:.1} m under the sounder itself; the keel may be deeper", d.metres),
+                    Some(d) if d.below_keel => format!("Sounder now: {} under the keel", depth.text(d.metres)),
+                    Some(d) => format!("Sounder now: {} under the sounder itself; the keel may be deeper", depth.text(d.metres)),
                     None => "No depth from the boat — the shallow alarm needs a sounder on Signal K".into(),
                 })
                 .weak(),

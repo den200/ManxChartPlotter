@@ -1526,6 +1526,32 @@ fn merc(p: LatLon) -> [f64; 2] {
 mod tests {
     use super::*;
 
+    /// Plans what `tools/route_opinion.py` asks for, for it to check against
+    /// the charts with a reader and rules of its own.
+    #[test]
+    #[ignore = "a tool: see tools/route_opinion.py"]
+    fn plans_asked_for() {
+        use std::io::Write;
+        let var = |name| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+        let charts = std::path::PathBuf::from(var("MANX_CHARTS"));
+        let mut out = std::fs::File::create(var("MANX_PLANS_OUT")).unwrap();
+        for ask in std::fs::read_to_string(var("MANX_PLANS")).unwrap().lines() {
+            let v: Vec<f64> = ask.split_whitespace().map(|x| x.parse().unwrap()).collect();
+            let safety = SafetyConfig { draft_m: v[4], air_draft_m: v[5], ..Default::default() };
+            let (from, to) = (LatLon::new(v[0], v[1]), LatLon::new(v[2], v[3]));
+            let found = search_corridor(&charts, from, to, &safety, &|_| None, &mut None, &mut |_| {}, &mut None);
+            let (points, warnings) = match found {
+                Ok(c) => {
+                    let plan = autoroute::route_from_corridor(&c, from, to);
+                    (plan.waypoints.iter().map(|w| [w.position.lat, w.position.lon]).collect(), plan.warnings)
+                }
+                Err(why) => (Vec::new(), vec![why]),
+            };
+            let line = serde_json::json!({ "draft": v[4], "mast": v[5], "points": points, "warnings": warnings });
+            writeln!(out, "{line}").unwrap();
+        }
+    }
+
     /// The names, but not two hundred of them.
     #[test]
     fn charts_that_could_not_be_read_are_named() {

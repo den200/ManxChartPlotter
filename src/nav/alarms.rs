@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::geo::LatLon;
+use crate::signalk::units::DepthUnit;
 
 /// What an alarm is about. Collision alarms are one per target, so a second
 /// ship closing in rings even after the first was silenced.
@@ -215,10 +216,10 @@ pub fn anchor_held(anchor: LatLon, radius_m: f64, fix: Option<(LatLon, bool)>) -
 /// raised: within 0.3 m of it, or a tenth of the limit if that is more.
 /// No depth at all holds nothing: a sounder switched off is not shallow
 /// water.
-pub fn depth_held(depth_m: Option<f64>, limit_m: f64) -> Option<String> {
+pub fn depth_held(depth_m: Option<f64>, limit_m: f64, unit: DepthUnit) -> Option<String> {
     let d = depth_m?;
     (d < limit_m + (limit_m * 0.1).max(0.3))
-        .then(|| format!("{d:.1} m — barely above the {limit_m:.1} m alarm"))
+        .then(|| format!("{} — barely above the {} alarm", unit.text(d), unit.text(limit_m)))
 }
 
 /// Range (metres) and true bearing (radians) from the boat back to a man
@@ -256,9 +257,9 @@ pub struct Depth {
 /// Depth under the boat below the limit. `None` depth (nothing heard, or
 /// stale) raises nothing: a sounder that is switched off is not shallow
 /// water, and the chart's own safety contour still shows.
-pub fn depth_check(depth_m: Option<f64>, limit_m: f64) -> Option<String> {
+pub fn depth_check(depth_m: Option<f64>, limit_m: f64, unit: DepthUnit) -> Option<String> {
     let d = depth_m?;
-    (d < limit_m).then(|| format!("{d:.1} m — below the {limit_m:.1} m alarm"))
+    (d < limit_m).then(|| format!("{} — below the {} alarm", unit.text(d), unit.text(limit_m)))
 }
 
 #[cfg(test)]
@@ -287,8 +288,8 @@ mod tests {
         let feed = |alarms: &mut Alarms, depth: f64| {
             alarms.set_held(
                 AlarmKey::Depth,
-                depth_check(Some(depth), 2.5),
-                depth_held(Some(depth), 2.5),
+                depth_check(Some(depth), 2.5, DepthUnit::Metres),
+                depth_held(Some(depth), 2.5, DepthUnit::Metres),
                 0,
                 now,
             );
@@ -337,7 +338,7 @@ mod tests {
 
         let mut alarms = Alarms::default();
         for (depth, rings) in [(1.9, true), (1.1, false), (0.9, true), (1.1, false), (0.9, false), (0.4, true), (-0.1, true)] {
-            alarms.set_held(AlarmKey::Depth, depth_check(Some(depth), 2.0), None, halvings(depth, 2.0), now);
+            alarms.set_held(AlarmKey::Depth, depth_check(Some(depth), 2.0, DepthUnit::Metres), None, halvings(depth, 2.0), now);
             assert_eq!(alarms.ringing(), rings, "{depth} m");
             alarms.acknowledge();
         }
@@ -355,10 +356,10 @@ mod tests {
     #[test]
     fn the_margin_only_holds_an_alarm_already_raised() {
         let mut alarms = Alarms::default();
-        alarms.set_held(AlarmKey::Depth, depth_check(Some(2.6), 2.5), depth_held(Some(2.6), 2.5), 0, Instant::now());
+        alarms.set_held(AlarmKey::Depth, depth_check(Some(2.6), 2.5, DepthUnit::Metres), depth_held(Some(2.6), 2.5, DepthUnit::Metres), 0, Instant::now());
         assert!(alarms.is_empty());
         // No depth at all holds nothing.
-        assert_eq!(depth_held(None, 2.5), None);
+        assert_eq!(depth_held(None, 2.5, DepthUnit::Metres), None);
     }
 
     /// A 40 m circle clears at 35 m; a 10 m circle at 8 m (a fifth of it).
@@ -530,11 +531,11 @@ mod tests {
 
     #[test]
     fn depth_rings_below_the_limit_only_when_there_is_a_depth() {
-        assert!(depth_check(Some(1.8), 2.5).is_some());
-        assert!(depth_check(Some(2.4), 2.5).is_some());
-        assert!(depth_check(Some(2.5), 2.5).is_none(), "at the limit is not below it");
-        assert!(depth_check(Some(3.0), 2.5).is_none());
-        assert!(depth_check(None, 2.5).is_none());
+        assert!(depth_check(Some(1.8), 2.5, DepthUnit::Metres).is_some());
+        assert!(depth_check(Some(2.4), 2.5, DepthUnit::Metres).is_some());
+        assert!(depth_check(Some(2.5), 2.5, DepthUnit::Metres).is_none(), "at the limit is not below it");
+        assert!(depth_check(Some(3.0), 2.5, DepthUnit::Metres).is_none());
+        assert!(depth_check(None, 2.5, DepthUnit::Metres).is_none());
     }
 
     /// The banner names each alarm, so each needs a name of its own — and a
@@ -604,8 +605,8 @@ mod tests {
 
         #[test]
         fn depth_rings_only_below_the_limit(depth in 0.0..50.0_f64, limit in 0.0..50.0_f64) {
-            prop_assert_eq!(depth_check(Some(depth), limit).is_some(), depth < limit);
-            prop_assert!(depth_check(None, limit).is_none());
+            prop_assert_eq!(depth_check(Some(depth), limit, DepthUnit::Metres).is_some(), depth < limit);
+            prop_assert!(depth_check(None, limit, DepthUnit::Metres).is_none());
         }
 
         /// Whatever has been raised and cleared, silencing stops the sound and
@@ -637,5 +638,13 @@ mod tests {
             prop_assert!(!a.due(now + REPEAT));
             prop_assert_eq!(a.is_empty(), expected.is_empty());
         }
+    }
+
+    /// Five feet of water with the alarm at ten: 1.524 and 3.048 m.
+    #[test]
+    fn a_depth_alarm_speaks_the_crews_unit() {
+        let said = |unit| depth_check(Some(1.524), 3.048, unit).unwrap();
+        assert_eq!(said(DepthUnit::Feet), "5.0 ft — below the 10.0 ft alarm");
+        assert_eq!(said(DepthUnit::Metres), "1.5 m — below the 3.0 m alarm");
     }
 }

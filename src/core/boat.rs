@@ -283,6 +283,7 @@ impl Core {
             ui.safety.depth_alarm_m as f64,
             ui.logbook.record,
         );
+        let depth_unit = ui.instruments.units.depth;
         let cpa = crate::render::ui_ais::CpaAlarm {
             distance_m: ui.instruments.cpa_alarm_nm * 1852.0,
             seconds: ui.instruments.tcpa_alarm_min * 60.0,
@@ -320,12 +321,12 @@ impl Core {
         let metres = under.map(|d| d.metres);
         let say = |message: Option<String>| {
             let from = if under.is_some_and(|d| d.below_keel) { "under the keel" } else { "under the sounder" };
-            message.map(|m| m.replacen(" m", &format!(" m {from}"), 1))
+            message.map(|m| m.replacen(" —", &format!(" {from} —"), 1))
         };
         self.alarms.set_held(
             AlarmKey::Depth,
-            say(alarms::depth_check(metres, depth_limit)),
-            say(alarms::depth_held(metres, depth_limit)),
+            say(alarms::depth_check(metres, depth_limit, depth_unit)),
+            say(alarms::depth_held(metres, depth_limit, depth_unit)),
             metres.map_or(0, |d| alarms::halvings(d, depth_limit)),
             now,
         );
