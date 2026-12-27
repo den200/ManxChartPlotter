@@ -33,7 +33,11 @@ impl SencCache {
         let cache_dir = Self::default_cache_dir()?;
         fs::create_dir_all(&cache_dir)?;
         let cache = Self { cache_dir };
-        let removed = cache.purge_licensed();
+        let mut removed = cache.purge_licensed();
+        // The cache of versions named navcore, where both are there.
+        if let Some(old) = crate::paths::cache_dir().and_then(|d| Some(d.parent()?.join(crate::paths::OLD).join("senc"))) {
+            removed += Self { cache_dir: old }.purge_licensed();
+        }
         if removed > 0 {
             log::warn!(
                 "Removed {removed} decrypted o-charts file(s) an earlier version had cached in {}",
@@ -225,6 +229,19 @@ mod tests {
         left.sort();
         assert_eq!(left, vec!["notes.txt", "s57_US4MA1BD_00ff.senc"]);
         assert_eq!(cache.purge_licensed(), 0);
+    }
+
+    /// Both the old folder and the new one can be there; neither keeps any.
+    #[test]
+    fn the_cache_under_the_old_name_is_cleared_too() {
+        let home = tempfile::tempdir().unwrap();
+        crate::paths::tests::live_in(home.path());
+        let old = home.path().join("cache").join("navcore").join("senc");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(home.path().join("cache").join("manx")).unwrap();
+        fs::write(old.join("OC-45-A.senc"), b"x").unwrap();
+        SencCache::new().unwrap();
+        assert!(!old.join("OC-45-A.senc").exists());
     }
 
     /// A write goes to a side file and is renamed into place, so no side

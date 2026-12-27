@@ -502,7 +502,7 @@ fn dump_scene_mode(chart_path: &str, view: &str, size: &str, out_path: &str) {
 
     let dir = PathBuf::from(chart_path);
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: could not load keys: {}", e);
     }
     let base = match ChartDecryptor::new("license") {
@@ -932,7 +932,7 @@ fn info_mode(chart_path: &str) {
         .unwrap_or_else(|| PathBuf::from("."));
 
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&chart_dir) {
+    if let Err(e) = keys.load_chart_folder(&chart_dir) {
         eprintln!("Warning: Could not load keys from {}: {}", chart_dir.display(), e);
     }
 
@@ -996,7 +996,7 @@ fn catalog_mode(dir_path: &str) {
 
     // Load keys from directory
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
     println!("Loaded {} chart keys", keys.len());
@@ -1073,7 +1073,7 @@ fn tile_debug_mode(dir_path: &str) {
     println!("Tile debug: scanning chart directory: {}", dir.display());
 
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
     println!("Loaded {} chart keys", keys.len());
@@ -1212,7 +1212,7 @@ fn inspect_tile_mode(dir_path: &str, chart_stem: &str, z: u8) {
     }
 
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
 
@@ -1672,7 +1672,7 @@ fn s57_dump_mode(path: &str) {
 fn pick_mode(dir_path: &str, lat: f64, lon: f64, tolerance_m: f64) {
     let dir = PathBuf::from(dir_path);
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
     let Ok(base) = ChartDecryptor::new("license") else {
@@ -1736,7 +1736,7 @@ fn inspect_latlon_mode(dir_path: &str, lat: f64, lon: f64, z: u8) {
     }
 
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
 
@@ -1850,7 +1850,7 @@ fn scan_charts_mode(dir_path: &str) {
 
     // Load keys
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
     println!("Loaded {} chart keys", keys.len());
@@ -2152,7 +2152,7 @@ impl App {
         // Load keys into our Arc (get_mut works since we haven't shared it yet)
         let keys = Arc::get_mut(&mut self.keys)
             .expect("KeyStore Arc should have single reference before sharing");
-        if let Err(e) = keys.load_keylists_in_dir(&dir) {
+        if let Err(e) = keys.load_chart_folder(&dir) {
             eprintln!("Warning: Could not load keys: {}", e);
         }
         println!("Loaded {} chart keys", keys.len());
@@ -2212,7 +2212,7 @@ impl App {
         let chart_dir = path.parent().unwrap_or(&path);
         let mut keys = KeyStore::new();
 
-        if let Err(e) = keys.load_keylists_in_dir(chart_dir) {
+        if let Err(e) = keys.load_chart_folder(chart_dir) {
             eprintln!("Warning: Could not load keys from {}: {}", chart_dir.display(), e);
         }
 

@@ -2362,9 +2362,10 @@ fn chart_table(ui: &mut egui::Ui, shop: &ShopView, actions: &mut Vec<UiAction>) 
                     // Not for an expired licence: an install can only
                     // happen during the licensing period (o-charts'
                     // conditions). What is installed keeps working.
+                    let full = c.is_closed_to(shop.system_name.as_deref().unwrap_or_default());
                     let can_ask = shop.system_name.is_some()
                         && !shop.busy
-                        && !c.is_fully_assigned()
+                        && !full
                         && !c.expired;
                     let button = ui
                         .add_enabled(can_ask, egui::Button::new("Download"))
@@ -2372,7 +2373,7 @@ fn chart_table(ui: &mut egui::Ui, shop: &ShopView, actions: &mut Vec<UiAction>) 
                             crate::shop::protocol::LICENCE_EXPIRED
                         } else if shop.system_name.is_none() {
                             "register this machine first"
-                        } else if c.is_fully_assigned() {
+                        } else if full {
                             "every slot on this licence is assigned to another machine"
                         } else {
                             "busy"

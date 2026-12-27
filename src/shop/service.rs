@@ -191,7 +191,7 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>) {
                         list(&client, session.as_ref(), &events);
                     }
                     Err(e) => {
-                        let refused = matches!(e, super::Error::Shop(_));
+                        let refused = e.refuses_session();
                         let _ = events.send(Event::ResumeFailed {
                             why: e.to_string(),
                             refused,
@@ -294,6 +294,16 @@ fn download(
         return;
     }
 
+    let (target, requested_version) = super::protocol::choose_request(installed, chart.edition);
+    if target == super::types::DownloadTarget::UpToDate {
+        // Nothing to fetch, so nothing to spend a slot on either.
+        let _ = events.send(Event::Grant {
+            chart_id: chart_id.to_string(),
+            summary: "what is installed is the newest edition".into(),
+        });
+        return;
+    }
+
     // A slot is this machine's claim on one copy of the chart. If we already
     // hold one, reuse it; the shop counts assignments, and burning a second is
     // a real cost to the user.
@@ -318,7 +328,6 @@ fn download(
         }
     };
 
-    let (target, requested_version) = super::protocol::choose_request(installed, chart.edition);
     let asked = requested_version.clone();
     let _ = events.send(Event::Status(format!(
         "Asking for the {} package…",

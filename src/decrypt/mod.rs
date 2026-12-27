@@ -656,10 +656,24 @@ fn run_oex_cli(binary: &Path, args: &[String]) -> DecryptResult<Output> {
         }
     }
 
-    command.output().map_err(|err| {
-        DecryptError::Process(format!("Failed to execute {}: {}", binary.display(), err))
-    })
+    let failed = |err| DecryptError::Process(format!("Failed to execute {}: {}", binary.display(), err));
+    // It says a line or two, which wait in the pipes until it is done.
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(failed)?;
+    let started = Instant::now();
+    while child.try_wait().map_err(failed)?.is_none() {
+        if started.elapsed() > CLI_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(DecryptError::Timeout { operation: "oexserverd answer" });
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().map_err(failed)
 }
+
+/// The helper asked for one thing on its command line; the first start under
+/// Rosetta takes a while.
+const CLI_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
 struct OexMessage {
     data: [u8; 1025],
@@ -779,6 +793,10 @@ fn android_request(message: &OexMessage) -> DecryptResult<Vec<u8>> {
         },
         _ => DecryptError::from(e),
     })?;
+    // The socket also closes when the helper dies half-way.
+    if message.data[0] != CMD_EXIT && !reply.is_empty() && !crate::cache::cached_decryptor::is_whole(&reply) {
+        return Err(DecryptError::Process("it ended part way through its answer".into()));
+    }
     Ok(reply)
 }
 
@@ -966,6 +984,22 @@ fn format_exit(status: ExitStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A helper that never answers its command line is given up on.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_hangs_is_stopped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = dir.path().join("helper");
+        fs::write(&helper, "#!/bin/sh\nif [ \"$1\" = hang ]; then exec sleep 60; fi\necho \"said $1\"\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        // Through the shell: another test's fork can hold the new file open
+        // for a moment, and it is then "busy" to run.
+        let run = |arg: &str| run_oex_cli(Path::new("/bin/sh"), &[helper.display().to_string(), arg.into()]);
+        assert_eq!(run("hello").unwrap().stdout, b"said hello\n");
+        assert!(matches!(run("hang"), Err(DecryptError::Timeout { .. })));
+    }
 
     fn alive(pid: u32) -> bool {
         Command::new("/bin/sh")

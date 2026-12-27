@@ -35,7 +35,7 @@ pub fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// The folder name under each base directory.
 pub const APP: &str = "manx";
 /// The name the folders had before.
-const OLD: &str = "navcore";
+pub(crate) const OLD: &str = "navcore";
 
 /// `<base>/manx`, first moving `<base>/navcore` there when that is the only
 /// one. If the move fails, the old folder is used as it is: better the old

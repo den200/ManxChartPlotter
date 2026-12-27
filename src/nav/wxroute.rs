@@ -1460,7 +1460,7 @@ pub fn with_chart_sources<T>(
     use std::sync::Mutex;
 
     let mut keys = KeyStore::new();
-    let _ = keys.load_keylists_in_dir(chart_dir);
+    let _ = keys.load_chart_folder(chart_dir);
     let mut decryptor = CachedDecryptor::open("license");
     let catalog =
         ChartCatalog::from_chart_folder(chart_dir, &keys, &mut decryptor).map_err(|e| e.to_string())?;

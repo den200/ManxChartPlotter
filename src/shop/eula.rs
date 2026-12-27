@@ -136,7 +136,7 @@ fn set_name(set_dir: &Path) -> String {
 }
 
 fn holds_licensed_cells(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| is_licensed_cell(&e.path())))
+    !super::installed::sets_in(dir).is_empty()
 }
 
 /// An o-charts cell, by its file name.
@@ -162,24 +162,34 @@ pub const NO_COPIES: &str = "o-charts charts are licensed on condition that no u
 
 /// The agreement still to be accepted before the charts in `dir` are used,
 /// if it holds o-charts cells and theirs has not been.
+///
+/// Of several sets, the first whose agreement is still open; accepting it
+/// asks again, for the next.
 pub fn pending(dir: &Path) -> Option<Pending> {
-    if !holds_licensed_cells(dir) {
-        return None;
-    }
-    let (id, text) = agreement(dir);
-    if accepted().read().unwrap().contains(&id) {
-        return None;
-    }
-    Some(Pending { set: set_name(dir), id, text })
+    super::installed::sets_in(dir).iter().find_map(|set| {
+        let (id, text) = agreement(set);
+        let open = !accepted().read().unwrap().contains(&id);
+        open.then(|| Pending { set: set_name(set), id, text })
+    })
+}
+
+/// The sets whose agreement was found accepted. One answer per folder: a set
+/// is several hundred cells.
+fn checked() -> &'static RwLock<HashSet<PathBuf>> {
+    static CHECKED: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
+    CHECKED.get_or_init(Default::default)
+}
+
+/// The sets on disk have changed: look at their agreements again.
+pub(crate) fn check_again() {
+    checked().write().unwrap().clear();
 }
 
 /// Whether an o-charts cell may be decrypted: only once the agreement of
 /// its set has been accepted. `Err` names the set.
 pub fn check(cell: &Path) -> Result<(), String> {
     let dir = cell.parent().unwrap_or(Path::new("."));
-    // One answer per folder: a set is several hundred cells.
-    static CHECKED: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
-    let checked = CHECKED.get_or_init(Default::default);
+    let checked = checked();
     if checked.read().unwrap().contains(dir) {
         return Ok(());
     }
@@ -292,7 +302,8 @@ mod tests {
         std::fs::write(&eula, format!("<p>Terms {:?}</p>", dir.path())).unwrap();
         std::fs::write(set.join("DE_rrc_eula.html"), "<p>Bedingungen</p>").unwrap();
         assert!(is_licensed_source(&set) && is_licensed_source(&cell));
-        assert!(!is_licensed_source(dir.path()) && !is_licensed_source(&set.join("US5BOSBE.000")));
+        assert!(is_licensed_source(dir.path()), "the folder it is in");
+        assert!(!is_licensed_source(&set.join("US5BOSBE.000")));
         assert_eq!(file_in(&set), Some(eula.clone()), "English first");
 
         let asked = pending(&set).expect("the agreement");

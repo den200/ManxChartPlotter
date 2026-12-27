@@ -165,12 +165,18 @@ fn leader(b: &[u8]) -> Result<Leader> {
 
 /// Split one record (DDR or DR) into (tag, field bytes) pairs.
 fn split_fields(rec: &[u8]) -> Result<Vec<(String, &[u8])>> {
+    split_record(rec).map(|(fields, _)| fields)
+}
+
+/// The fields of the record that `rec` begins with, and where it ends.
+fn split_record(rec: &[u8]) -> Result<(Vec<(String, &[u8])>, usize)> {
     let l = leader(rec)?;
     if l.size_tag == 0 || l.size_len == 0 || l.size_pos == 0 {
         return bad("zero-width directory entry");
     }
     let entry = l.size_tag + l.size_len + l.size_pos;
     let mut out = Vec::new();
+    let mut whole = l.base_addr;
     let mut p = 24;
     while p < rec.len() && rec[p] != FT {
         if p + entry > rec.len() {
@@ -184,10 +190,11 @@ fn split_fields(rec: &[u8]) -> Result<Vec<(String, &[u8])>> {
         if end > rec.len() {
             return bad(format!("field {tag} runs past the record"));
         }
+        whole = whole.max(end);
         out.push((tag, &rec[start..end]));
         p += entry;
     }
-    Ok(out)
+    Ok((out, whole))
 }
 
 /// Strip a trailing field terminator (and a lexical-level-2 padding NUL).
@@ -218,7 +225,11 @@ impl Module {
         let mut records = Vec::new();
         let mut p = ddr_len;
         while p + 24 <= bytes.len() {
-            let len = leader(&bytes[p..])?.record_len;
+            let len = match leader(&bytes[p..])?.record_len {
+                // Longer than five digits can say: the fields tell.
+                0 => split_record(&bytes[p..])?.1,
+                n => n,
+            };
             if len < 24 || p + len > bytes.len() {
                 return bad(format!("record at byte {p} has length {len}"));
             }
@@ -591,6 +602,21 @@ mod tests {
         for f in ["(2)", "é", "(3é)", "b1", "b1/", "b1\u{1}"] {
             assert!(parse_formats(f).is_err(), "{f:?}");
         }
+    }
+
+    /// A record longer than 99,999 bytes has length 0 in its leader (ISO/IEC
+    /// 8211); where it ends follows from its fields.
+    #[test]
+    fn a_record_without_a_length_is_read_to_its_last_field() {
+        let mut bytes = include_bytes!("../../tests/fixtures/s57/US4MA1BD.000").to_vec();
+        let whole = Module::parse(&bytes).unwrap();
+        let first = leader(&bytes).unwrap().record_len;
+        let second = first + leader(&bytes[first..]).unwrap().record_len;
+        for at in [first, second] {
+            bytes[at..at + 5].copy_from_slice(b"00000");
+        }
+        let read = Module::parse(&bytes).unwrap();
+        assert_eq!(format!("{:?}", read.records), format!("{:?}", whole.records));
     }
 
     /// Every length in an ISO 8211 file comes from the file. Cut short at

@@ -13,6 +13,7 @@ use crate::senc::ChartCatalog;
 const UNREAD: &str = "Charts that could not be read";
 /// Said of an installed set until it is on the chart.
 const LOADING: &str = " — loading the charts…";
+const NOT_UPDATED: &str = "Chart updates missing";
 const NOT_OPENED: &str = "The charts in";
 
 /// A chart folder being loaded off the UI thread.
@@ -31,7 +32,7 @@ pub(crate) fn load_chart_folder(
     dir: &std::path::Path,
 ) -> Result<Loaded, String> {
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(dir) {
+    if let Err(e) = keys.load_chart_folder(dir) {
         // Not fatal on its own: the keys may sit beside the cells under
         // another name, and the catalogue will say so cell by cell.
         log::warn!("chart folder {}: no key list read: {e}", dir.display());
@@ -150,6 +151,15 @@ mod shop_match_tests {
     }
 }
 
+/// The first five names, and how many more there are.
+fn first_five<'a>(names: impl ExactSizeIterator<Item = &'a String>) -> String {
+    let more = match names.len().saturating_sub(5) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    names.take(5).map(String::as_str).collect::<Vec<_>>().join(", ") + &more
+}
+
 impl Core {
     /// Load chart catalog for tile-based multi-chart rendering.
     /// Takes ownership of decryptor (not Clone) and wraps catalog in Arc.
@@ -226,13 +236,8 @@ impl Core {
         if self.unread.len() == known {
             return;
         }
-        let names: Vec<&str> = self.unread.iter().map(String::as_str).collect();
-        let more = match names.len().saturating_sub(5) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
-        let names = names[..names.len().min(5)].join(", ");
-        self.trouble(UNREAD, &format!("{names}{more}. Dangers only they show are missing here."));
+        let names = first_five(self.unread.iter());
+        self.trouble(UNREAD, &format!("{names}. Dangers only they show are missing here."));
     }
 
     /// The chart folder itself could not be opened: a stick not plugged in.
@@ -512,6 +517,11 @@ impl Core {
         self.unread.clear();
         self.trouble_over(UNREAD);
         self.note_unread(catalog.unreadable.clone());
+        self.trouble_over(NOT_UPDATED);
+        if !catalog.incomplete.is_empty() {
+            let names = first_five(catalog.incomplete.iter());
+            self.trouble(NOT_UPDATED, &format!("{names}. What they changed is not on the chart; get the charts again."));
+        }
         self.catalog = Some(Arc::clone(&catalog));
         self.forget_place_names();
         self.keys = Some(Arc::clone(&keys));
@@ -535,8 +545,10 @@ impl Core {
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|_| {
+                // A file that is there keeps its permissions, whatever they are.
+                let _ = std::fs::remove_file(&path);
                 let mut options = std::fs::OpenOptions::new();
-                options.write(true).create(true).truncate(true);
+                options.write(true).create_new(true);
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
                 use std::io::Write;

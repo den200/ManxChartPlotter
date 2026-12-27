@@ -128,10 +128,18 @@ pub fn install(
     // the set already there.
     let staging = root.join(format!(".{set_name}.installing"));
     let _ = std::fs::remove_dir_all(&staging);
-    let unpacked = unpack(&mut archive, &staging, &set_name, keys_xml, &mut progress)
+    // An update's keys may be only those of its own cells: they go beside
+    // the ones that are there, and are read after them.
+    let keylist = (1..)
+        .map(|n| if n == 1 { format!("{set_name}.XML") } else { format!("{set_name}-keys-{n:03}.XML") })
+        .find(|name| !set_dir.join(name).exists())
+        .unwrap();
+    let unpacked = unpack(&mut archive, &staging, &set_name, (&keylist, keys_xml), &mut progress)
         .and_then(|cells| move_in(&staging, root).map(|()| cells));
     let _ = std::fs::remove_dir_all(&staging);
     let cells = unpacked?;
+    // A new agreement may have come with it.
+    super::eula::check_again();
 
     Ok(Installed {
         set_name,
@@ -146,7 +154,7 @@ fn unpack(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     staging: &Path,
     set_name: &str,
-    keys_xml: &[u8],
+    (keylist, keys_xml): (&str, &[u8]),
     progress: &mut impl FnMut(usize, usize),
 ) -> Result<usize, InstallError> {
     let total = archive.len();
@@ -157,9 +165,8 @@ fn unpack(
             .map_err(|e| InstallError::Zip(e.to_string()))?;
         progress(i + 1, total);
         let Some(path) = safe_join(staging, entry.name()) else {
-            // Refused, not fatal: skip it and keep the rest of the set.
-            log::warn!("chart package: refusing entry {:?}", entry.name());
-            continue;
+            // Without it the set would have a hole that nothing tells of.
+            return Err(InstallError::Shape(format!("it holds a file named {:?}", entry.name())));
         };
         if entry.is_dir() {
             std::fs::create_dir_all(&path)?;
@@ -183,7 +190,7 @@ fn unpack(
     // that is not the ChartList, so the name only has to differ from that.
     let set_dir = staging.join(set_name);
     std::fs::create_dir_all(&set_dir)?;
-    crate::paths::write_whole(&set_dir.join(format!("{set_name}.XML")), keys_xml.as_ref())?;
+    crate::paths::write_whole(&set_dir.join(keylist), keys_xml)?;
     Ok(cells)
 }
 
@@ -350,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn an_escaping_entry_is_skipped_and_the_rest_still_installs() {
+    fn a_package_with_an_escaping_entry_installs_nothing() {
         // The install root sits one level down inside the temporary
         // directory, so an escape lands where this test can see it — and not
         // in the system's shared temp folder, which is where `root/../..`
@@ -358,21 +365,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("charts");
         std::fs::create_dir_all(&root).unwrap();
-        let zip = zip_with(&[
-            ("oeuSENC-X/cell.oesu", b"good"),
-            ("oeuSENC-X/../../escaped.oesu", b"bad"),
-            ("oeuSENC-X\\..\\..\\escaped-too.oesu", b"bad"),
-            ("/oeuSENC-X/absolute.oesu", b"bad"),
-        ]);
-        let done = install(&zip, b"<keyList/>", &root, |_, _| {}).unwrap();
-        assert_eq!(done.cells, 1);
-        assert_eq!(names_in(dir.path()), ["charts"]);
-        assert_eq!(names_in(&root), ["oeuSENC-X"]);
-        assert_eq!(
-            names_in(&done.path),
-            ["cell.oesu", "oeuSENC-X.XML"],
-            "only the good cell and the keylist"
-        );
+        for bad in ["oeuSENC-X/../../escaped.oesu", "oeuSENC-X\\..\\..\\escaped-too.oesu", "/oeuSENC-X/absolute.oesu"] {
+            let zip = zip_with(&[("oeuSENC-X/cell.oesu", b"good"), (bad, b"bad")]);
+            // Leaving out one file would leave a hole in the charts.
+            let err = install(&zip, b"<keyList/>", &root, |_, _| {}).unwrap_err();
+            assert!(matches!(err, InstallError::Shape(_)), "{err}");
+            assert_eq!(names_in(dir.path()), ["charts"]);
+            assert!(names_in(&root).is_empty(), "{:?}", names_in(&root));
+        }
     }
 
     /// A symlink in the archive is written as an ordinary file holding the

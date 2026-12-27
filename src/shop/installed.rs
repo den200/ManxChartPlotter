@@ -88,6 +88,50 @@ pub fn scan(root: &Path) -> Vec<InstalledSet> {
     out
 }
 
+/// The chart sets in a folder that is opened as charts, the newest edition
+/// last: the folder itself, and the ones the shop installed into it, which
+/// each have a folder of their own.
+///
+/// An update holds only the cells that changed, so older sets still count;
+/// but not those older than a complete set of the same charts, whose cells
+/// may since have been withdrawn.
+pub fn sets_in(dir: &Path) -> Vec<PathBuf> {
+    let inside = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    // A name with a dot in front is a set still being unpacked.
+    let hidden = |p: &Path| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    let mut sets: Vec<(Option<Edition>, PathBuf)> = std::iter::once(dir.to_path_buf())
+        .chain(inside.filter(|p| p.is_dir() && !hidden(p)))
+        .filter(|p| cells_of(p).next().is_some())
+        .map(|p| (edition_of(&p), p))
+        .collect();
+    sets.sort();
+    let named = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let superseded = |edition: &Option<Edition>, path: &Path| {
+        set_stem(&named(path)).is_some_and(|stem| {
+            sets.iter().any(|(e, p)| {
+                let name = named(p);
+                e > edition && name.contains("-base") && set_stem(&name).is_some_and(|s| s.eq_ignore_ascii_case(&stem))
+            })
+        })
+    };
+    sets.iter().filter(|(e, p)| !superseded(e, p)).map(|(_, p)| p.clone()).collect()
+}
+
+/// The o-charts cells to use in a chart folder: of a cell that is there more
+/// than once, the one of the newest edition.
+pub fn cells_in(dir: &Path) -> Vec<PathBuf> {
+    let mut cells = std::collections::BTreeMap::new();
+    for cell in sets_in(dir).iter().flat_map(|set| cells_of(set)) {
+        cells.insert(cell.file_stem().unwrap_or_default().to_ascii_uppercase(), cell);
+    }
+    cells.into_values().collect()
+}
+
+fn cells_of(set: &Path) -> impl Iterator<Item = PathBuf> {
+    let files = std::fs::read_dir(set).into_iter().flatten().flatten().map(|e| e.path());
+    files.filter(|p| super::eula::is_licensed_cell(p))
+}
+
 /// The newest edition installed for a given family.
 pub fn newest_for(sets: &[InstalledSet], stem: &str) -> Option<Edition> {
     sets.iter()
@@ -128,6 +172,72 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    fn put(set: &Path, files: &[&str]) {
+        for f in files {
+            std::fs::write(set.join(f), b"x").unwrap();
+        }
+    }
+
+    /// Charts bought in Manx land in a folder of their own inside the chart
+    /// folder, an update in another. Each cell is used once, the newest, and
+    /// a complete new set takes the place of what was there before it.
+    #[test]
+    fn the_newest_copy_of_each_cell_is_used_wherever_it_landed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let used = || {
+            let mut names: Vec<_> = cells_in(tmp.path())
+                .iter()
+                .map(|p| p.strip_prefix(tmp.path()).unwrap().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert!(used().is_empty());
+        put(tmp.path(), &["OC-1.oesu"]);
+        assert_eq!(used(), ["OC-1.oesu"]);
+
+        let base = write_set(tmp.path(), "oeuSENC-DK-2025-1-20-base-boat", "2025/1-20");
+        put(&base, &["OC-1.oesu", "OC-2.oesu", "OC-3.oesu"]);
+        let update = write_set(tmp.path(), "oeuSENC-DK-2025-1-9-update-boat", "2025/1-24");
+        put(&update, &["OC-2.oesu"]);
+        let unfinished = write_set(tmp.path(), ".oeuSENC-DK-2026-1-1-base-boat.installing", "2026/1-1");
+        put(&unfinished, &["OC-1.oesu"]);
+        let in_base = |n: &str| format!("oeuSENC-DK-2025-1-20-base-boat/OC-{n}.oesu");
+        assert_eq!(used(), [in_base("1"), in_base("3"), "oeuSENC-DK-2025-1-9-update-boat/OC-2.oesu".into()]);
+
+        // The next complete set no longer has cell 3: withdrawn.
+        let next = write_set(tmp.path(), "oeuSENC-DK-2026-1-1-base-boat", "2026/1-1");
+        put(&next, &["OC-1.oesu", "OC-2.oesu"]);
+        let other = write_set(tmp.path(), "oeuSENC-NO-2024-1-1-base-boat", "2024/1-1");
+        put(&other, &["OC-9.oesu"]);
+        let in_next = |n: &str| format!("oeuSENC-DK-2026-1-1-base-boat/OC-{n}.oesu");
+        assert_eq!(used(), [in_next("1"), in_next("2"), "oeuSENC-NO-2024-1-1-base-boat/OC-9.oesu".into()]);
+    }
+
+    /// The same cell has another key in each edition; the one that goes with
+    /// the cell that is used is the one to have.
+    #[test]
+    fn each_cell_gets_the_key_from_its_own_set() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keys = |set: &Path, name: &str, of: &[(&str, &str)]| {
+            let rows: String =
+                of.iter().map(|(c, k)| format!("<Chart><FileName>{c}</FileName><RInstallKey>{k}</RInstallKey></Chart>")).collect();
+            std::fs::write(set.join(name), format!("<keyList>{rows}</keyList>")).unwrap();
+        };
+        let base = write_set(tmp.path(), "oeuSENC-DK-2025-1-20-base-boat", "2025/1-20");
+        put(&base, &["OC-1.oesu", "OC-2.oesu", "OC-3.oesu"]);
+        keys(&base, "set.XML", &[("OC-1", "old1"), ("OC-2", "old2"), ("OC-3", "old3")]);
+        // Unpacked over the set itself, with its keys beside the first ones.
+        keys(&base, "set-keys-002.XML", &[("OC-3", "new3")]);
+        let update = write_set(tmp.path(), "oeuSENC-DK-2025-1-24-update-boat", "2025/1-24");
+        put(&update, &["OC-2.oesu"]);
+        keys(&update, "set.XML", &[("OC-1", "not in this set"), ("OC-2", "new2")]);
+        let mut store = crate::decrypt::KeyStore::new();
+        store.load_chart_folder(tmp.path()).unwrap();
+        let found: Vec<_> = ["OC-1", "OC-2", "OC-3"].iter().map(|c| store.lookup(c).unwrap()).collect();
+        assert_eq!(found, ["old1", "new2", "new3"]);
     }
 
     #[test]

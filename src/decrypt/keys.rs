@@ -85,9 +85,10 @@ impl KeyStore {
         let dir = dir.as_ref();
         let mut total = 0usize;
 
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
+        // In the order of their names: a later update's keys come after.
+        let mut paths = fs::read_dir(dir)?.map(|e| Ok(e?.path())).collect::<DecryptResult<Vec<_>>>()?;
+        paths.sort_by_key(|p| p.with_extension(""));
+        for path in paths {
             if !path.is_file() {
                 continue;
             }
@@ -106,6 +107,29 @@ impl KeyStore {
         }
 
         Ok(total)
+    }
+
+    /// Load the keys of every chart that [`cells_in`] finds in a chart
+    /// folder, each from its own set: the same chart has another key in the
+    /// next edition.
+    ///
+    /// [`cells_in`]: crate::shop::installed::cells_in
+    pub fn load_chart_folder(&mut self, dir: &Path) -> DecryptResult<usize> {
+        self.load_keylists_in_dir(dir)?;
+        let mut sets: HashMap<std::path::PathBuf, KeyStore> = HashMap::new();
+        for cell in crate::shop::installed::cells_in(dir) {
+            let (Some(set), Some(name)) = (cell.parent(), cell.file_stem()) else { continue };
+            let name = name.to_string_lossy();
+            let own = sets.entry(set.to_path_buf()).or_insert_with(|| {
+                let mut own = KeyStore::new();
+                let _ = own.load_keylists_in_dir(set);
+                own
+            });
+            if let Some(key) = own.lookup(&name) {
+                self.insert(name.as_ref(), key);
+            }
+        }
+        Ok(self.len())
     }
 
     /// Iterator over stored keys.

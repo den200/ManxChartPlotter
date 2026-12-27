@@ -167,6 +167,12 @@ impl Chart {
         !self.quantities.is_empty() && self.quantities.iter().all(|q| q.slots.len() >= cap)
     }
 
+    /// Whether `machine` cannot have this chart: it holds no slot, and there
+    /// is none left to claim.
+    pub fn is_closed_to(&self, machine: &str) -> bool {
+        self.slot_for(machine).is_none() && self.is_fully_assigned()
+    }
+
     /// A quantity with room to claim a slot in.
     pub fn free_quantity(&self) -> Option<&Quantity> {
         match self.slot_capacity() {
@@ -260,6 +266,19 @@ mod tests {
         assert!(!Edition::parse("").is_known());
         assert!(!Edition::parse("nonsense").is_known());
         assert_eq!(Edition::parse("2025/1-20").to_string(), "2025/1-20");
+    }
+
+    /// With every slot taken, the machines that hold them can still update.
+    #[test]
+    fn a_full_licence_is_open_to_the_machines_on_it() {
+        let slot = Slot { uuid: "u".into(), assigned_system: "saloon".into(), ..Default::default() };
+        let chart = Chart {
+            max_slots: 1,
+            quantities: vec![Quantity { id: "1".into(), slots: vec![slot] }],
+            ..Default::default()
+        };
+        assert!(!chart.is_closed_to("saloon"));
+        assert!(chart.is_closed_to("tablet"));
     }
 
     #[test]

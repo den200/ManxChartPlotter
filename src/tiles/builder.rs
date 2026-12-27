@@ -2510,7 +2510,7 @@ impl<'a> TileBuilder<'a> {
         &self,
         chart: &ChartData,
         geom: &crate::senc::AreaGeometry,
-        coast_edges: &HashSet<u32>,
+        coast_edges: &HashSet<crate::senc::EdgeKey>,
         bounds: &TileBounds,
         packet: &mut TilePacket,
         ref_mx: f64,
@@ -3830,19 +3830,19 @@ fn sanitize_bitmap_text(input: &str) -> String {
 /// constructions (SLCONS). These edges are drawn at high priority as the coast;
 /// lower-priority area boundaries that share them are suppressed (OpenCPN's
 /// PrioritizeLineFeature shared-edge rule).
-fn collect_coast_edges(chart: &ChartData) -> HashSet<u32> {
+fn collect_coast_edges(chart: &ChartData) -> HashSet<crate::senc::EdgeKey> {
     let mut edges = HashSet::new();
     for feature in chart.areas() {
         if feature.is_land() {
             if let Some(geom) = &feature.area_geometry {
-                edges.extend(geom.edge_refs.iter().map(|e| e.index()));
+                edges.extend(geom.edge_refs.iter().map(|e| e.key()));
             }
         }
     }
     for feature in chart.lines() {
         if feature.is_coastline() || feature.is_shoreline_construction() {
             if let Some(geom) = &feature.line_geometry {
-                edges.extend(geom.edge_refs.iter().map(|e| e.index()));
+                edges.extend(geom.edge_refs.iter().map(|e| e.key()));
             }
         }
     }
