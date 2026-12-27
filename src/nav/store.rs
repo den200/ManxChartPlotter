@@ -305,10 +305,22 @@ impl RouteStore {
                     return Ok(kept);
                 }
             }
+            // A mark that is still there is the same mark, for whoever is
+            // steering to it.
+            let mut there = earlier.map(|r| r.waypoints.clone()).unwrap_or_default().into_iter();
+            for i in 0..route.waypoints.len() {
+                let Some(mark) = wps.iter().find(|w| w.id == route.waypoints[i]) else { continue };
+                let same = |id: &Uuid| self.waypoints.get(*id).is_some_and(|w| same_mark(w, mark));
+                let mut look = there.clone();
+                if let Some(id) = look.find(same) {
+                    route.waypoints[i] = id;
+                    there = look;
+                }
+            }
             route.id = earlier.map_or_else(Uuid::new_v4, |r| r.id);
             route.name = copy;
         }
-        for mut wp in wps {
+        for mut wp in wps.into_iter().filter(|w| route.waypoints.contains(&w.id)).collect::<Vec<_>>() {
             // A mark known here and unchanged stays as it is, symbol and
             // all. One that differs comes under a new id: under its own it
             // would move the mark in every route that uses it here. A copy

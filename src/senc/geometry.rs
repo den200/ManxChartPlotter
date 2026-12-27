@@ -722,12 +722,15 @@ fn chain_edges(
             points.reverse();
         }
         // The nodes are listed in the order travelled. Not every chart
-        // maker's program keeps to that, and the points tell.
+        // maker's program keeps to that. The points tell, but only where the
+        // line goes on that way: one that zigzags looks turned round too.
         let (mut first, mut last) = (edge.start_node, edge.end_node);
-        let swapped = match (points.first(), points.last(), table.get_node(first), table.get_node(last)) {
-            (Some(p), Some(q), Some(a), Some(b)) => apart(*p, b) + apart(*q, a) < apart(*p, a) + apart(*q, b),
-            _ => at_node == Some(last) && at_node != Some(first),
-        };
+        let swapped = at_node == Some(last)
+            && at_node != Some(first)
+            && match (points.first(), points.last(), table.get_node(first), table.get_node(last)) {
+                (Some(p), Some(q), Some(a), Some(b)) => apart(*p, b) + apart(*q, a) < apart(*p, a) + apart(*q, b),
+                _ => true,
+            };
         if swapped {
             std::mem::swap(&mut first, &mut last);
         }
@@ -1064,6 +1067,19 @@ fn stitch_closed_rings(fragments: Vec<Vec<[f32; 2]>>) -> Vec<Vec<[f32; 2]>> {
 
 #[cfg(test)]
 mod tests {
+
+    /// An edge that zigzags keeps the order its nodes are listed in, as in
+    /// OpenCPN, which never doubts it.
+    #[test]
+    fn a_zigzag_edge_is_not_turned_round() {
+        let table = EdgeTable {
+            edges: [(7, vec![[10.0, 1.0], [0.0, 2.0]])].into(),
+            nodes: [(1, [0.0, 0.0]), (2, [10.0, 3.0])].into(),
+        };
+        let edge_refs = vec![EdgeRef { start_node: 1, edge_index: 7, end_node: 2, reversed: Some(false) }];
+        let line = LineGeometry { extent: BBox::default(), edge_refs }.resolve(&table);
+        assert_eq!(line, [[[0.0, 0.0], [10.0, 1.0], [0.0, 2.0], [10.0, 3.0]]]);
+    }
 
     /// The points in a SENC's edge table leave out the nodes at the ends,
     /// and an edge with no points in between is not in the table at all

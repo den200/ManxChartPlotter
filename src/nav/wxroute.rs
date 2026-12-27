@@ -1139,16 +1139,31 @@ fn prepare(
     progress: &mut impl FnMut(String),
     under_cables: &mut Option<autoroute::CableWay>,
 ) -> Result<Passage, String> {
-    let polar = Polar::parse(ask.polar_text).map_err(|e| e.to_string())?;
+    let corridor = way_on_the_charts(ask, wait, progress, under_cables)?;
+    with_weather(ask, wait, corridor, progress)
+}
+
+fn way_on_the_charts(
+    ask: &PlanRequest<'_>,
+    wait: u32,
+    progress: &mut impl FnMut(String),
+    under_cables: &mut Option<autoroute::CableWay>,
+) -> Result<autoroute::Corridor, String> {
     super::grib::sweep_cache(ask.cache_dir, std::time::SystemTime::now());
     progress("Reading the charts…".into());
-    let until = hours_until(ask.leave, Utc::now());
+    let wet = hours_for(ask.start, ask.finish, 4.0, wait + hours_until(ask.leave, Utc::now()));
+    find_corridor(ask.chart_dir, ask.start, ask.finish, wet, ask.cache_dir, ask.safety, progress, under_cables)
+}
+
+fn with_weather(
+    ask: &PlanRequest<'_>,
+    wait: u32,
+    corridor: autoroute::Corridor,
+    progress: &mut impl FnMut(String),
+) -> Result<Passage, String> {
+    let polar = Polar::parse(ask.polar_text).map_err(|e| e.to_string())?;
     // Every departure offered has to be seen to its end.
-    let hours = ask.hours + until + wait;
-    let wet = hours_for(ask.start, ask.finish, 4.0, wait + until);
-    let corridor = find_corridor(
-        ask.chart_dir, ask.start, ask.finish, wet, ask.cache_dir, ask.safety, progress, under_cables,
-    )?;
+    let hours = ask.hours + hours_until(ask.leave, Utc::now()) + wait;
     let corridor_ll: Vec<LatLon> = corridor.points.iter().map(|p| to_latlon(*p)).collect();
     let area = super::grib::GeoBox::around(&corridor_ll, 0.75);
 
@@ -1345,9 +1360,11 @@ impl Departure {
 /// to each was planned under engine.
 pub type Remaining = Vec<(LatLon, bool)>;
 
-/// The rest of `route` from leg `leg` on.
-pub fn remaining(route: &Route, marks: &super::model::WaypointSet, leg: usize) -> Remaining {
-    route.legs.iter().skip(leg).filter_map(|l| Some((marks.get(l.to)?.position, motored(l)))).collect()
+/// The rest of `route` from leg `leg` on; with none, from its first mark.
+pub fn remaining(route: &Route, marks: &super::model::WaypointSet, leg: Option<usize>) -> Remaining {
+    let first = route.waypoints.first().filter(|_| leg.is_none()).map(|m| (*m, false));
+    let legs = route.legs.iter().skip(leg.unwrap_or(0)).map(|l| (l.to, motored(l)));
+    first.into_iter().chain(legs).filter_map(|(mark, engine)| Some((marks.get(mark)?.position, engine))).collect()
 }
 
 /// The newest forecast's word on a route under way.
@@ -1370,8 +1387,37 @@ pub fn replan(
     rest: &Remaining,
     mut progress: impl FnMut(String),
 ) -> Result<Replanned, String> {
-    let passage = prepare(ask, 0, &mut progress, &mut None)?;
-    compare(&passage, ask, rest, Utc::now()).map_err(|e| e.to_string())
+    if autoroute::crosses_date_line(ask.start, ask.finish) {
+        return Err(autoroute::PlanError::DateLine.to_string());
+    }
+    let corridor = match way_on_the_charts(ask, 0, &mut progress, &mut None) {
+        Ok(c) => c,
+        Err(why) => return no_way_left(why, isochrone::this_plan_cancelled()),
+    };
+    // Whether it is clear needs no forecast.
+    let blocked = not_clear(&corridor, ask, rest);
+    match with_weather(ask, 0, corridor, &mut progress) {
+        Ok(passage) => compare(&passage, ask, rest, Utc::now()).map_err(|e| e.to_string()),
+        Err(why) => blocked.map(|b| Replanned::NoWay(format!("{b}. No other way was looked for: {why}"))).ok_or(why),
+    }
+}
+
+/// The charts have no way from here to the end of the route any more: the
+/// crew must hear that, asked or not.
+fn no_way_left(why: String, cancelled: bool) -> Result<Replanned, String> {
+    if cancelled {
+        return Err(why);
+    }
+    Ok(Replanned::NoWay(format!("NO SAFE WAY TO THE END OF THIS ROUTE IS FOUND NOW: {why}")))
+}
+
+/// Where the rest of the route is not clear now, in words. Less water than
+/// when it was planned, a chart that was corrected, or another draft.
+fn not_clear(corridor: &autoroute::Corridor, ask: &PlanRequest<'_>, rest: &Remaining) -> Option<String> {
+    let pts: Vec<[f64; 2]> = std::iter::once(ask.start).chain(rest.iter().map(|r| r.0)).map(merc).collect();
+    let at = corridor.not_clear_at(&pts)?;
+    let at = crate::nav::pointfx::place_label(at.lat, at.lon);
+    Some(format!("THIS ROUTE IS NOT CLEAR NOW, near {at}: too little water or height, or a danger"))
 }
 
 fn compare(passage: &Passage, ask: &PlanRequest<'_>, rest: &Remaining, now: DateTime<Utc>) -> Result<Replanned, WxError> {
@@ -1384,11 +1430,7 @@ fn compare(passage: &Passage, ask: &PlanRequest<'_>, rest: &Remaining, now: Date
     warnings.extend(passage.warnings.iter().cloned());
     let old = retime(&job, &passage.forecast, &pts, &water, true, &mut warnings);
     let new = passage.plan(ask, now);
-    // Less water than when it was planned, a chart that was corrected, or
-    // another draft: it may not be clear any more.
-    if let Some(at) = passage.corridor.not_clear_at(&pts) {
-        let at = crate::nav::pointfx::place_label(at.lat, at.lon);
-        let why = format!("THIS ROUTE IS NOT CLEAR NOW, near {at}: too little water or height, or a danger");
+    if let Some(why) = not_clear(&passage.corridor, ask, rest) {
         return Ok(match new {
             Ok(new) => Replanned::Better(Box::new(new), format!("{why}. This one keeps clear")),
             Err(other) => Replanned::NoWay(format!("{why}. No other way was found: {other}")),
@@ -2468,6 +2510,34 @@ mod tests {
         let ask = asking(&gale, &config, &safety);
         let Replanned::NoWay(why) = compare(&gale, &ask, &straight, epoch(0)).unwrap() else { panic!("a way") };
         assert!(why.contains("NOT CLEAR") && why.contains("gusts 6"), "{why}");
+    }
+
+    /// The first mark leads round a bank, or a bank lies before the first
+    /// mark: what counts is the way she is steered.
+    #[test]
+    fn a_route_is_checked_from_its_first_mark_when_she_is_not_there_yet() {
+        use crate::nav::model::{Waypoint, WaypointSet};
+        for before_the_first in [false, true] {
+            let (config, safety) = (RoutingConfig::default(), SafetyConfig::default());
+            let mut p = passage(20.0, vec![(12.0, 15.0); 25]);
+            let (a, b) = (p.corridor.points[0], *p.corridor.points.last().unwrap());
+            let mid = lerp(a, b, 0.5);
+            let first = [mid[0], mid[1] + 6000.0];
+            let c = if before_the_first { lerp(a, first, 0.6) } else { mid };
+            p.corridor.grid.stamp_triangle([[c[0] - 900.0, c[1] - 1200.0], [c[0] + 900.0, c[1] - 1200.0], [c[0], c[1] + 1200.0]], true);
+            p.corridor.grid.finalize();
+            let ask = asking(&p, &config, &safety);
+            let mut set = WaypointSet::default();
+            let mut route = Route::new("r");
+            for q in [to_latlon(first), ask.finish] {
+                route.waypoints.push(set.insert(Waypoint::new("m", q.lat, q.lon)));
+            }
+            route.recompute_legs(&set);
+            let said = not_clear(&p.corridor, &ask, &remaining(&route, &set, None));
+            assert_eq!(said.is_some(), before_the_first, "{said:?}");
+        }
+        assert!(matches!(no_way_left("no safe water".into(), false), Ok(Replanned::NoWay(s)) if s.contains("no safe water")));
+        assert!(no_way_left("cancelled".into(), true).is_err());
     }
 
     /// Three hours after it was made or last looked at, and only a route

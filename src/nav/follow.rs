@@ -51,6 +51,9 @@ enum ToStart {
     Unknown,
     /// Steering to the first mark, from here.
     From(LatLon),
+    /// Steering to it because an edit made the mark she was making for the
+    /// first of the route: from where, once there is a position.
+    Held(Option<LatLon>),
     Reached,
 }
 
@@ -122,7 +125,7 @@ impl Following {
 
     /// The leg she is on: none on the way to the route's start.
     pub fn leg(&self) -> Option<usize> {
-        (!matches!(self.start, ToStart::From(_))).then_some(self.leg)
+        (!matches!(self.start, ToStart::From(_) | ToStart::Held(_))).then_some(self.leg)
     }
 
     /// The marks still ahead — the one being steered to, then each after
@@ -150,19 +153,48 @@ impl Following {
     /// round something, and steering straight past it at the old mark is
     /// the one thing the crew asked not to do.
     pub fn retarget(&mut self, route: &Route, before: &MarksAhead) {
-        let mut leg = before
-            .ahead
-            .iter()
-            .find_map(|mark| route.legs.iter().position(|l| l.to == *mark))
-            .unwrap_or(route.legs.len().saturating_sub(1));
-        while leg > 0 && !before.known.contains(&route.legs[leg - 1].to) {
+        if route.waypoints == before.known {
+            return;
+        }
+        let known = |mark: &Uuid| before.known.contains(mark);
+        if self.leg().is_none() {
+            // Not at the route's start yet, and that is still where she goes.
+            self.leg = 0;
+            if let Some(first) = route.waypoints.first().filter(|m| before.known.first() != Some(m)) {
+                let next = !known(first) || before.ahead.first() == Some(first);
+                self.start = if next { ToStart::Held(None) } else { ToStart::Unknown };
+            } else if let ToStart::From(at) = self.start {
+                // Whichever way the route goes on from there now.
+                self.start = ToStart::Held(Some(at));
+            }
+            return;
+        }
+        // A route can pass a mark twice. The one meant is that from which the
+        // rest of the route is the rest there was, but for what was added or
+        // taken out.
+        let ahead: Vec<Uuid> = before.ahead.iter().filter(|m| route.waypoints.contains(m)).copied().collect();
+        let like = |i: usize| {
+            let rest: Vec<Uuid> = route.waypoints[i..].iter().filter(|m| known(m)).copied().collect();
+            let same = rest.iter().zip(&ahead).take_while(|(a, b)| a == b).count();
+            (same, std::cmp::Reverse(rest.len().abs_diff(ahead.len())))
+        };
+        let mark = ahead.first().and_then(|mark| {
+            // Leading a route that was turned round, it is behind her.
+            let turned = |i: usize| i == 0 && route.waypoints[1..].iter().find(|m| known(m)) != ahead.get(1);
+            (0..route.waypoints.len()).filter(|&i| route.waypoints[i] == *mark && !turned(i)).max_by_key(|&i| (like(i), std::cmp::Reverse(i)))
+        });
+        if mark == Some(0) {
+            // The marks behind her are gone.
+            (self.leg, self.start) = (0, ToStart::Held(None));
+            return;
+        }
+        let mut leg = mark.map_or(route.legs.len().saturating_sub(1), |i| i - 1);
+        while leg > 0 && !known(&route.legs[leg - 1].to) {
             leg -= 1;
         }
         self.leg = leg;
         if leg > 0 {
             self.start = ToStart::Reached;
-        } else if matches!(self.start, ToStart::From(_)) && route.waypoints.first() != before.known.first() {
-            self.start = ToStart::Unknown;
         }
     }
 
@@ -183,17 +215,23 @@ impl Following {
         let onward = route.legs.iter().filter_map(|l| set.get(l.to)).find(|w| geo::distance_m(first.position, w.position) > 1.0);
         let short_of_it = onward.is_some_and(|next| {
             let ahead = geo::range_bearing(first.position, next.position).1;
-            off_m / METRES_PER_NM > radius_nm && (back - ahead).cos() < 0.0
+            off_m / METRES_PER_NM > radius_nm
+                && match self.start {
+                    ToStart::Held(None) => true,
+                    // Like any mark: until she is past it.
+                    ToStart::Held(Some(from)) => (back - geo::range_bearing(first.position, from).1).cos() > 0.0,
+                    _ => (back - ahead).cos() < 0.0,
+                }
         });
         if !short_of_it {
             self.start = ToStart::Reached;
             return None;
         }
         let from = match self.start {
-            ToStart::From(at) => at,
+            ToStart::From(at) | ToStart::Held(Some(at)) => at,
             _ => position,
         };
-        self.start = ToStart::From(from);
+        self.start = if matches!(self.start, ToStart::Held(_)) { ToStart::Held(Some(from)) } else { ToStart::From(from) };
         let (dtw_m, btw) = geo::range_bearing(position, first.position);
         let dtw_nm = dtw_m / METRES_PER_NM;
         Some(Guidance {
@@ -601,6 +639,82 @@ mod tests {
         route.recompute_legs(&set);
         f.retarget(&route, &ahead);
         assert_eq!(set.get(f.target(&route).unwrap()).unwrap().name, "c");
+    }
+
+    /// On a-b-c-d and steering to b, a is deleted: she goes on to b, also
+    /// where the route turns back there, and then to c.
+    #[test]
+    fn deleting_the_mark_behind_keeps_her_on_the_one_ahead() {
+        let mut set = WaypointSet::default();
+        let mut route = Route::new("there and back");
+        for (name, lat) in [("a", 56.0), ("b", 56.2), ("c", 56.1), ("d", 56.05)] {
+            route.waypoints.push(set.insert(Waypoint::new(name, lat, 11.0)));
+        }
+        route.recompute_legs(&set);
+        let mut f = Following::start(&route, FollowConfig::default()).unwrap();
+        let to = |f: &mut Following, route: &Route, lat| f.update(route, &set, LatLon::new(lat, 11.0), None, None).unwrap().to_name;
+        assert_eq!(to(&mut f, &route, 56.05), "b");
+        let before = f.marks_ahead(&route);
+        route.waypoints.remove(0);
+        route.recompute_legs(&set);
+        f.retarget(&route, &before);
+        assert_eq!(f.leg(), None, "no leg of the route ends there now");
+        for lat in [56.05, 56.12, 56.19] {
+            assert_eq!(to(&mut f, &route, lat), "b", "at {lat}");
+        }
+        assert_eq!(to(&mut f, &route, 56.2), "c");
+        assert_eq!(to(&mut f, &route, 56.15), "c");
+    }
+
+    /// On her way to a, the route's start, with b beyond it. b is deleted
+    /// and c lies the other way: she still goes to a first.
+    #[test]
+    fn deleting_the_second_mark_does_not_skip_the_first() {
+        let mut set = WaypointSet::default();
+        let mut route = Route::new("r");
+        for (name, lat) in [("a", 56.0), ("b", 56.2), ("c", 55.8)] {
+            route.waypoints.push(set.insert(Waypoint::new(name, lat, 11.0)));
+        }
+        route.recompute_legs(&set);
+        let mut f = Following::start(&route, FollowConfig::default()).unwrap();
+        let to = |f: &mut Following, route: &Route, lat| f.update(route, &set, LatLon::new(lat, 11.0), None, None).unwrap().to_name;
+        assert_eq!(to(&mut f, &route, 55.9), "a");
+        let before = f.marks_ahead(&route);
+        route.waypoints.remove(1);
+        route.recompute_legs(&set);
+        f.retarget(&route, &before);
+        assert_eq!(to(&mut f, &route, 55.91), "a");
+        assert_eq!(to(&mut f, &route, 56.0), "c");
+    }
+
+    /// a-b-c-b-d, on the way to b for the second time. Whatever is done to
+    /// the rest of the route, she is not sent back to c.
+    #[test]
+    fn a_mark_passed_twice_is_told_apart() {
+        let (mut route, mut set) = four_marks();
+        route.waypoints.insert(3, route.waypoints[1]);
+        route.recompute_legs(&set);
+        let [a, b, c, _, d] = route.waypoints[..] else { panic!() };
+        let x = set.insert(Waypoint::new("x", 56.4, 11.0));
+        for (edited, leg) in [
+            (vec![a, b, c, b, d], 2),
+            (vec![b, c, b, d], 1),
+            (vec![a, b, b, d], 1),
+            (vec![a, b, c, b], 2),
+            (vec![a, b, c, b, x, d], 2),
+            (vec![a, x, b, c, b, d], 3),
+            (vec![a, b, c, x, b, d], 2),
+            (vec![b, d], 0),
+        ] {
+            let mut f = Following::start(&route, FollowConfig::default()).unwrap();
+            (f.leg, f.start) = (2, ToStart::Reached);
+            let before = f.marks_ahead(&route);
+            let mut route = route.clone();
+            route.waypoints = edited;
+            route.recompute_legs(&set);
+            f.retarget(&route, &before);
+            assert_eq!(f.leg, leg, "{:?}", route.waypoints);
+        }
     }
 
     /// Down to a single mark there are no legs at all; the follower must not

@@ -247,13 +247,11 @@ impl Camera {
     /// Tilted, a line that comes from behind the eye starts where it enters
     /// the view; one wholly behind it is `None`.
     pub fn segment_to_screen(&self, a: DVec2, b: DVec2) -> Option<[Vec2; 2]> {
-        let (mut a, mut b) = (a, b);
+        let near = |p: DVec2| DVec2::new(crate::render::projection::Projection::nearest_x(p.x, self.position.x), p.y);
+        let (mut a, mut b) = (near(a), near(b));
         if self.tilt > 0.0 {
             let m = self.view_projection_f64();
-            let w = |p: DVec2| {
-                let x = crate::render::projection::Projection::nearest_x(p.x, self.position.x);
-                (m * DVec4::new(x, p.y, 0.0, 1.0)).w
-            };
+            let w = |p: DVec2| (m * DVec4::new(p.x, p.y, 0.0, 1.0)).w;
             // A little inside, so that rounding does not put it out again.
             let least = self.nearest_w() * 1.001;
             let (wa, wb) = (w(a), w(b));
@@ -267,6 +265,11 @@ impl Camera {
             }
         }
         Some([self.world_to_screen(a.x, a.y), self.world_to_screen(b.x, b.y)])
+    }
+
+    /// The leg from this point of a route to the next, likewise.
+    pub fn leg_to_screen(&self, route: &[DVec2], i: usize) -> Option<[[f32; 2]; 2]> {
+        Some(self.segment_to_screen(route[i], *route.get(i + 1)?)?.map(|p| p.to_array()))
     }
 
     /// Distance from the eye to the point it is looking at.
@@ -459,6 +462,26 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A leg over the date line that comes from behind the eye lies where
+    /// the same leg lies elsewhere.
+    #[test]
+    fn a_tilted_leg_across_the_date_line() {
+        use crate::render::projection::Projection;
+        let leg = |centre: f64, tilt: f32| {
+            let mut cam = Camera::new(Projection::lon_to_x(centre), 0.0, 20.0, 800.0, 600.0);
+            cam.tilt = tilt;
+            let wrap = |l: f64| if l > 180.0 { l - 360.0 } else { l };
+            let a = DVec2::new(Projection::lon_to_x(wrap(centre + 0.02)), 8000.0);
+            let b = DVec2::new(Projection::lon_to_x(wrap(centre - 0.05)), -60000.0);
+            cam.segment_to_screen(a, b).unwrap()
+        };
+        for tilt in [0.0, 0.9, 1.1] {
+            for (p, q) in leg(179.99, tilt).iter().zip(leg(10.0, tilt)) {
+                assert!((*p - q).length() < 1.0, "tilt {tilt}: {p} {q}");
+            }
+        }
+    }
 
     /// Fiji side by side: from 179.9 E, a mark at 179.9 W is 0.2° to the
     /// right, and one at 179.7 E as far to the left.
