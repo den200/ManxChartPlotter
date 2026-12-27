@@ -238,6 +238,11 @@ impl Core {
         if self.route_follow.as_ref().is_some_and(|f| f.route_id == route_id) {
             return;
         }
+        // The card that asked whether to keep it has its answer; its × would
+        // now delete the route she sails by.
+        if self.views.weather.planned.as_ref().is_some_and(|p| p.route_id == route_id) {
+            self.views.weather.planned = None;
+        }
         let started = self
             .route_store
             .as_ref()

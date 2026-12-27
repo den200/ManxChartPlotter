@@ -364,10 +364,8 @@ impl Core {
             UiAction::RoutesOpen => {
                 self.ensure_route_store();
                 self.refresh_route_rows();
+                // A route being drawn goes on being drawn: Done ends that.
                 self.views.routes.open = !self.views.routes.open;
-                if !self.views.routes.open {
-                    self.finish_route_edit();
-                }
             }
             UiAction::RouteActivate { route_id } => {
                 self.activate_route(route_id);

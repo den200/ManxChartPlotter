@@ -136,7 +136,9 @@ pub fn editor(ui: &mut egui::Ui, draft: &mut Option<NoteDraft>, at: [f64; 2], ac
             actions.push(UiAction::NoteSave { id: d.id, lat, lon, text: d.text.trim().to_string() });
         }
         cancel = ui.button("Cancel").clicked();
-        if !d.saved.is_empty() && ui.button("Delete note").clicked() {
+        let ask = super::ui::AskTwice::new(("note", d.id));
+        let delete = if ask.armed(ui.ctx()) { "Tap again to delete" } else { "Delete note" };
+        if !d.saved.is_empty() && ui.button(delete).clicked() && ask.tapped(ui.ctx()) {
             actions.push(UiAction::NoteDelete { id: d.id });
         }
     });

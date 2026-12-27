@@ -3830,7 +3830,7 @@ impl RenderState {
     ///
     /// A note half written stays: only Save, Cancel or Esc end it.
     pub fn tap_at_screen(&mut self, x: f32, y: f32) {
-        if self.core.views.note.as_ref().is_some_and(|n| n.unsaved()) {
+        if self.note_unsaved() {
             return;
         }
         let world = self.camera.screen_to_world(x, y);
@@ -3858,6 +3858,12 @@ impl RenderState {
             }
             None => self.pick_at_world(world.x, world.y),
         }
+    }
+
+    /// A note half written keeps its card, and its words, until Save, Cancel
+    /// or Esc: no other card takes its place.
+    fn note_unsaved(&self) -> bool {
+        self.core.views.note.as_ref().is_some_and(|n| n.unsaved())
     }
 
     /// Ask what chart objects are under a screen position, for the info bubble.
@@ -3891,6 +3897,9 @@ impl RenderState {
 
     /// What is charted at a position; the answer opens the card.
     fn ask_chart(&mut self, x: f64, y: f64) {
+        if self.note_unsaved() {
+            return;
+        }
         // A fingertip is about 9 mm across; a mouse pointer is exact. Sizing
         // the tolerance in millimetres rather than pixels makes the same tap
         // work on a plotter's touchscreen and on a desktop, at any density.
@@ -3917,6 +3926,9 @@ impl RenderState {
 
     /// Close the info bubble.
     pub fn dismiss_pick(&mut self) {
+        if self.note_unsaved() {
+            return;
+        }
         // Also drops any answer still in flight, or a query the user cancelled
         // would re-open the bubble when it landed.
         self.pick_pending = None;

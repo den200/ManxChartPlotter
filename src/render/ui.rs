@@ -959,16 +959,29 @@ fn number(
             *value = step_value(*value, -step, lo, hi);
         }
         let unset = first.filter(|_| *value == 0.0);
-        let field = egui::DragValue::new(value).speed(0.0).range(lo..=hi);
+        let field = egui::DragValue::new(value).speed(0.0).range(lo..=hi).custom_parser(typed_number);
+        let was_set = unset.is_none();
         ui.add(match unset {
             Some(_) => field.custom_formatter(|_, _| "not set".into()),
             None => field.fixed_decimals(decimals).suffix(suffix),
         });
+        // Looked at and left, it is what it was, not what it was shown as.
+        if was_set && (*value - before).abs() <= 0.5 * 10f64.powi(-(decimals as i32)) {
+            *value = before;
+        }
         if ui.add_sized([side, side], egui::Button::new("+")).clicked() {
             *value = unset.unwrap_or_else(|| step_value(*value, step, lo, hi));
         }
     });
     *value != before
+}
+
+/// A number as people type one: half of them write 2,1 for 2.1, and egui
+/// would take that for 2, the last thing it could read on the way.
+fn typed_number(text: &str) -> Option<f64> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let text = text.trim_end_matches(|c: char| c.is_alphabetic() || c == '%' || c == '°');
+    text.replace(',', ".").replace('−', "-").parse().ok()
 }
 
 /// As [`stepper`], for the settings kept as `f32`.

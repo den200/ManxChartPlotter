@@ -389,6 +389,75 @@ mod tests {
         }
     }
 
+    /// Half of Europe writes 2,1. Taken for 2, that is ten centimetres of
+    /// water that are not there; or for 1.8, eighty.
+    #[test]
+    fn a_number_typed_with_a_comma_is_that_number() {
+        let type_in = |typed: &str| {
+            let mut b = Bench::new(super::TABLET);
+            b.views.safety.open = true;
+            b.views.safety.depth_alarm_m = 2.04;
+            b.settle();
+            b.tap("2.0 m");
+            if !typed.is_empty() {
+                b.type_text(typed);
+            }
+            b.tap("Alarms");
+            b.views.safety.depth_alarm_m
+        };
+        assert_eq!(type_in("2,1"), 2.1);
+        assert_eq!(type_in("2.1"), 2.1);
+        assert_eq!(type_in("1,75 m"), 1.75);
+        assert_eq!(type_in(""), 2.04, "looked at, not changed");
+    }
+
+    /// A second tap on the same spot does not undo the first: the anchor
+    /// watch, the man overboard mark.
+    #[test]
+    fn a_double_tap_does_not_undo_what_the_first_did() {
+        use super::super::ui_safety::{AnchorView, MobView};
+        // Off the chart shown, where its mark also reads "MOB".
+        let at = crate::geo::LatLon::new(43.0, -70.0);
+        let mut b = Bench::new(super::TABLET);
+        b.views.safety.anchor_open = true;
+        let watched = UiState { anchor: Some(AnchorView { at, radius_m: 40.0, distance_m: Some(3.0) }), ..b.state() };
+        (0..4).for_each(|_| drop(b.show(&watched, vec![])));
+        let mob = UiState { mob: Some(MobView { at: Some(at), bearing_deg: None, distance_m: None, elapsed_s: None, own: None }), ..b.state() };
+        for (state, button, asks, does) in [
+            (&watched, "Anchor is up — stop watching", "Tap again to stop watching", UiAction::AnchorUp),
+            (&mob, "Clear MOB", "Tap again to clear", UiAction::MobClear),
+            (&mob, "MOB", "Mark\nagain?", UiAction::MobMark),
+        ] {
+            (0..4).for_each(|_| drop(b.show(state, vec![])));
+            let mut tap = |text: &str| {
+                let p = b.find(text).unwrap_or_else(|| panic!("no {text}: {:?}", b.words)).center();
+                let press = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+                let mut out = b.show(state, vec![Event::PointerMoved(p), press(true)]);
+                out.extend(b.show(state, vec![press(false), Event::PointerGone]));
+                b.show(state, vec![]);
+                out
+            };
+            assert_eq!(tap(button), [], "{button}");
+            assert_eq!(tap(asks), [does]);
+            assert_eq!(tap(button), [], "{button}, and it asks anew");
+        }
+    }
+
+    /// The licence agreement can be accepted wherever was tapped first.
+    #[test]
+    fn a_tap_beside_the_licence_does_not_lock_the_screen() {
+        for size in SCREENS {
+            let mut b = Bench::new(size);
+            b.views.shop.eula.gate =
+                Some(crate::shop::eula::Pending { id: "x".into(), set: "Denmark".into(), text: "Terms. ".repeat(400) });
+            b.settle();
+            b.tap_at(pos2(3.0, 3.0));
+            let accept = "I accept the agreement and understand this";
+            b.scroll_to("The charts in Denmark are licensed by o-charts. Read the agreement and accept it to use them.", accept);
+            assert_eq!(b.tap(accept), [UiAction::EulaAccept], "{size:?}");
+        }
+    }
+
     /// Tap the chart, Add note, type, Save; tap the note, and its words are
     /// there to read, change and delete. On every screen.
     #[test]
@@ -424,7 +493,8 @@ mod tests {
             (0..4).for_each(|_| drop(b.show(&state, Vec::new())));
             assert!(b.find("Rock not on the chart").is_some(), "{size:?}: {:?}", b.seen());
             click(&mut b, &state, "Edit note");
-            assert_eq!(click(&mut b, &state, "Delete note"), [UiAction::NoteDelete { id: *id }], "{size:?}");
+            assert_eq!(click(&mut b, &state, "Delete note"), []);
+            assert_eq!(click(&mut b, &state, "Tap again to delete"), [UiAction::NoteDelete { id: *id }], "{size:?}");
         }
     }
 }

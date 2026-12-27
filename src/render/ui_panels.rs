@@ -267,7 +267,7 @@ fn eula(ctx: &Context, view: &mut crate::render::ui::EulaView, actions: &mut Vec
                 let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
                 ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(160));
             });
-        Window::new("o-charts licence agreement")
+        let shown = Window::new("o-charts licence agreement")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -284,7 +284,7 @@ fn eula(ctx: &Context, view: &mut crate::render::ui::EulaView, actions: &mut Vec
                 ui.add_space(6.0);
                 ui.label(RichText::new(crate::shop::eula::NOT_OFFICIAL).strong());
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(RichText::new("I accept the agreement and understand this").strong())
                         .clicked()
@@ -296,6 +296,10 @@ fn eula(ctx: &Context, view: &mut crate::render::ui::EulaView, actions: &mut Vec
                     }
                 });
             });
+        // As with the notice: a tap on the shade must not put it on top.
+        if let Some(shown) = shown {
+            ctx.move_to_top(shown.response.layer_id);
+        }
         return;
     }
     let mut open = view.reading.is_some();
