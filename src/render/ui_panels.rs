@@ -200,7 +200,8 @@ pub fn build(
     let watch = super::ui_safety::WatchState {
         anchor: state.anchor.as_ref(),
         has_fix: state.own_ship.as_ref().is_some_and(|s| !s.stale),
-        depth_m: state.depth_m,
+        depth: state.depth,
+        sound_fails: state.sound_fails,
     };
     if safety.open {
         super::ui_safety::window(ctx, safety, instruments, &watch, actions);
@@ -232,11 +233,9 @@ pub fn build(
     }
     if let Some(ref mob) = state.mob {
         super::ui_safety::mob_panel(ctx, chart_floor, mob, safety, actions);
-    } else {
-        safety.mob_clear_armed = false;
     }
     super::ui_safety::guide(ctx, safety);
-    super::ui_safety::banner(ctx, &state.alarms, actions);
+    super::ui_safety::banner(ctx, &state.alarms, state.sound_fails, actions);
     eula(ctx, &mut shop.eula, actions);
     // Over everything, first start: nothing else is usable until it is read.
     super::ui_safety::notice(ctx, safety, actions);

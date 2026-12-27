@@ -23,6 +23,8 @@ pub enum UiAction {
     SafetyChanged,
     /// Silence every ringing alarm.
     AlarmsSilence,
+    /// Let the alarm be heard once.
+    SoundTest,
     /// Man overboard: mark the boat's position now.
     MobMark,
     /// The person is back aboard.
@@ -1369,7 +1371,9 @@ pub struct UiState<'a> {
     pub log_track: Vec<Vec<crate::geo::LatLon>>,
     pub log_notes: Vec<(crate::geo::LatLon, String)>,
     /// Depth under the boat now, if the sounder is heard.
-    pub depth_m: Option<f64>,
+    pub depth: Option<crate::nav::alarms::Depth>,
+    /// The alarm cannot be heard on this device.
+    pub sound_fails: bool,
     /// The logbook window's rows, when it is open.
     pub logbook: super::ui_logbook::LogbookState,
 }
@@ -1400,7 +1404,8 @@ impl UiState<'_> {
             track: Vec::new(),
             log_track: Vec::new(),
             log_notes: Vec::new(),
-            depth_m: None,
+            depth: None,
+            sound_fails: false,
             logbook: Default::default(),
         }
     }
@@ -1857,6 +1862,38 @@ pub(crate) fn main_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text).strong().color(theme.on_signal_for(theme.accent)))
         .fill(theme.accent)
         .min_size(egui::vec2(120.0, 48.0))
+}
+
+/// Whether a button that cannot be undone has been tapped a second time: the
+/// first tap only asks. `armed` says, before the button is drawn, whether it
+/// is asking.
+pub(crate) struct AskTwice(egui::Id);
+
+impl AskTwice {
+    /// How long the question stands, seconds.
+    const STANDS: f64 = 4.0;
+
+    pub(crate) fn new(what: impl std::hash::Hash) -> Self {
+        Self(egui::Id::new(("ask-twice", what)))
+    }
+
+    pub(crate) fn armed(&self, ctx: &egui::Context) -> bool {
+        let now = ctx.input(|i| i.time);
+        let asked: Option<f64> = ctx.data(|d| d.get_temp(self.0));
+        let armed = asked.is_some_and(|t| (0.0..Self::STANDS).contains(&(now - t)));
+        if armed {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        armed
+    }
+
+    /// Answers a tap: true if it was the second.
+    pub(crate) fn tapped(&self, ctx: &egui::Context) -> bool {
+        let second = self.armed(ctx);
+        let now = ctx.input(|i| i.time);
+        ctx.data_mut(|d| if second { d.remove::<f64>(self.0) } else { d.insert_temp(self.0, now) });
+        second
+    }
 }
 
 /// A line to type in, as high as a button.

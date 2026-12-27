@@ -146,7 +146,7 @@ impl Core {
         };
         let ui = &self.views;
         let active = ui.routes.active;
-        let active_leg = self.route_follow.as_ref().map(|f| f.leg);
+        let active_leg = self.route_follow.as_ref().and_then(|f| f.leg());
         store
             .routes()
             .filter(|r| {
@@ -156,13 +156,7 @@ impl Core {
             })
             .map(|r| {
                 let is_active = active == Some(r.id);
-                let to_wp = is_active
-                    .then(|| {
-                        active_leg
-                            .and_then(|l| r.legs.get(l))
-                            .map(|l| l.to)
-                    })
-                    .flatten();
+                let to_wp = self.route_follow.as_ref().filter(|_| is_active).and_then(|f| f.target(r));
                 let points = r
                     .waypoints
                     .iter()
@@ -223,16 +217,15 @@ impl Core {
         match crate::nav::RouteStore::open(dir) {
             Ok((store, problems)) => {
                 if !problems.is_empty() {
-                    self.views.routes.status = problems
-                        .iter()
-                        .map(|p| p.to_string())
-                        .collect::<Vec<_>>()
-                        .join("; ");
+                    let what = problems.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("; ");
+                    self.trouble("Some routes or notes could not be read", &what);
+                    self.views.routes.status = what;
                 }
                 self.route_store = Some(store);
             }
             Err(e) => {
                 self.views.routes.status = format!("Route store unavailable: {e}");
+                self.trouble("Routes and notes cannot be read or saved", &e);
             }
         }
     }
@@ -241,6 +234,10 @@ impl Core {
     /// this.
     pub(crate) fn activate_route(&mut self, route_id: uuid::Uuid) {
         self.ensure_route_store();
+        // Followed already, it goes on from the mark she is steering to.
+        if self.route_follow.as_ref().is_some_and(|f| f.route_id == route_id) {
+            return;
+        }
         let started = self
             .route_store
             .as_ref()
@@ -254,10 +251,12 @@ impl Core {
                 self.route_follow = Some(f);
                 self.replanned_at = None;
                 // The better route on offer, taken from the list: it is
-                // no longer an offer, to be thrown away unanswered.
+                // no longer an offer, to be thrown away unanswered. One for
+                // the route followed before is.
                 if self.views.weather.reroute.as_ref().is_some_and(|o| o.route_id == Some(route_id)) {
                     self.views.weather.reroute = None;
                 }
+                self.drop_reroute();
                 self.views.routes.active = Some(route_id);
                 self.views.routes.visible.insert(route_id);
                 self.views.routes.status = format!("Following {name}");
@@ -376,9 +375,17 @@ impl Core {
                 self.needs_redraw = true;
             }
             Err(e) => {
-                self.views.routes.status = format!("could not create the route: {e}");
+                self.route_not_saved(&e);
             }
         }
+    }
+
+    /// A route changed here and not on disk. Said over the chart: the
+    /// Routes window is closed while one is drawn.
+    pub(crate) fn route_not_saved(&mut self, why: &dyn std::fmt::Display) {
+        log::warn!("route not saved: {why}");
+        self.trouble("A route could not be saved and is lost when Manx closes", why);
+        self.views.routes.status = format!("Could not save the route: {why}");
     }
 
     /// Stop following, and forget the guidance the strip was drawing.
@@ -418,9 +425,8 @@ impl Core {
         }
         let result = store.upsert_route(route);
         if let Err(e) = result {
-            self.views.routes.status = format!("could not save the route: {e}");
             // The route in use has changed all the same: go on below.
-            log::warn!("route edit not saved: {e}");
+            self.route_not_saved(&e);
         }
 
         if let Some(target) = steering_to {
@@ -582,7 +588,7 @@ impl Core {
             Some(store.update_waypoint(wp))
         });
         if let Some(Err(e)) = saved {
-            self.views.routes.status = format!("could not save the route: {e}");
+            self.route_not_saved(&e);
         }
         self.refresh_route_rows();
         self.update_route_following();
@@ -647,6 +653,11 @@ impl Core {
 
     /// Advance the follower with the latest fix and feed strip and pilot.
     pub(crate) fn update_route_following(&mut self) {
+        // A mark still in the hand is not where it is going to be: swept
+        // past the boat, it is not a mark reached.
+        if self.route_drag.as_ref().is_some_and(|d| d.moved) {
+            return;
+        }
         // Compute everything with short borrows, then write to the UI.
         let update = {
             let (Some(follow), Some(store)) =

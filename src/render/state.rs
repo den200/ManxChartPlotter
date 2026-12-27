@@ -2579,7 +2579,7 @@ impl RenderState {
             let own_ship = self.core.own_ship_view();
             let ais = self.core.ais_targets();
             let (alarms, mob, anchor_view, track_view) = self.core.watch_views();
-            let depth_m = self.core.depth_under_boat();
+            let depth = self.core.depth_under_boat();
             let actions = ui.run(
                 &self.window.clone(),
                 &self.device,
@@ -2609,7 +2609,8 @@ impl RenderState {
                     track: track_view,
                     log_track,
                     log_notes,
-                    depth_m,
+                    depth,
+                    sound_fails: self.core.views.safety.sound && crate::sound::failing(),
                     logbook,
                 },
                 &mut self.core.views,

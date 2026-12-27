@@ -189,33 +189,39 @@ impl RouteStore {
         }
 
         if foreign_shape {
-            // Re-home the content into store-shaped files, then move the
-            // original aside untouched. Nothing is lost: every route and
+            // Move the original aside untouched, then re-home the content into
+            // store-shaped files. In that order: the original can have the
+            // name of one of them. Nothing is lost: every route and
             // waypoint, extensions included, is now in the new files, and the
             // original still exists byte-for-byte under `.imported`.
+            let aside = (1..)
+                .map(|n| path.with_extension(if n == 1 { "gpx.imported".into() } else { format!("gpx.imported{n}") }))
+                .find(|p| !p.exists())
+                .unwrap_or_default();
+            if let Err(e) = std::fs::rename(path, &aside) {
+                problems.push(StoreError::Io(e));
+                self.unread.insert(path.to_path_buf());
+                return;
+            }
+            // Back in place if it could not be copied: read again next time.
+            let put_back = |problems: &mut Vec<StoreError>, e: StoreError| {
+                problems.push(e);
+                if !path.exists() {
+                    let _ = std::fs::rename(&aside, path);
+                }
+            };
             let n = self.routes.len();
             for i in n - route_count..n {
                 if let Err(e) = self.save_route_at(i) {
-                    problems.push(e);
-                    return; // leave the original in place if we could not copy
+                    return put_back(problems, e);
                 }
             }
             if !doc.loose.is_empty() {
                 if let Err(e) = self.save_loose() {
-                    problems.push(e);
-                    return;
+                    return put_back(problems, e);
                 }
             }
-            let aside = path.with_extension("gpx.imported");
-            if let Err(e) = std::fs::rename(path, &aside) {
-                problems.push(StoreError::Io(e));
-            } else {
-                log::info!(
-                    "route store: split {} into Manx files; original kept at {}",
-                    path.display(),
-                    aside.display()
-                );
-            }
+            log::info!("route store: split {} into Manx files; original kept at {}", path.display(), aside.display());
         }
     }
 
@@ -290,12 +296,16 @@ impl RouteStore {
             kept = Some(local.name.clone());
             let copy = format!("{} (Signal K)", route.name);
             // A later fetch refreshes the same copy rather than stacking
-            // up new ones.
-            route.id = self
-                .routes()
-                .find(|r| r.name == copy)
-                .map(|r| r.id)
-                .unwrap_or_else(Uuid::new_v4);
+            // up new ones; one that says nothing new leaves it, and whoever
+            // is following it, alone.
+            let earlier = self.routes().find(|r| r.name == copy);
+            if let Some(earlier) = earlier {
+                let there: Vec<_> = earlier.waypoints.iter().filter_map(|id| self.waypoints.get(*id)).collect();
+                if there.len() == fetched.len() && there.iter().zip(&fetched).all(|(a, b)| same_mark(a, b)) {
+                    return Ok(kept);
+                }
+            }
+            route.id = earlier.map_or_else(Uuid::new_v4, |r| r.id);
             route.name = copy;
         }
         for mut wp in wps {

@@ -39,6 +39,19 @@ pub struct Following {
     /// Index into the route's legs.
     pub leg: usize,
     pub config: FollowConfig,
+    /// The way to the route's first mark, for a boat not there yet.
+    start: ToStart,
+}
+
+/// A route is entered at its beginning: steered straight to its second mark,
+/// a boat would cut whatever the first leg goes round.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ToStart {
+    /// No position yet to tell.
+    Unknown,
+    /// Steering to the first mark, from here.
+    From(LatLon),
+    Reached,
 }
 
 /// A route as the follower saw it before an edit. See
@@ -95,12 +108,21 @@ impl Following {
             route_id: route.id,
             leg: 0,
             config,
+            start: ToStart::Unknown,
         })
     }
 
     /// The mark this follower is steering to, while the route still has it.
     pub fn target(&self, route: &Route) -> Option<Uuid> {
-        route.legs.get(self.leg).map(|l| l.to)
+        match self.leg() {
+            Some(leg) => route.legs.get(leg).map(|l| l.to),
+            None => route.waypoints.first().copied(),
+        }
+    }
+
+    /// The leg she is on: none on the way to the route's start.
+    pub fn leg(&self) -> Option<usize> {
+        (!matches!(self.start, ToStart::From(_))).then_some(self.leg)
     }
 
     /// The marks still ahead — the one being steered to, then each after
@@ -137,6 +159,60 @@ impl Following {
             leg -= 1;
         }
         self.leg = leg;
+        if leg > 0 {
+            self.start = ToStart::Reached;
+        } else if matches!(self.start, ToStart::From(_)) && route.waypoints.first() != before.known.first() {
+            self.start = ToStart::Unknown;
+        }
+    }
+
+    /// Guidance to the first mark while the boat is short of it: outside its
+    /// circle, and not yet across the line through it square to the first
+    /// leg. `None` once she is on the route.
+    fn to_start(&mut self, route: &Route, set: &WaypointSet, position: LatLon) -> Option<Guidance> {
+        if self.leg > 0 {
+            self.start = ToStart::Reached;
+        }
+        if self.start == ToStart::Reached {
+            return None;
+        }
+        let first = set.get(*route.waypoints.first()?)?;
+        let (off_m, back) = geo::range_bearing(first.position, position);
+        let radius_nm = first.arrival_radius_nm.unwrap_or(self.config.default_arrival_radius_nm);
+        // The first leg with a length says which way the route goes.
+        let onward = route.legs.iter().filter_map(|l| set.get(l.to)).find(|w| geo::distance_m(first.position, w.position) > 1.0);
+        let short_of_it = onward.is_some_and(|next| {
+            let ahead = geo::range_bearing(first.position, next.position).1;
+            off_m / METRES_PER_NM > radius_nm && (back - ahead).cos() < 0.0
+        });
+        if !short_of_it {
+            self.start = ToStart::Reached;
+            return None;
+        }
+        let from = match self.start {
+            ToStart::From(at) => at,
+            _ => position,
+        };
+        self.start = ToStart::From(from);
+        let (dtw_m, btw) = geo::range_bearing(position, first.position);
+        let dtw_nm = dtw_m / METRES_PER_NM;
+        Some(Guidance {
+            leg: 0,
+            from: first.id,
+            to: first.id,
+            to_name: first.name.clone(),
+            xte_nm: if geo::distance_m(from, first.position) > 1.0 { cross_track_nm(from, first.position, position) } else { 0.0 },
+            btw_deg: btw.to_degrees(),
+            dtw_nm,
+            bod_deg: geo::range_bearing(from, first.position).1.to_degrees(),
+            vmg_kt: None,
+            dtg_nm: dtw_nm + route.legs.iter().map(|l| l.distance_nm).sum::<f64>(),
+            sog_kt: None,
+            wp_plan_eta: None,
+            dest_plan_eta: route.legs.last().and_then(|l| l.plan.as_ref()).map(|p| p.eta),
+            arrived: false,
+            finished: false,
+        })
     }
 
     /// Advance the state with a new fix and report guidance.
@@ -157,6 +233,10 @@ impl Following {
             return None;
         }
         self.leg = self.leg.min(route.legs.len() - 1);
+        let toward = |btw_deg: f64| Some(sog_kt? * (cog_deg? - btw_deg).to_radians().cos());
+        if let Some(g) = self.to_start(route, set, position) {
+            return Some(Guidance { vmg_kt: toward(g.btw_deg), sog_kt, ..g });
+        }
 
         // Advance through any arrival circles we are already inside.
         let mut finished = false;
@@ -214,10 +294,7 @@ impl Following {
             LegKind::RhumbLine => rhumb_cross_track_nm(from.position, to.position, position),
         };
 
-        let vmg_kt = match (sog_kt, cog_deg) {
-            (Some(sog), Some(cog)) => Some(sog * (cog - btw_deg).to_radians().cos()),
-            _ => None,
-        };
+        let vmg_kt = toward(btw_deg);
 
         let dtg_nm = dtw_nm
             + route.legs[self.leg + 1..]

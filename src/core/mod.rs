@@ -6,6 +6,8 @@
 
 mod boat;
 mod charts;
+#[cfg(test)]
+mod drive;
 mod plans;
 mod routes;
 pub(crate) mod settings;
@@ -87,6 +89,8 @@ pub struct Core {
     /// A followed route is being held against the newest forecast, and when
     /// that was last done.
     pub(crate) replanning: bool,
+    /// The crew wait for its answer.
+    pub(crate) replan_asked: bool,
     pub(crate) replanned_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The names on the charts, once the search has been opened, and the
     /// flag that stops their being read.
@@ -165,6 +169,7 @@ impl Core {
             route_net_jobs: 0,
             ready_plans: Vec::new(),
             replanning: false,
+            replan_asked: false,
             replanned_at: None,
             place_names: Default::default(),
             unread: Default::default(),
@@ -242,6 +247,23 @@ impl Core {
         self.drain_route_net();
         self.update_watch();
         heard
+    }
+
+    /// Something the crew must know, over the chart until they answer it.
+    /// Said again it is brought up to date; it never takes another's place.
+    pub(crate) fn trouble(&mut self, what: &str, why: &dyn std::fmt::Display) {
+        self.trouble_over(what);
+        let text = &mut self.views.charts.trouble;
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("{what}: {why}").replace('\n', " "));
+        self.needs_redraw = true;
+    }
+
+    pub(crate) fn trouble_over(&mut self, what: &str) {
+        let text = &mut self.views.charts.trouble;
+        *text = text.lines().filter(|l| !l.starts_with(what)).collect::<Vec<_>>().join("\n");
     }
 
     /// Do what was asked in a window, on whichever screen.
@@ -419,11 +441,13 @@ impl Core {
                 // quiet when they finish); the UI is free at once.
                 crate::nav::isochrone::cancel_plans();
                 self.views.weather.busy = false;
+                self.replan_asked = false;
                 self.views.weather.status = "Planning cancelled".into();
                 self.needs_redraw = true;
             }
             UiAction::SettingsChanged | UiAction::DisplayChanged | UiAction::SafetyChanged => self.save_settings(),
             UiAction::AlarmsSilence => self.alarms.acknowledge(),
+            UiAction::SoundTest => crate::sound::alarm(),
             UiAction::MobMark => self.mark_mob(),
             UiAction::MobClear => {
                 self.watch.mob = None;
@@ -436,6 +460,11 @@ impl Core {
                     let radius = self.views.safety.anchor_radius_m as f64;
                     self.watch.anchor = Some(crate::nav::watch::Anchor { at, radius_m: radius });
                     self.save_watch();
+                    // Heard now, or the window says that it cannot be: not
+                    // found out at night.
+                    if self.views.safety.sound {
+                        crate::sound::alarm();
+                    }
                 }
             }
             UiAction::AnchorUp => {
@@ -569,6 +598,10 @@ impl Core {
                         self.views.routes.visible.remove(&route_id);
                         if self.views.routes.editing == Some(route_id) {
                             self.views.routes.editing = None;
+                            self.views.routes.undo = None;
+                            self.views.routes.selected = None;
+                            self.route_undo.clear();
+                            self.route_drag = None;
                         }
                     }
                     Err(e) => self.views.routes.status = format!("could not delete: {e}"),
@@ -591,6 +624,9 @@ impl Core {
                 if self.views.routes.editing.is_some() {
                     self.finish_route_edit();
                 }
+                // Which discards it if it was empty, and it may be this one.
+                self.ensure_route_store();
+                let route_id = route_id.filter(|id| self.route_store.as_ref().is_some_and(|s| s.route(*id).is_some()));
                 self.views.routes.editing = route_id;
                 self.views.routes.status = match route_id {
                     Some(_) => "tap the chart to add a waypoint".into(),
@@ -684,8 +720,7 @@ impl Core {
                     // that shares it until they are written too. The
                     // store knows which those are.
                     if let Err(e) = store.update_waypoint(wp) {
-                        log::warn!("waypoint rename not saved: {e}");
-                        self.views.routes.status = format!("could not save the waypoint: {e}");
+                        self.route_not_saved(&e);
                     }
                 }
                 self.refresh_route_rows();
@@ -896,9 +931,7 @@ impl Core {
             self.views.charts.chosen = dir.display().to_string();
         }
         if SETTINGS_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
-            self.views.charts.trouble = "Some settings could not be read and are back at their defaults. \
-                                 Check the boat's draft and the alarms."
-                .into();
+            self.trouble("Some settings could not be read", &"they are back at their defaults. Check the boat's draft and the alarms.");
         }
         // Not for a capture, which shows the boat of its own run.
         if std::env::var_os("MANX_SHOT").is_none() {

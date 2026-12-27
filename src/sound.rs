@@ -5,8 +5,8 @@
 //! macOS a two-tone WAV is written once to the temp directory and played by
 //! the system's own player — `aplay`, else `paplay` / `pw-play`, or `afplay`.
 //! On Android, `ToneGenerator` on the alarm stream, which sounds even with
-//! the media volume down. A missing player or sound device is logged once
-//! and otherwise ignored: the alarm is still on screen.
+//! the media volume down. A missing player or sound device is said on the
+//! alarm itself and in the Alarms window ([`failing`]).
 
 /// Sound the alarm once (about half a second). Never blocks, and does
 /// nothing while the previous sound is still playing.
@@ -15,6 +15,15 @@ pub fn alarm() {
     android::tone();
     #[cfg(not(target_os = "android"))]
     desktop::play();
+}
+
+/// The alarm cannot be heard on this device, as far as is known: there is no
+/// player for it, or every one there is has failed.
+pub fn failing() -> bool {
+    #[cfg(target_os = "android")]
+    return android::FAILED.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "android"))]
+    desktop::failing()
 }
 
 /// Two tones, high then low — the "hi-lo" every marine alarm uses, because
@@ -60,6 +69,7 @@ fn wav() -> Vec<u8> {
 mod desktop {
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     /// The sound lasts under a second.
@@ -70,7 +80,10 @@ mod desktop {
     /// `aplay` with no ALSA device to play to exits at once, and trying it
     /// again every three seconds would keep the alarm silent for good with
     /// `paplay` sitting unused beside it.
-    static FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static FIRST: AtomicUsize = AtomicUsize::new(0);
+
+    /// Plays in a row that did not sound.
+    static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
     /// Make sure the sound file is there and whole, and say where it is.
     ///
@@ -106,26 +119,46 @@ mod desktop {
         }
     }
 
-    pub fn play() {
-        use std::sync::atomic::Ordering;
-        let Some(path) = file() else { return };
-        let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((child, which, started)) = playing.as_mut() {
-            match child.try_wait() {
-                // Still sounding; or, long after the sound's end, stuck on a
-                // device that is not there. Then the next player's turn.
-                Ok(None) if started.elapsed() < STUCK => return,
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    FIRST.store((*which + 1) % players().len(), Ordering::Relaxed);
-                }
-                // It ran and failed: start with the next one from now on.
-                Ok(Some(status)) if !status.success() => {
-                    FIRST.store((*which + 1) % players().len(), Ordering::Relaxed);
-                }
-                _ => {}
+    /// How the last play ended, once it has.
+    fn settle(playing: &mut Option<(Child, usize, std::time::Instant)>) {
+        let Some((child, which, started)) = playing.as_mut() else { return };
+        let sounded = match child.try_wait() {
+            // Still sounding; or, long after the sound's end, stuck on a
+            // device that is not there.
+            Ok(None) if started.elapsed() < STUCK => return,
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                false
             }
+            Ok(Some(status)) => status.success(),
+            Err(_) => true,
+        };
+        if sounded {
+            FAILURES.store(0, Ordering::Relaxed);
+        } else {
+            // Start with the next one from now on.
+            FIRST.store((*which + 1) % players().len(), Ordering::Relaxed);
+            FAILURES.fetch_add(1, Ordering::Relaxed);
+        }
+        *playing = None;
+    }
+
+    pub fn failing() -> bool {
+        settle(&mut PLAYING.lock().unwrap_or_else(|e| e.into_inner()));
+        // Each has had its turn, whether it is here or not.
+        FAILURES.load(Ordering::Relaxed) >= players().len()
+    }
+
+    pub fn play() {
+        let Some(path) = file() else {
+            FAILURES.store(players().len(), Ordering::Relaxed);
+            return;
+        };
+        let mut playing = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
+        settle(&mut playing);
+        if playing.is_some() {
+            return;
         }
         let first = FIRST.load(Ordering::Relaxed);
         let n = players().len();
@@ -142,6 +175,7 @@ mod desktop {
                 *playing = Some((child, which, std::time::Instant::now()));
                 return;
             }
+            FAILURES.fetch_add(1, Ordering::Relaxed);
         }
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| log::warn!("alarm sound: no audio player found ({:?})", players()));
@@ -157,10 +191,12 @@ mod android {
     /// `AudioManager.STREAM_ALARM`.
     const STREAM_ALARM: i32 = 4;
 
+    pub static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     static GENERATOR: Mutex<Option<jni::objects::GlobalRef>> = Mutex::new(None);
 
     pub fn tone() {
-        let result = (|| -> jni::errors::Result<()> {
+        let result = (|| -> jni::errors::Result<bool> {
             let context = ndk_context::android_context();
             // SAFETY: android-activity puts the process's JavaVM in
             // ndk-context before android_main runs.
@@ -183,16 +219,18 @@ mod android {
                 }
                 *held = made.map_err(|e| log::warn!("alarm sound: no ToneGenerator: {e}")).ok();
             }
-            let Some(generator) = held.as_ref() else { return Ok(()) };
+            let Some(generator) = held.as_ref() else { return Ok(false) };
             env.call_method(generator, "startTone", "(II)Z", &[TONE.into(), 500.into()])?;
-            if env.exception_check()? {
+            let refused = env.exception_check()?;
+            if refused {
                 env.exception_clear()?;
             }
-            Ok(())
+            Ok(!refused)
         })();
-        if let Err(e) = result {
+        if let Err(e) = &result {
             log::warn!("alarm sound: {e}");
         }
+        FAILED.store(!matches!(result, Ok(true)), std::sync::atomic::Ordering::Relaxed);
     }
 }
 

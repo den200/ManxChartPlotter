@@ -23,7 +23,7 @@ impl Core {
         s.set(Field::Cog, fresh("navigation.courseOverGroundTrue").map(f64::to_degrees));
         s.set(Field::Heading, fresh("navigation.headingTrue").map(f64::to_degrees));
         s.set(Field::Stw, fresh("navigation.speedThroughWater").map(|v| v * KN));
-        s.set(Field::Depth, self.depth_under_boat());
+        s.set(Field::Depth, self.depth_under_boat().map(|d| d.metres));
         s.set(Field::Aws, fresh("environment.wind.speedApparent").map(|v| v * KN));
         s.set(Field::Awa, fresh("environment.wind.angleApparent").map(f64::to_degrees));
         s.set(Field::Tws, fresh("environment.wind.speedTrue").map(|v| v * KN));
@@ -172,15 +172,21 @@ impl Core {
         Some((crate::geo::LatLon::new(lat, lon), fresh))
     }
 
-    /// Depth under the boat from the sounder: below the keel when the boat
-    /// sends it, else below the transducer. Stale readings are no reading.
-    pub(crate) fn depth_under_boat(&self) -> Option<f64> {
-        ["environment.depth.belowKeel", "environment.depth.belowTransducer"]
-            .into_iter()
-            .find_map(|p| {
-                let r = self.fleet.own.get(p)?;
-                (!r.is_stale()).then(|| r.number()).flatten()
-            })
+    /// Depth from the sounder: below the keel when the boat sends it or says
+    /// how far under the transducer the keel is, else below the transducer.
+    /// Stale readings are no reading.
+    pub(crate) fn depth_under_boat(&self) -> Option<crate::nav::alarms::Depth> {
+        use crate::nav::alarms::Depth;
+        let own = &self.fleet.own;
+        if let Some(metres) = own.live("environment.depth.belowKeel") {
+            return Some(Depth { metres, below_keel: true });
+        }
+        let metres = own.live("environment.depth.belowTransducer")?;
+        // The boat's own measure, told once.
+        Some(match own.number("environment.depth.transducerToKeel") {
+            Some(keel) => Depth { metres: metres - keel, below_keel: true },
+            None => Depth { metres, below_keel: false },
+        })
     }
 
     /// Man overboard: mark where the boat is now (the last known position if
@@ -195,6 +201,15 @@ impl Core {
             _ => String::new(),
         };
         let now = Instant::now();
+        // A place once marked is not given up for one no better known.
+        let kept = self.watch.mob.as_ref().filter(|m| m.at.is_some() && !matches!(fix, Some((_, true))));
+        if let Some(mob) = kept {
+            let message = mob.message.clone();
+            self.alarms.set(crate::nav::alarms::AlarmKey::ManOverboard, None, now);
+            self.alarms.set(crate::nav::alarms::AlarmKey::ManOverboard, Some(message), now);
+            self.needs_redraw = true;
+            return;
+        }
         let clock = chrono::Local::now();
         let when = clock.format("%H:%M:%S");
         let message = match at {
@@ -220,8 +235,7 @@ impl Core {
         let Some(path) = crate::nav::watch::path() else { return };
         if let Err(e) = self.watch.save(&path) {
             log::warn!("could not save the watch to {}: {e}", path.display());
-            self.views.charts.trouble =
-                format!("The man overboard mark and anchor watch could not be saved for a restart: {e}");
+            self.trouble("The man overboard mark and anchor watch could not be saved for a restart", &e);
         }
     }
 
@@ -235,9 +249,10 @@ impl Core {
                 log::warn!("unreadable watch file {}: {e}", path.display());
                 // Set aside, so that it is said once.
                 let _ = std::fs::rename(&path, path.with_extension("json.unreadable"));
-                self.views.charts.trouble = "The man overboard mark or anchor watch from before could not be read. \
-                                     If the boat is at anchor, set the watch again."
-                    .into();
+                self.trouble(
+                    "The man overboard mark or anchor watch from before could not be read",
+                    &"if the boat is at anchor, set the watch again.",
+                );
                 return;
             }
         };
@@ -282,32 +297,43 @@ impl Core {
             }
         }
 
+        if matches!(fix, Some((_, true))) {
+            self.watch_restored = None;
+        }
         let settling = crate::nav::watch::settling(self.watch_restored, now, fix);
         if let Some(crate::nav::watch::Anchor { at: anchor, radius_m: radius }) = self.watch.anchor.filter(|_| !settling) {
             self.alarms.set_held(
                 AlarmKey::Anchor,
                 alarms::anchor_check(anchor, radius, fix),
                 alarms::anchor_held(anchor, radius, fix),
+                alarms::anchor_grade(anchor, radius, fix),
                 now,
             );
         }
         // Switched off, the alarm goes at once; switched on, it is held
         // through a reading that hovers at the limit.
-        let under = self.depth_under_boat();
-        let (depth, held) = if depth_alarm {
-            (alarms::depth_check(under, depth_limit), alarms::depth_held(under, depth_limit))
-        } else {
-            (None, None)
+        let under = self.depth_under_boat().filter(|_| depth_alarm);
+        let metres = under.map(|d| d.metres);
+        let say = |message: Option<String>| {
+            let from = if under.is_some_and(|d| d.below_keel) { "under the keel" } else { "under the sounder" };
+            message.map(|m| m.replacen(" m", &format!(" m {from}"), 1))
         };
-        self.alarms.set_held(AlarmKey::Depth, depth, held, now);
+        self.alarms.set_held(
+            AlarmKey::Depth,
+            say(alarms::depth_check(metres, depth_limit)),
+            say(alarms::depth_held(metres, depth_limit)),
+            metres.map_or(0, |d| alarms::halvings(d, depth_limit)),
+            now,
+        );
 
         // Collision: every target the CPA rule calls dangerous, whether or
         // not AIS is drawn — hiding the targets must not hide the danger.
         let (dangerous, others): (Vec<_>, Vec<_>) = self
             .ais_targets()
             .into_iter()
-            .filter(|t| !t.lost && cpa.held_by(t.cpa, t.opening))
-            .partition(|t| cpa.triggered_by(t.cpa));
+            .filter(|t| cpa.held_by(t.cpa, t.opening))
+            // One gone silent while closing raises no alarm, and ends none.
+            .partition(|t| !t.lost && cpa.triggered_by(t.cpa));
         let say = |targets: Vec<crate::render::ui_ais::AisTarget>| {
             targets
                 .into_iter()
@@ -317,14 +343,18 @@ impl Core {
                     Some((d, s)) => format!("{:.2} NM in {:.0} min", d / 1852.0, s / 60.0),
                     None => format!("{:.2} NM off, going clear", t.opening.unwrap_or_default() / 1852.0),
                 };
-                (t.id, format!("{name} — {how_near}"))
+                let lost = if t.lost { ", but no longer heard on AIS" } else { "" };
+                let near = t.cpa.map(|(d, _)| d).or(t.opening).unwrap_or(cpa.distance_m);
+                let grade = alarms::halvings(near as f64, cpa.distance_m as f64);
+                (t.id, format!("{name} — {how_near}{lost}"), grade)
             })
             .collect()
         };
         if self.own_motion().is_none() && self.fleet.own.position().is_some() {
-            // The GPS has dropped out: nothing can be said of an approach,
-            // least of all that a ship already closing is no danger.
-            self.alarms.keep_collisions("own position lost, closest approach unknown");
+            // The GPS has dropped out, or its speed or course: nothing can
+            // be said of an approach, least of all that a ship already
+            // closing is no danger.
+            self.alarms.keep_collisions("own position, speed or course lost: closest approach unknown");
         } else {
             self.alarms.set_collisions(say(dangerous), say(others), now);
         }
@@ -345,8 +375,8 @@ impl Core {
             self.logbook.flush();
         }
         // Said once, not at every try.
-        if let (true, Some(e)) = (wrote, &self.logbook.trouble) {
-            self.views.charts.trouble = format!("The logbook cannot be written, and what is not is lost when Manx closes: {e}");
+        if let (true, Some(e)) = (wrote, self.logbook.trouble.clone()) {
+            self.trouble("The logbook cannot be written, and what is not is lost when Manx closes", &e);
         }
     }
 
@@ -561,12 +591,26 @@ impl Core {
         // along a made-up course of north it would put the closest approach
         // somewhere it is not. Without a course the boat is taken as
         // stopped, and the approach is the other vessel's doing alone.
-        let course = self
-            .fleet
-            .own
-            .live("navigation.courseOverGroundTrue")
-            .or_else(|| self.fleet.own.heading_live());
-        let speed = self.fleet.own.live("navigation.speedOverGround").unwrap_or(0.0);
+        //
+        // One that was sent and has gone quiet is another matter: the boat
+        // is not stopped because her GPS stopped saying so.
+        let own = &self.fleet.own;
+        let quiet = |path: &str| own.number(path).is_some() && own.live(path).is_none();
+        let course = own.live("navigation.courseOverGroundTrue").or_else(|| own.heading_live());
+        if quiet("navigation.speedOverGround") {
+            return None;
+        }
+        let speed = own.live("navigation.speedOverGround").unwrap_or(0.0);
+        let sailing = crate::geo::still_if_slow(crate::geo::Motion {
+            at: crate::geo::LatLon::new(lat, lon),
+            course: 0.0,
+            speed,
+        })
+        .speed
+            > 0.0;
+        if sailing && course.is_none() && quiet("navigation.courseOverGroundTrue") {
+            return None;
+        }
         Some(crate::geo::Motion {
             at: crate::geo::LatLon::new(lat, lon),
             course: course.unwrap_or(0.0),

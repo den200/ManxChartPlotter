@@ -70,6 +70,7 @@ impl Vessel {
         mut late: impl FnMut(&super::delta::Update) -> Duration,
     ) {
         for update in &delta.updates {
+            let late = late(update);
             // "No position now" does not unsay where she was: the last one
             // is kept and grows old, so a ship already closing stays an
             // alarm and MOB marks the last place known.
@@ -79,12 +80,17 @@ impl Vessel {
             {
                 continue;
             }
+            // What a server only remembers does not take the place of a
+            // newer measurement.
+            if late > STALE_AFTER && self.get(&update.path).is_some_and(|held| held.age() < late) {
+                continue;
+            }
             self.readings.insert(
                 update.path.clone(),
                 Reading {
                     value: update.value.clone(),
                     at: now,
-                    late: late(update),
+                    late,
                     stamped: update.sent.is_some(),
                 },
             );
@@ -162,7 +168,8 @@ impl Vessel {
     }
 
     /// Which way it is pointing, in radians. True heading if the boat reports
-    /// it, otherwise magnetic corrected by the reported variation, otherwise
+    /// it, otherwise magnetic corrected by the reported variation (without
+    /// one it is not known to within tens of degrees), otherwise
     /// course over ground — which is not the same thing but is better than an
     /// arrow that will not turn.
     pub fn heading_true(&self) -> Option<f64> {
@@ -176,8 +183,8 @@ impl Vessel {
         if let Some(h) = self.number_within("navigation.headingTrue", limit) {
             return Some(h);
         }
-        if let Some(m) = self.number_within("navigation.headingMagnetic", limit) {
-            let variation = self.number("navigation.magneticVariation").unwrap_or(0.0);
+        let magnetic = self.number_within("navigation.headingMagnetic", limit);
+        if let (Some(m), Some(variation)) = (magnetic, self.number("navigation.magneticVariation")) {
             return Some(m + variation);
         }
         self.number_within("navigation.courseOverGroundTrue", limit)
@@ -292,6 +299,22 @@ mod tests {
         assert_eq!(v.heading_true(), Some(1.0));
     }
 
+    /// A server's memory of an hour ago does not overwrite what a sensor has
+    /// just said, and each value keeps its own age whatever is skipped.
+    #[test]
+    fn an_old_value_does_not_replace_a_fresh_one() {
+        let mut v = Vessel::default();
+        apply(&mut v, r#"{"updates":[{"values":[{"path":"environment.depth.belowKeel","value":2.0},
+            {"path":"navigation.position","value":{"latitude":55.0,"longitude":12.0}}]}]}"#);
+        let d = delta::parse(r#"{"updates":[{"values":[{"path":"navigation.position","value":null},
+            {"path":"environment.depth.belowKeel","value":9.0},
+            {"path":"navigation.speedOverGround","value":3.0}]}]}"#).unwrap();
+        let mut ages = [0, 3600, 1].into_iter().map(Duration::from_secs);
+        v.apply_aged(&d, Instant::now(), |_| ages.next().unwrap());
+        assert_eq!(v.live("environment.depth.belowKeel"), Some(2.0));
+        assert_eq!(v.live("navigation.speedOverGround"), Some(3.0));
+    }
+
     #[test]
     fn heading_falls_back_through_magnetic_to_course() {
         let mut v = Vessel::default();
@@ -300,6 +323,12 @@ mod tests {
         // Course over ground is the last resort — not a heading, but it turns.
         apply(&mut v, r#"{"updates":[{"values":[
             {"path":"navigation.courseOverGroundTrue","value":1.0}]}]}"#);
+        assert_eq!(v.heading_true(), Some(1.0));
+
+        // Magnetic alone does not: in places the compass points tens of
+        // degrees off true.
+        apply(&mut v, r#"{"updates":[{"values":[
+            {"path":"navigation.headingMagnetic","value":2.0}]}]}"#);
         assert_eq!(v.heading_true(), Some(1.0));
 
         // Magnetic plus variation beats it.

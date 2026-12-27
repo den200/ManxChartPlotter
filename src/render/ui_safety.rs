@@ -46,9 +46,6 @@ pub struct SafetyView {
     /// The notice, shown again from the Safety window.
     #[serde(skip)]
     pub notice_open: bool,
-    /// "Clear MOB" asks twice.
-    #[serde(skip)]
-    pub mob_clear_armed: bool,
 }
 
 impl Default for SafetyView {
@@ -63,7 +60,6 @@ impl Default for SafetyView {
             anchor_open: false,
             guide_open: false,
             notice_open: false,
-            mob_clear_armed: false,
         }
     }
 }
@@ -192,9 +188,11 @@ fn banner_rows(alarms: &[AlarmLine]) -> (Vec<&AlarmLine>, usize) {
     (rows, more)
 }
 
+const NO_SOUND: &str = "NO SOUND: this device could not play the alarm";
+
 /// The alarm banner, top centre of the chart: everything raised, the
 /// ringing ones red, with the one button that silences them.
-pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) {
+pub fn banner(ctx: &Context, alarms: &[AlarmLine], sound_fails: bool, actions: &mut Vec<UiAction>) {
     if alarms.is_empty() {
         return;
     }
@@ -231,12 +229,16 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) 
                 if more > 0 {
                     ui.label(RichText::new(format!("+{more} more")).color(theme.on_signal));
                 }
+                if ringing && sound_fails {
+                    ui.label(RichText::new(NO_SOUND).strong().color(theme.on_signal));
+                }
             });
         });
 }
 
 /// The MOB button: bottom left of the chart, red, always there. One tap
-/// marks — a confirmation costs seconds nobody has; clearing asks twice.
+/// marks — a confirmation costs seconds nobody has. Marking anew, which
+/// gives up the first place, and clearing ask twice.
 ///
 /// `floor` is the rectangle the menu bar and the instruments leave, and the
 /// button sits in its corner whatever else is open: over the weather sheet
@@ -261,19 +263,16 @@ pub fn mob_face(ui: &mut egui::Ui, size: Vec2, active: bool, actions: &mut Vec<U
     let theme = crate::render::theme::current();
     let fill = if response.hovered() { theme.red.gamma_multiply(0.85) } else { theme.red };
     ui.painter().rect(rect, 8.0, fill, Stroke::new(2.0_f32, theme.on_signal));
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "MOB",
-        FontId::proportional(20.0),
-        theme.on_signal,
-    );
+    let again = crate::render::ui::AskTwice::new("mob-again");
+    let (words, size) = if active && again.armed(ui.ctx()) { ("Mark\nagain?", 15.0) } else { ("MOB", 20.0) };
+    let words = ui.painter().layout(words.into(), FontId::proportional(size), theme.on_signal, rect.width());
+    ui.painter().galley(rect.center() - words.size() / 2.0, words, theme.on_signal);
     let response = response.on_hover_text(if active {
-        "Man overboard is marked — tap to mark again at the boat's position now"
+        "Man overboard is marked — tap twice to mark again at the boat's position now"
     } else {
         "Man overboard: mark this position, sound the alarm, and show the way back"
     });
-    if response.clicked() {
+    if response.clicked() && (!active || again.tapped(ui.ctx())) {
         actions.push(UiAction::MobMark);
     }
 }
@@ -326,14 +325,10 @@ pub fn mob_panel(
                     if ui.button("Recovery guide").clicked() {
                         safety.guide_open = true;
                     }
-                    let clear = if safety.mob_clear_armed { "Tap again to clear" } else { "Clear MOB" };
-                    if ui.button(clear).clicked() {
-                        if safety.mob_clear_armed {
-                            safety.mob_clear_armed = false;
-                            actions.push(UiAction::MobClear);
-                        } else {
-                            safety.mob_clear_armed = true;
-                        }
+                    let ask = crate::render::ui::AskTwice::new("mob-clear");
+                    let clear = if ask.armed(ctx) { "Tap again to clear" } else { "Clear MOB" };
+                    if ui.button(clear).clicked() && ask.tapped(ctx) {
+                        actions.push(UiAction::MobClear);
                     }
                 });
             });
@@ -407,7 +402,8 @@ pub fn draw_on_chart(
 pub struct WatchState<'a> {
     pub anchor: Option<&'a AnchorView>,
     pub has_fix: bool,
-    pub depth_m: Option<f64>,
+    pub depth: Option<crate::nav::alarms::Depth>,
+    pub sound_fails: bool,
 }
 
 /// The Safety window: alarms, anchor watch, the guide, the notice.
@@ -434,7 +430,13 @@ pub fn window(
             ui.separator();
 
             ui.label(RichText::new("Alarms").strong());
-            ui.checkbox(&mut safety.sound, "Alarms make a sound");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut safety.sound, "Alarms make a sound");
+                if ui.button("Test").clicked() {
+                    actions.push(UiAction::SoundTest);
+                }
+            });
+            no_sound(ui, watch);
             background_note(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Collision: closer than");
@@ -447,8 +449,9 @@ pub fn window(
                 crate::render::ui::stepper_f32(ui, &mut safety.depth_alarm_m, 0.5, 0.5..=50.0, 1, " m");
             });
             ui.label(
-                RichText::new(match watch.depth_m {
-                    Some(d) => format!("Sounder now: {d:.1} m under the boat"),
+                RichText::new(match watch.depth {
+                    Some(d) if d.below_keel => format!("Sounder now: {:.1} m under the keel", d.metres),
+                    Some(d) => format!("Sounder now: {:.1} m under the sounder itself; the keel may be deeper", d.metres),
                     None => "No depth from the boat — the shallow alarm needs a sounder on Signal K".into(),
                 })
                 .weak(),
@@ -469,6 +472,13 @@ pub fn window(
 fn background_note(ui: &mut egui::Ui) {
     if cfg!(target_os = "android") {
         ui.label("Keep Manx on the screen: Android may stop it in the background, and its alarms with it.");
+    }
+}
+
+/// Found out now, not when it should have rung.
+fn no_sound(ui: &mut egui::Ui, watch: &WatchState<'_>) {
+    if watch.sound_fails {
+        ui.label(RichText::new(NO_SOUND).strong().color(mob_red()));
     }
 }
 
@@ -499,9 +509,13 @@ pub fn anchor_window(
                     Some(d) => format!("Watching: {d:.0} m from the anchor, circle {:.0} m", a.radius_m),
                     None => format!("Watching a {:.0} m circle — no position fix", a.radius_m),
                 });
-                if ui.button("Anchor is up — stop watching").clicked() {
+                // Where "Anchor here" was a moment ago.
+                let ask = crate::render::ui::AskTwice::new("anchor-up");
+                let up = if ask.armed(ctx) { "Tap again to stop watching" } else { "Anchor is up — stop watching" };
+                if ui.button(up).clicked() && ask.tapped(ctx) {
                     actions.push(UiAction::AnchorUp);
                 }
+                no_sound(ui, watch);
                 background_note(ui);
             }
             None => {

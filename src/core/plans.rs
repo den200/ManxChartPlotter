@@ -16,7 +16,6 @@ pub(crate) enum RouteNetEvent {
     Replanned {
         followed: uuid::Uuid,
         answer: Result<crate::nav::wxroute::Replanned, String>,
-        asked: bool,
     },
     WxFailed(String),
     /// Sent before either of those: there is a way under a cable of unknown
@@ -54,6 +53,9 @@ pub(crate) enum RouteNetEvent {
     /// flag from sticking on for the rest of the session.
     JobDone,
 }
+
+const LOOKING: &str = "Looking for a better way from here…";
+const CANCELLED: &str = "cancelled";
 
 /// A finished plan, not yet in the store.
 pub(crate) struct ReadyPlan {
@@ -530,6 +532,12 @@ impl Core {
     /// way; by itself it speaks up only when there is something to say.
     pub(crate) fn spawn_replan(&mut self, asked: bool) {
         if self.replanning {
+            // The answer on its way is the one asked for.
+            if asked {
+                self.replan_asked = true;
+                self.views.weather.busy = true;
+                self.views.weather.status = LOOKING.into();
+            }
             return;
         }
         let at = crate::nav::alarms::live(self.own_fix());
@@ -539,12 +547,17 @@ impl Core {
             let rest = crate::nav::wxroute::remaining(route, &store.waypoints, f.leg);
             Some((route.id, route.name.clone(), rest))
         });
-        let (Some(at), Some((followed, name, rest)), Some(dir)) = (at, route, self.chart_root.clone()) else { return };
+        let (Some(at), Some((followed, name, rest)), Some(dir)) = (at, route, self.chart_root.clone()) else {
+            if asked {
+                self.views.weather.status = "Needs a position fix, a route to follow and charts".into();
+            }
+            return;
+        };
         let Some(finish) = rest.last().map(|r| r.0) else { return };
-        self.drop_reroute();
         let set = self.wx_settings();
         let (safety, assumed) = self.safety_from_boat();
         self.replanning = true;
+        self.replan_asked = asked;
         self.replanned_at = Some(chrono::Utc::now());
         if asked {
             self.drop_unsaved_plan();
@@ -553,7 +566,7 @@ impl Core {
             let ui = &mut self.views;
             ui.weather.busy = true;
             ui.weather.departures.clear();
-            ui.weather.status = "Looking for a better way from here…".into();
+            ui.weather.status = LOOKING.into();
         }
         // "… (replanned 14:20)", however often it is done.
         let name = format!(
@@ -592,9 +605,9 @@ impl Core {
                 }
                 a
             });
-            if !crate::nav::isochrone::plan_cancelled(generation) {
-                let _ = tx.send(RouteNetEvent::Replanned { followed, answer, asked });
-            }
+            let cancelled = crate::nav::isochrone::plan_cancelled(generation);
+            let answer = if cancelled { Err(CANCELLED.into()) } else { answer };
+            let _ = tx.send(RouteNetEvent::Replanned { followed, answer });
         });
     }
 
@@ -611,10 +624,17 @@ impl Core {
         self.needs_redraw = true;
     }
 
-    pub(crate) fn take_replanned(&mut self, followed: uuid::Uuid, answer: Result<crate::nav::wxroute::Replanned, String>, asked: bool) {
+    pub(crate) fn take_replanned(&mut self, followed: uuid::Uuid, answer: Result<crate::nav::wxroute::Replanned, String>) {
         use crate::nav::wxroute::Replanned;
         use crate::render::ui::RerouteView;
         self.replanning = false;
+        if matches!(&answer, Err(e) if e == CANCELLED) {
+            // Another plan was asked for, or none: look again before long.
+            self.replanned_at = Some(chrono::Utc::now() - chrono::Duration::minutes(170));
+            self.replan_asked = false;
+            return;
+        }
+        let asked = std::mem::take(&mut self.replan_asked);
         if asked {
             let ui = &mut self.views;
             ui.weather.busy = false;
@@ -623,6 +643,11 @@ impl Core {
         // The crew has gone over to something else meanwhile.
         if self.route_follow.as_ref().map(|f| f.route_id) != Some(followed) {
             return;
+        }
+        // A new answer takes the place of the last. No answer does not: a
+        // warning stands until something better is known.
+        if answer.is_ok() {
+            self.drop_reroute();
         }
         let say = |s: &mut Self, text: String| {
             if asked {
@@ -650,7 +675,7 @@ impl Core {
                     }
                     if let Err(e) = store.upsert_route(p.route) {
                         log::warn!("replan: could not save: {e}");
-                        return;
+                        text += &format!(". The new route could not be saved and is lost when Manx closes: {e}");
                     }
                 }
                 self.views.routes.visible.insert(id);
@@ -896,6 +921,7 @@ impl Core {
                     // for the rest of the session.
                     if self.route_net_jobs == 0 {
                         self.replanning = false;
+                        self.replan_asked = false;
                         self.views.routes.net_busy = false;
                         self.views.wind.busy = false;
                         self.views.search.reading = None;
@@ -954,8 +980,8 @@ impl Core {
                     self.ready_plans = plans;
                     self.show_plan(show);
                 }
-                RouteNetEvent::Replanned { followed, answer, asked } => {
-                    self.take_replanned(followed, answer, asked);
+                RouteNetEvent::Replanned { followed, answer } => {
+                    self.take_replanned(followed, answer);
                 }
                 RouteNetEvent::Fetched(routes) => {
                     self.ensure_route_store();
@@ -970,27 +996,29 @@ impl Core {
                     });
                     let count = routes.len();
                     let mut kept_local: Vec<String> = Vec::new();
+                    let mut not_saved = None;
                     if let Some(store) = self.route_store.as_mut() {
                         for (route, wps) in routes {
                             match store.merge_fetched(route, wps) {
                                 Ok(Some(kept)) => kept_local.push(kept),
                                 Ok(None) => {}
-                                Err(e) => {
-                                    self.views.routes.status = format!("Could not save: {e}");
-                                }
+                                Err(e) => not_saved = Some(e),
                             }
                         }
                     }
                     self.views.routes.net_busy = false;
                     self.views.routes.status = if kept_local.is_empty() {
-                        format!("Fetched {count} route(s) from Signal K")
+                        format!("Got {count} route(s) from the boat")
                     } else {
                         format!(
-                            "Fetched {count} route(s). Kept your changes to {}; \
-                             the server's version is beside it as \"… (Signal K)\".",
+                            "Got {count} route(s) from the boat. Kept your changes to {}; \
+                             the boat's version is beside it as \"… (Signal K)\".",
                             kept_local.join(", ")
                         )
                     };
+                    if let Some(e) = not_saved {
+                        self.route_not_saved(&e);
+                    }
                     if let Some((id, ahead)) = steering_to {
                         let route =
                             self.route_store.as_ref().and_then(|s| s.route(id)).cloned();

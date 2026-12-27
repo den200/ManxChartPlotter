@@ -57,16 +57,25 @@ fn under(base: PathBuf) -> PathBuf {
 
 /// Settings, routes, logbook, caches of forecasts.
 pub fn config_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(under(tests::home().join("config")));
+    #[cfg(not(test))]
     dirs::config_dir().map(under)
 }
 
 /// Charts Manx downloads itself.
 pub fn data_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(under(tests::home().join("data")));
+    #[cfg(not(test))]
     dirs::data_dir().map(under)
 }
 
 /// `~/.cache/manx`: decrypted-chart cache.
 pub fn cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(under(tests::home().join("cache")));
+    #[cfg(not(test))]
     dirs::home_dir().map(|h| under(h.join(".cache")))
 }
 
@@ -99,8 +108,26 @@ fn moved_under(path: &Path, base: PathBuf) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        static HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Where this thread's test keeps Manx's files; the user's own are never
+    /// touched. A thread that was given no folder shares one of the run's.
+    pub(crate) fn home() -> PathBuf {
+        static SHARED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        HOME.with(|h| h.borrow().clone()).unwrap_or_else(|| {
+            SHARED.get_or_init(|| std::env::temp_dir().join(format!("manx-tests-{}", std::process::id()))).clone()
+        })
+    }
+
+    /// This thread's files are here from now on.
+    pub(crate) fn live_in(home: &Path) {
+        HOME.with(|h| *h.borrow_mut() = Some(home.to_path_buf()));
+    }
 
     /// A save that cannot finish leaves the old file as it was, and nothing
     /// of its own behind.

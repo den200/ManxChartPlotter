@@ -315,21 +315,23 @@ impl Fleet {
         // The server's clock first: what this delta's timestamps say about
         // everything already held is settled before its values go in.
         let mut older = Duration::ZERO;
-        let lates: Vec<Duration> = delta
-            .updates
-            .iter()
-            .map(|u| match u.sent {
-                Some(sent) => {
-                    // By path as well: the server stamps what it only
-                    // remembers under the same source as what is live.
-                    let source = format!("{} {}", u.source.as_deref().unwrap_or(""), u.path);
-                    let (late, by) = self.clock.late(&source, sent, now_utc, now);
-                    older += by;
-                    late
-                }
-                None => Duration::ZERO,
-            })
-            .collect();
+        let mut lates: Vec<Duration> = Vec::with_capacity(delta.updates.len());
+        for u in &delta.updates {
+            let Some(sent) = u.sent else {
+                lates.push(Duration::ZERO);
+                continue;
+            };
+            // By path as well: the server stamps what it only
+            // remembers under the same source as what is live.
+            let source = format!("{} {}", u.source.as_deref().unwrap_or(""), u.path);
+            let (late, by) = self.clock.late(&source, sent, now_utc, now);
+            older += by;
+            // The values before this one in the same message too.
+            for (earlier, _) in lates.iter_mut().zip(&delta.updates).filter(|(_, u)| u.sent.is_some()) {
+                *earlier += by;
+            }
+            lates.push(late);
+        }
         if older > Duration::ZERO {
             self.own.age_stamped(older);
             for target in self.targets.values_mut() {
