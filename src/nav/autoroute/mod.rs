@@ -873,7 +873,7 @@ fn stamp_hazards(grid: &mut Grid, sources: &[ChartSource<'_>], safety: &SafetyCo
     // cells it shares with them, and a 30 m opening is a single cell. Carved
     // any earlier, a later chart would stamp it shut again.
     for span in &openings.spans {
-        grid.open_gate(span);
+        grid.open_gate(span, &openings.low);
     }
     grid.bridges.extend(openings.lines);
     if safety.use_canals {
@@ -891,6 +891,8 @@ struct Openings {
     /// Opening bridges drawn as a line. They shut nothing, and are only
     /// there to be named.
     lines: Vec<[[f64; 2]; 2]>,
+    /// Bridges that do not open and are too low.
+    low: Vec<grid::LowBridge>,
     /// Lock gates, with their chart's scale.
     locks: Vec<(locks::Gate, i64)>,
 }
@@ -911,6 +913,13 @@ impl Openings {
                 !grid::point_in_triangle(centre, tri)
             });
             self.lines.retain(|l| !grid::point_in_triangle(locks::middle(l), tri));
+            for b in &mut self.low {
+                b.lines.retain(|l| !grid::point_in_triangle(locks::middle(l), tri));
+                b.triangles.retain(|t| {
+                    let centre = [0, 1].map(|i| (t[0][i] + t[1][i] + t[2][i]) / 3.0);
+                    !grid::point_in_triangle(centre, tri)
+                });
+            }
             self.locks.retain(|(g, _)| !grid::point_in_triangle(locks::middle(g), tri));
         }
     }
@@ -980,6 +989,20 @@ fn stamp_chart(grid: &mut Grid, source: &ChartSource<'_>, safety: &SafetyConfig,
                 }
             }
             openings.locks.extend(locks::gate(&pts).map(|g| (g, info.native_scale as i64)));
+        }
+        if hard && s57_code_to_acronym(feature.type_code) == "BRIDGE" {
+            let mut low = grid::LowBridge::default();
+            if let Some(geom) = &feature.area_geometry {
+                geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |tri| low.triangles.push(tri));
+            }
+            if let Some(geom) = &feature.line_geometry {
+                for ring in geom.resolve(&data.edge_table) {
+                    low.lines.extend(ring.windows(2).map(|w| {
+                        [w[0], w[1]].map(|p| [ref_mx + p[0] as f64, ref_my + p[1] as f64])
+                    }));
+                }
+            }
+            openings.low.push(low);
         }
         if hazards::is_gate(feature, safety) {
             if let Some(geom) = &feature.area_geometry {
@@ -2434,6 +2457,19 @@ mod tests {
         let c = corridor(&[line.source()], a, b, &safety(), MARGIN_FACTORS[0]).expect("a way");
         assert!(route_from_corridor(&c, a, b).warnings.iter().any(|w| w.contains("a bridge must open for you")));
         assert!(through(&|s| s.area("PYLONS", &[], r(-20.0, 45.0, 20.0, 60.0))).is_some());
+
+        // A railway bridge 10 m beyond it, too low and fixed, as an area and
+        // as a line; high enough, it is no matter. The deck drawn in one
+        // piece under the opening is the same bridge.
+        let low = [("CATBRG", AttributeValue::Integer(1)), ("VERCLR", AttributeValue::Float(3.0))];
+        let high = [("CATBRG", AttributeValue::Integer(1)), ("VERCLR", AttributeValue::Float(65.0))];
+        for x in [30.0, -40.0] {
+            let deck = r(x, -4_000.0, x + 10.0, 4_000.0);
+            assert!(through(&|s| s.area("BRIDGE", &low, deck)).is_none(), "a low bridge at {x}");
+            assert!(through(&|s| s.area("BRIDGE", &high, deck)).is_some(), "a high bridge at {x}");
+        }
+        assert!(through(&|s| s.line("BRIDGE", &low, &[at(30.0, -4_000.0), at(30.0, 4_000.0)])).is_none(), "a low line");
+        assert!(through(&|s| s.area("BRIDGE", &low, r(-20.0, -4_000.0, 20.0, 4_000.0))).is_some(), "one deck");
 
         let shoal = [("DRVAL1", AttributeValue::Float(1.0))];
         assert!(through(&|s| s.area("DEPARE", &shoal, r(-80.0, -60.0, 80.0, 60.0))).is_none(), "a shoal");

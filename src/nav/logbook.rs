@@ -471,6 +471,35 @@ impl Summary {
     }
 }
 
+/// Faster than any boat that keeps this logbook, knots.
+const TOO_FAST_KN: f64 = 100.0;
+
+/// The distance from one recorded position to the next, metres; none if no
+/// boat goes that far in the time, so that the GPS jumped. Within 200 m it
+/// may only be two readings close together in time, or the clock put right.
+fn sailed(a: (LatLon, i64), b: (LatLon, i64)) -> Option<f64> {
+    let d = crate::geo::distance_m(a.0, b.0);
+    let reach = TOO_FAST_KN * crate::geo::METRES_PER_NM / 3600.0 * (b.1 - a.1).max(0) as f64;
+    (d <= reach.max(200.0)).then_some(d)
+}
+
+/// The positions as the boat sailed them, in pieces: a line across a jump
+/// of the GPS would show water she never crossed.
+pub fn track(samples: &[Sample]) -> Vec<Vec<LatLon>> {
+    let mut pieces: Vec<Vec<LatLon>> = Vec::new();
+    let mut last = None;
+    for x in samples {
+        let Some(p) = x.position() else { continue };
+        let here = (p, x.t);
+        match pieces.last_mut() {
+            Some(piece) if last.is_some_and(|l| sailed(l, here).is_some()) => piece.push(p),
+            _ => pieces.push(vec![p]),
+        }
+        last = Some(here);
+    }
+    pieces
+}
+
 pub fn summarize(samples: &[Sample]) -> Summary {
     let max = |a: Option<f64>, b: Option<f64>| match (a, b) {
         (Some(a), Some(b)) => Some(a.max(b)),
@@ -492,15 +521,15 @@ pub fn summarize(samples: &[Sample]) -> Summary {
             (a, b) => a.or(b),
         };
         if let Some(p) = x.position() {
-            if let Some((q, _)) = last_pos {
-                s.distance_nm += crate::geo::distance_m(q, p) / crate::geo::METRES_PER_NM;
+            if let Some(d) = last_pos.and_then(|q| sailed(q, (p, x.t))) {
+                s.distance_nm += d / crate::geo::METRES_PER_NM;
             }
             last_pos = Some((p, x.t));
         }
         // Time under way: a sample moving, and not after a gap in the log.
         if i > 0 {
             let dt = x.t - samples[i - 1].t;
-            if dt <= 180 && x.get(Field::Sog).is_some_and(|v| v >= MOVING_KN) {
+            if (1..=180).contains(&dt) && x.get(Field::Sog).is_some_and(|v| v >= MOVING_KN) {
                 s.underway_s += dt;
             }
         }
@@ -529,8 +558,13 @@ pub fn to_gpx(day: NaiveDate, samples: &[Sample], notes: &[Note]) -> String {
         }
     }
     s.push_str(&format!("  <trk>\n    <name>Log {day}</name>\n    <trkseg>\n"));
+    let mut last = None;
     for x in samples {
         if let Some(p) = x.position() {
+            if last.is_some_and(|l| sailed(l, (p, x.t)).is_none()) {
+                s.push_str("    </trkseg>\n    <trkseg>\n");
+            }
+            last = Some((p, x.t));
             s.push_str(&format!(
                 "      <trkpt lat=\"{}\" lon=\"{}\"><time>{}</time></trkpt>\n",
                 p.lat,
@@ -644,7 +678,9 @@ impl Recorder {
         let due = self.last_sample.is_none_or(|t| now.duration_since(t) >= every)
             || (moving && !self.moving);
         self.moving = moving;
-        if !due || self.today.last().is_some_and(|l| l.t >= s.t) {
+        // Not two in one second. An earlier time is the clock having been set
+        // back, and the boat sails on.
+        if !due || self.today.last().is_some_and(|l| l.t == s.t) {
             return false;
         }
         self.today.push(s);
@@ -881,8 +917,6 @@ mod tests {
         // Past the flush interval: another write is tried, and fails.
         assert!(r.offer(sample(later, 57.0002, 10.0, 5.0, 90.0), t0 + Duration::from_secs(720)));
         assert_eq!(r.today.iter().map(|s| s.t).collect::<Vec<_>>(), vec![after, later]);
-        // A clock set back does not send the log backwards.
-        assert!(!r.offer(sample(later - 60, 57.0003, 10.0, 5.0, 90.0), t0 + Duration::from_secs(780)));
         assert_eq!(r.today.len(), 2);
         assert!(r.trouble.is_some(), "and the crew can be told");
 
@@ -918,6 +952,49 @@ mod tests {
         assert_eq!(read_day(&dir, day_of(after)).iter().map(|s| s.t).collect::<Vec<_>>(), vec![after]);
         assert_eq!(r.today.len(), 1, "today is the new day");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 5 kn north, one reading 60 NM off, then on as before: the line is not
+    /// drawn there and back, and the miles are not counted.
+    #[test]
+    fn a_jump_of_the_gps_is_not_water_sailed() {
+        // 5 kn is 1/12 NM a minute, 1/720 of a degree of latitude.
+        let day: Vec<Sample> = (0..10)
+            .map(|i| {
+                let lat = 57.0 + f64::from(i) / 720.0;
+                sample(1_790_000_000 + 60 * i64::from(i), if i == 5 { 58.0 } else { lat }, 11.0, 5.0, 0.0)
+            })
+            .collect();
+        let pieces: Vec<usize> = track(&day).iter().map(Vec::len).collect();
+        assert_eq!(pieces, [5, 1, 4]);
+        let s = summarize(&day);
+        // Nine minutes, less the two on either side of the jump.
+        assert!((s.distance_nm - 7.0 / 12.0).abs() < 0.01, "{}", s.distance_nm);
+        assert_eq!(to_gpx(day_of(day[0].t), &day, &[]).matches("<trkseg>").count(), 3);
+        // A night at sea with Manx closed is one passage.
+        let night = [sample(0, 57.0, 11.0, 5.0, 0.0), sample(8 * 3600, 57.6, 11.0, 5.0, 0.0)];
+        assert_eq!(track(&night).len(), 1);
+    }
+
+    /// A Pi finds the network and its clock goes back an hour: the hour is
+    /// recorded, not waited out.
+    #[test]
+    fn a_clock_set_back_does_not_stop_the_logbook() {
+        let mut r = Recorder::new(scratch("back"));
+        let t0 = Instant::now();
+        let (noon, back) = (1_790_000_000, 1_790_000_000 - 3600);
+        assert_eq!(day_of(noon), day_of(back));
+        assert!(r.offer(sample(noon, 57.0, 11.0, 5.0, 0.0), t0));
+        for i in 1..=3 {
+            let at = t0 + EVERY_MOVING * i;
+            assert!(r.offer(sample(back + 10 * i64::from(i), 57.0, 11.0, 5.0, 0.0), at), "{i}");
+        }
+        r.flush();
+        let read = read_day(r.dir(), day_of(noon));
+        assert_eq!(read, r.today);
+        assert_eq!(read.len(), 4);
+        assert_eq!(summarize(&read).underway_s, 20, "the step back is not time under way");
+        let _ = std::fs::remove_dir_all(r.dir());
     }
 
     #[test]

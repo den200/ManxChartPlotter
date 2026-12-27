@@ -1363,10 +1363,10 @@ pub struct UiState<'a> {
     pub mob: Option<super::ui_safety::MobView>,
     pub anchor: Option<super::ui_safety::AnchorView>,
     /// Today's track, as the logbook records it.
-    pub track: Vec<crate::geo::LatLon>,
+    pub track: Vec<Vec<crate::geo::LatLon>>,
     /// The logbook day open in its window, when it is shown on the chart,
     /// and its notes that have a position.
-    pub log_track: Vec<crate::geo::LatLon>,
+    pub log_track: Vec<Vec<crate::geo::LatLon>>,
     pub log_notes: Vec<(crate::geo::LatLon, String)>,
     /// Depth under the boat now, if the sounder is heard.
     pub depth_m: Option<f64>,

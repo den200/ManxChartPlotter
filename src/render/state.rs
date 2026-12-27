@@ -3994,7 +3994,7 @@ impl RenderState {
         self.camera.position = glam::DVec2::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0);
         let (w, h) = (self.camera.viewport_width as f64, self.camera.viewport_height as f64);
         let zoom = ((hi[0] - lo[0]) / w).max((hi[1] - lo[1]) / h) * 1.3;
-        self.camera.zoom = (zoom as f32).clamp(crate::render::camera::MIN_METRES_PER_PIXEL * 20.0, self.camera.max_zoom);
+        self.camera.zoom = (zoom as f32).clamp(crate::render::camera::MIN_METRES_PER_PIXEL * 20.0, self.camera.widest());
         self.needs_redraw = true;
     }
 

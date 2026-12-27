@@ -117,6 +117,24 @@ impl Tile {
     }
 }
 
+/// A bridge the boat does not fit under, exactly as charted (Mercator).
+#[derive(Debug, Clone, Default)]
+pub struct LowBridge {
+    pub triangles: Vec<[[f64; 2]; 3]>,
+    pub lines: Vec<[[f64; 2]; 2]>,
+}
+
+impl LowBridge {
+    fn covers(&self, p: [f64; 2]) -> bool {
+        self.triangles.iter().any(|&t| point_in_triangle(p, t))
+    }
+
+    fn crosses(&self, way: &[[f64; 2]; 2]) -> bool {
+        let edges = self.triangles.iter().flat_map(|t| [[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]);
+        edges.chain(self.lines.iter().copied()).any(|e| super::locks::cross(way[0], way[1], e[0], e[1]))
+    }
+}
+
 /// One routing grid.
 pub struct Grid {
     /// Mercator metres of the south-west corner of cell (0,0).
@@ -392,8 +410,9 @@ impl Grid {
     /// across the span's short side — which always leaves a straight way
     /// through. What was stamped under [`hold`](Self::hold) stays closed.
     /// Remembered in [`gates`](Self::gates) and [`bridges`](Self::bridges);
-    /// false when the span is empty or its middle is held shut.
-    pub fn open_gate(&mut self, span: &[[[f64; 2]; 3]]) -> bool {
+    /// false when the span is empty, its middle is held shut, or one of the
+    /// `low` bridges the boat does not fit under crosses that way.
+    pub fn open_gate(&mut self, span: &[[[f64; 2]; 3]], low: &[LowBridge]) -> bool {
         let pts: Vec<[f64; 2]> = span.iter().flatten().copied().collect();
         if pts.is_empty() {
             return false;
@@ -421,7 +440,8 @@ impl Grid {
                 .fold(0.0, f64::max)
         };
         let half_deck = extent(along);
-        let half_channel = extent(across) + 1.5 * self.res;
+        let half_span = extent(across);
+        let half_channel = half_span + 1.5 * self.res;
         let corner = |u: f64, v: f64| {
             [
                 c[0] + along[0] * u + across[0] * v,
@@ -434,6 +454,14 @@ impl Grid {
             corner(half_deck, half_channel),
             corner(-half_deck, half_channel),
         ];
+        // Another bridge beside this one, closer than the way made for it is
+        // long: the grid cannot tell its cells from this bridge's own fixed
+        // spans, but its lines can. This bridge's spans lie beside the
+        // opening, or under it when the chart draws the deck in one piece.
+        let ways = [-1.0, 1.0].map(|s| [corner(0.0, s * (half_span + 1.0)), corner(0.0, s * half_channel)]);
+        if low.iter().any(|b| !b.covers(c) && ways.iter().any(|w| b.crosses(w))) {
+            return false;
+        }
         // Something held in the very middle: the opening leads nowhere, and
         // the cells beside it are only room made for a way through it.
         let mut shut = false;
@@ -1731,7 +1759,7 @@ mod tests {
         grid.finalize();
         assert!(!grid.component(west, false).get(east.0, east.1), "the spans bleed over the opening");
 
-        assert!(grid.open_gate(&opening));
+        assert!(grid.open_gate(&opening, &[]));
         grid.finalize();
         assert!(grid.component(west, false).get(east.0, east.1), "the carved opening joins the water");
         let mut p = params();

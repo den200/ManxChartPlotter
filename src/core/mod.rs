@@ -119,8 +119,8 @@ pub struct Core {
     pub(crate) alarms: crate::nav::alarms::Alarms,
     /// The man overboard mark and the anchor watch, as kept on disk.
     pub(crate) watch: crate::nav::watch::Watch,
-    /// When MOB was pressed, if in this run.
-    pub(crate) mob_pressed: Option<Instant>,
+    /// When MOB was pressed ([`crate::clock::since_boot`]), if in this run.
+    pub(crate) mob_pressed: Option<std::time::Duration>,
     /// When a watch from before a restart was taken up again.
     pub(crate) watch_restored: Option<Instant>,
     /// The logbook recorder; today's samples are its track.

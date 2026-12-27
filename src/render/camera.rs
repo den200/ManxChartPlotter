@@ -140,6 +140,13 @@ impl Camera {
         self.position -= gx * dx + gy * dy;
     }
 
+    /// As far out as it goes: once round the world across the screen. The
+    /// chart is drawn once, and further out there would be nothing beside it.
+    pub fn widest(&self) -> f32 {
+        let across = self.viewport_width.hypot(self.viewport_height).max(1.0);
+        self.max_zoom.min(crate::render::projection::Projection::lon_to_x(360.0) as f32 / across).max(self.min_zoom)
+    }
+
     /// Zoom camera by factor, centered on screen point
     ///
     /// factor > 1 = zoom in, factor < 1 = zoom out
@@ -148,7 +155,7 @@ impl Camera {
         let world_before = self.screen_to_world(screen_x, screen_y);
 
         // Apply zoom
-        let new_zoom = (self.zoom / factor).clamp(self.min_zoom, self.max_zoom);
+        let new_zoom = (self.zoom / factor).clamp(self.min_zoom, self.widest());
         self.zoom = new_zoom;
 
         // Get world position under cursor after zoom
@@ -501,7 +508,15 @@ mod tests {
         cam.zoom_by_wheel(500.0, 700.0, 450.0);
         assert_eq!(cam.zoom, cam.min_zoom);
         cam.zoom_by_wheel(-500.0, 700.0, 450.0);
-        assert_eq!(cam.zoom, cam.max_zoom);
+        // Turned any way, no more than once round the world.
+        assert_eq!(cam.zoom, cam.widest());
+        cam.tilt = 0.0;
+        let world = 40_075_016.7 * 0.9996;
+        for turn in [0.0, 0.7, 1.5] {
+            cam.rotation = turn;
+            let b = cam.visible_bounds_tile();
+            assert!(b.max_x - b.min_x <= world * 1.0001 && b.max_x - b.min_x > world * 0.5, "{turn}");
+        }
     }
 
     /// North-up, a drag moves the chart with the finger: dragging right

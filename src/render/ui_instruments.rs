@@ -311,7 +311,12 @@ fn status_dot(ui: &mut egui::Ui, view: &mut InstrumentView) {
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     ui.painter().circle_filled(rect.center(), 5.0, colour);
-    if response.on_hover_text(view.status.clone()).clicked() {
+    let mut clicked = response.on_hover_text(view.status.clone()).clicked();
+    // A colour alone says little, and there is no hovering with a finger.
+    if view.active && !view.connected {
+        clicked |= ui.add(egui::Label::new(RichText::new("No link").color(colour)).sense(Sense::click())).clicked();
+    }
+    if clicked {
         view.open = true;
     }
 }

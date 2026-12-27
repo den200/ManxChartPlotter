@@ -64,12 +64,12 @@ impl Watch {
 }
 
 /// How long the person has been in the water. `pressed` is when the button
-/// was, if in this run of Manx; after a restart only the clock on the wall
+/// was by [`crate::clock::since_boot`], if in this run of Manx; after a restart only the clock on the wall
 /// can tell, and it says nothing while it is set earlier than the mark — a
 /// Pi has no clock of its own and starts in the past.
-pub fn in_the_water(mob: &Mob, pressed: Option<Instant>, now: DateTime<Utc>) -> Option<Duration> {
+pub fn in_the_water(mob: &Mob, pressed: Option<Duration>, now: DateTime<Utc>) -> Option<Duration> {
     match pressed {
-        Some(pressed) => Some(pressed.elapsed()),
+        Some(pressed) => Some(crate::clock::since_boot().saturating_sub(pressed)),
         None => (now - mob.when).to_std().ok(),
     }
 }
@@ -131,7 +131,7 @@ mod tests {
         // The clock is behind the mark: no time rather than a wrong one.
         assert_eq!(in_the_water(&mob(), None, later(-3600)), None);
         // Marked in this run, the wall clock being set changes nothing.
-        let t = in_the_water(&mob(), Some(Instant::now()), later(86_400)).unwrap();
+        let t = in_the_water(&mob(), Some(crate::clock::since_boot()), later(86_400)).unwrap();
         assert!(t < Duration::from_secs(5), "{t:?}");
     }
 

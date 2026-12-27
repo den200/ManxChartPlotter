@@ -346,8 +346,8 @@ pub fn mob_panel(
 pub fn draw_on_chart(
     ctx: &Context,
     chart: &ChartView,
-    track: &[LatLon],
-    log_track: &[LatLon],
+    track: &[Vec<LatLon>],
+    log_track: &[Vec<LatLon>],
     log_notes: &[(LatLon, String)],
     anchor: Option<&AnchorView>,
     mob: Option<&MobView>,
@@ -355,8 +355,8 @@ pub fn draw_on_chart(
     let painter = ctx.layer_painter(egui::LayerId::background());
     let theme = crate::render::theme::current();
     let log_colour = theme.magenta;
-    if log_track.len() >= 2 {
-        let pts: Vec<Pos2> = log_track.iter().map(|p| chart.at(*p)).collect();
+    for piece in log_track.iter().filter(|p| p.len() >= 2) {
+        let pts: Vec<Pos2> = piece.iter().map(|p| chart.at(*p)).collect();
         painter.add(egui::Shape::line(pts, Stroke::new(2.5_f32, log_colour)));
     }
     for (p, text) in log_notes {
@@ -366,8 +366,8 @@ pub fn draw_on_chart(
         let short = if short.len() < text.len() { format!("{short}…") } else { short };
         painter.text(at + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, short, FontId::proportional(12.0), log_colour);
     }
-    if track.len() >= 2 {
-        let pts: Vec<Pos2> = track.iter().map(|p| chart.at(*p)).collect();
+    for piece in track.iter().filter(|p| p.len() >= 2) {
+        let pts: Vec<Pos2> = piece.iter().map(|p| chart.at(*p)).collect();
         painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, theme.dim(Color32::from_rgb(200, 70, 0)))));
     }
     if let Some(a) = anchor {

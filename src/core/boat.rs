@@ -85,7 +85,7 @@ impl Core {
     pub(crate) fn logbook_view(
         &mut self,
     ) -> (
-        Vec<crate::geo::LatLon>,
+        Vec<Vec<crate::geo::LatLon>>,
         Vec<(crate::geo::LatLon, String)>,
         crate::render::ui_logbook::LogbookState,
     ) {
@@ -143,7 +143,7 @@ impl Core {
 
         let shown = view.show_on_chart && view.selected.is_some();
         let track = if shown {
-            self.log_samples.iter().filter_map(|s| s.position()).collect()
+            logbook::track(&self.log_samples)
         } else {
             Default::default()
         };
@@ -202,7 +202,7 @@ impl Core {
             None => format!("marked at {when} — no position fix"),
         };
         self.watch.mob = Some(crate::nav::watch::Mob { at, when: clock.into(), message: message.clone() });
-        self.mob_pressed = Some(now);
+        self.mob_pressed = Some(crate::clock::since_boot());
         // Marking again is a new man overboard: ring even if the last was
         // silenced.
         self.alarms.set(crate::nav::alarms::AlarmKey::ManOverboard, None, now);
@@ -357,7 +357,7 @@ impl Core {
         Vec<crate::render::ui_safety::AlarmLine>,
         Option<crate::render::ui_safety::MobView>,
         Option<crate::render::ui_safety::AnchorView>,
-        Vec<crate::geo::LatLon>,
+        Vec<Vec<crate::geo::LatLon>>,
     ) {
         use crate::render::ui_safety::{AlarmLine, AnchorView, MobView};
         let alarms = self
@@ -388,7 +388,7 @@ impl Core {
                 distance_m: fix.filter(|(_, fresh)| *fresh).map(|(p, _)| crate::geo::distance_m(at, p)),
             }
         });
-        let track = self.logbook.today.iter().filter_map(|s| s.position()).collect();
+        let track = crate::nav::logbook::track(&self.logbook.today);
         (alarms, mob, anchor, track)
     }
 

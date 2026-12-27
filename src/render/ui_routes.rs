@@ -425,9 +425,9 @@ pub fn window(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(!view.net_busy, egui::Button::new("Fetch from Signal K"))
+                        .add_enabled(!view.net_busy, egui::Button::new("Get from boat"))
                         .on_hover_text(
-                            "Read the routes the Signal K server holds and add them here",
+                            "Add the routes kept on the boat's Signal K server",
                         )
                         .clicked()
                     {
@@ -456,8 +456,8 @@ pub fn window(
 
             if view.rows.is_empty() {
                 ui.label(
-                    "No routes yet. Press New route and tap the chart, import a GPX into the \
-                     routes folder, or fetch from Signal K.",
+                    "No routes yet. Ask \"Where to?\" for one, or press New route and tap the \
+                     chart point by point.",
                 );
             }
 
