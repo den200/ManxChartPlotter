@@ -9,12 +9,17 @@ use super::Core;
 pub(crate) struct RouteSnapshot {
     route_id: uuid::Uuid,
     waypoints: Vec<uuid::Uuid>,
+    legs: Vec<crate::nav::Leg>,
     positions: Vec<(uuid::Uuid, crate::geo::LatLon)>,
-    /// How it was being followed.
+    /// How it was being followed, and what she was making for once edited.
     follow: Option<crate::nav::follow::Following>,
+    after: Option<MakingFor>,
     /// What the edit was, for the Undo button: "Moved WP 3".
     what: String,
 }
+
+/// The leg, if she is on one, the mark, and whether she has reached it.
+type MakingFor = (Option<usize>, Option<uuid::Uuid>, bool);
 
 /// A waypoint being dragged across the chart.
 pub(crate) struct RouteDrag {
@@ -251,6 +256,8 @@ impl Core {
         match started {
             Some((f, name)) => {
                 self.route_follow = Some(f);
+                // Followed from the start again: no Undo takes that back.
+                self.route_undo.iter_mut().for_each(|s| s.follow = None);
                 self.replanned_at = None;
                 // The card that asked whether to keep it has its answer; its
                 // × would now delete the route she sails by.
@@ -439,7 +446,10 @@ impl Core {
         if let Some(target) = steering_to {
             let route = self.route_store.as_ref().and_then(|s| s.route(id)).cloned();
             if let (Some(follow), Some(route)) = (self.route_follow.as_mut(), route) {
-                follow.retarget(&route, &target);
+                if route.waypoints != target {
+                    follow.retarget(&route, &target);
+                    self.followed_route_changed();
+                }
             }
         }
         // A route the user is editing is a route they want to watch.
@@ -600,6 +610,13 @@ impl Core {
         self.followed_mark_moved(drag.waypoint);
         self.refresh_route_rows();
         self.update_route_following();
+        // The edit is only done now.
+        if let Some(id) = self.route_undo.last().map(|s| s.route_id) {
+            let after = self.making_for(id);
+            if let Some(last) = self.route_undo.last_mut() {
+                last.after = after;
+            }
+        }
         self.needs_redraw = true;
         true
     }
@@ -607,8 +624,18 @@ impl Core {
     fn followed_mark_moved(&mut self, mark: uuid::Uuid) {
         let Some(follow) = self.route_follow.as_mut() else { return };
         let route = self.route_store.as_ref().and_then(|s| s.route(follow.route_id));
-        if route.is_some_and(|r| r.waypoints.contains(&mark)) {
-            follow.mark_moved();
+        let Some(route) = route.filter(|r| r.waypoints.contains(&mark)) else { return };
+        follow.mark_moved(route, mark);
+        self.followed_route_changed();
+    }
+
+    /// A better way was looked for from the route as it was, to where that
+    /// led: it is no answer any more. What was said of danger stands.
+    pub(crate) fn followed_route_changed(&mut self) {
+        self.replan_outdated = self.replanning;
+        self.look_again_soon();
+        if self.views.weather.reroute.as_ref().is_some_and(|o| o.route_id.is_some()) {
+            self.drop_reroute();
         }
     }
 
@@ -619,19 +646,22 @@ impl Core {
         Some(RouteSnapshot {
             route_id: id,
             waypoints: route.waypoints.clone(),
+            legs: route.legs.clone(),
             positions: route
                 .waypoints
                 .iter()
                 .filter_map(|w| Some((*w, store.waypoints.get(*w)?.position)))
                 .collect(),
             follow: self.route_follow.clone().filter(|f| f.route_id == id),
+            after: None,
             what: what.to_string(),
         })
     }
 
     /// Keep a snapshot for Undo, now that the edit it precedes has happened.
     pub(crate) fn push_route_undo(&mut self, before: Option<RouteSnapshot>) {
-        let Some(before) = before else { return };
+        let Some(mut before) = before else { return };
+        before.after = self.making_for(before.route_id);
         // Only for the route on the chart's drawing board: the list's
         // buttons work on any route, and their Undo lives with the editor.
         if self.views.routes.editing != Some(before.route_id) {
@@ -645,15 +675,27 @@ impl Core {
         }
     }
 
-    /// Take back the last edit made to the route being drawn.
-    /// The mark she is making for, if this route is the one followed.
-    fn steering_to(&self, id: uuid::Uuid) -> Option<uuid::Uuid> {
+    /// What she is making for, if this route is the one followed.
+    fn making_for(&self, id: uuid::Uuid) -> Option<MakingFor> {
         let follow = self.route_follow.as_ref().filter(|f| f.route_id == id)?;
-        follow.target(self.route_store.as_ref()?.route(id)?)
+        Some((follow.leg(), follow.target(self.route_store.as_ref()?.route(id)?), follow.done()))
     }
 
+    /// Take back the last edit made to the route being drawn.
     pub(crate) fn undo_route_edit(&mut self) {
         let Some(snapshot) = self.route_undo.pop() else { return };
+        // Nothing passed since the edit: she is where she was before it, and
+        // a mark that comes back behind her is not a new one.
+        let making_for = self.making_for(snapshot.route_id);
+        let before = snapshot.follow.filter(|before| {
+            let (Some(now), Some(after)) = (making_for, snapshot.after) else { return false };
+            // The mark itself, reached since, stays reached.
+            let marks = before.leg().map_or(before.leg, |leg| leg + 1);
+            let same_mark = snapshot.waypoints.get(marks).copied() == now.1;
+            (now.0, now.1) == (after.0, after.1) && (now.2 == after.2 || (now.2 && same_mark))
+        });
+        let now = self.route_follow.clone();
+        let mut moved = Vec::new();
         for (id, position) in &snapshot.positions {
             let Some(store) = self.route_store.as_mut() else { break };
             if store.waypoints.get(*id).is_some_and(|w| w.position != *position) {
@@ -662,22 +704,20 @@ impl Core {
                     let _ = store.update_waypoint(wp);
                 }
                 self.followed_mark_moved(*id);
+                moved.push(*id);
             }
         }
-        let waypoints = snapshot.waypoints;
-        let leads = self.route_follow.as_ref().is_some_and(|f| f.leg().is_none());
-        let steering_to = self.steering_to(snapshot.route_id).filter(|_| leads);
+        let (waypoints, legs) = (snapshot.waypoints, snapshot.legs);
         self.edit_route(snapshot.route_id, |route| {
-            route.waypoints = waypoints;
+            (route.waypoints, route.legs) = (waypoints, legs);
             true
         });
-        // Making for the mark that led the route, and for the same one before
-        // the edit: what comes back before it is behind her, not new.
-        if let (Some(mut then), Some(mark)) = (snapshot.follow, steering_to) {
-            let store = self.route_store.as_ref();
-            if store.and_then(|s| then.target(s.route(then.route_id)?)) == Some(mark) {
-                then.mark_moved();
-                self.route_follow = Some(then);
+        let route = self.route_store.as_ref().and_then(|s| s.route(snapshot.route_id));
+        if let (Some(before), Some(now), Some(route)) = (before, now, route) {
+            // Making for the same mark, in the same place?
+            let steered_to = making_for.and_then(|m| m.1).filter(|m| !moved.contains(m));
+            if let Some(follow) = before.resumed(route, &now, steered_to) {
+                self.route_follow = Some(follow);
                 self.update_route_following();
             }
         }
@@ -706,6 +746,9 @@ impl Core {
             };
             let name = route.name.clone();
             if route.legs.is_empty() {
+                if let Some((lat, lon)) = self.fleet.own.position() {
+                    follow.seen(crate::geo::LatLon::new(lat, lon));
+                }
                 self.guidance_waiting(Some(format!(
                     "Following {name} — it needs at least two waypoints"
                 )));

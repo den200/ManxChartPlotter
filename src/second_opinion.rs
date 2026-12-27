@@ -155,8 +155,9 @@ proptest! {
             route.waypoints.push(set.insert(Waypoint::new("wp", p.lat, p.lon)));
         }
         route.recompute_legs(&set);
-        if rhumb {
-            route.make_legs_rhumb(&set);
+        if !rhumb {
+            route.legs[0].kind = crate::nav::LegKind::GreatCircle;
+            route.recompute_legs(&set);
         }
         let g = Following::start(&route, FollowConfig::default()).unwrap()
             .update(&route, &set, boat, Some(6.0), Some(c)).unwrap();

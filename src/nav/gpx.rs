@@ -575,9 +575,9 @@ fn push_point(
     }
     // The default kind is not written: files stay minimal and a hand-edited
     // GPX without the element means what it should.
-    if let Some(LegKind::RhumbLine) = leg_kind {
+    if let Some(LegKind::GreatCircle) = leg_kind {
         out.push_str(&format!(
-            "{indent}    <manx:leg_kind>rhumb-line</manx:leg_kind>\n"
+            "{indent}    <manx:leg_kind>great-circle</manx:leg_kind>\n"
         ));
     }
     if let Some(p) = plan {
@@ -883,7 +883,7 @@ mod tests {
     fn plans_and_leg_kinds_ride_the_route_points() {
         use crate::nav::model::{PointOfSail, TackState};
         let (mut route, set) = five_leg_route();
-        route.legs[1].kind = LegKind::RhumbLine;
+        route.legs[1].kind = LegKind::GreatCircle;
         route.legs[2].plan = Some(LegPlan {
             eta: chrono::DateTime::from_timestamp(1_780_000_000, 0).unwrap(),
             twa_deg: 60.0,
@@ -895,18 +895,18 @@ mod tests {
         let xml = write_route(&route, &set, &[]);
         let doc = parse(&xml).unwrap();
         let back = &doc.routes[0];
-        assert_eq!(back.legs[1].kind, LegKind::RhumbLine);
-        assert_eq!(back.legs[0].kind, LegKind::GreatCircle);
+        assert_eq!(back.legs[1].kind, LegKind::GreatCircle);
+        assert_eq!(back.legs[0].kind, LegKind::RhumbLine);
         let plan = back.legs[2].plan.as_ref().expect("plan survived");
         assert_eq!(plan, route.legs[2].plan.as_ref().unwrap());
         assert!(back.legs[3].plan.is_none());
-        // A rhumb-line leg is measured as one when read back, not left with
-        // the great-circle measure of the first pass.
+        // A great-circle leg is measured as one when read back, not left with
+        // the rhumb-line measure of the first pass.
         let (a, b) = (set.get(back.legs[1].from).unwrap(), set.get(back.legs[1].to).unwrap());
         let (rhumb_nm, _) = crate::nav::model::leg_measure(LegKind::RhumbLine, a.position, b.position);
         let (gc_nm, _) = crate::nav::model::leg_measure(LegKind::GreatCircle, a.position, b.position);
-        assert!((rhumb_nm - gc_nm).abs() > 1e-4, "the fixture cannot tell the measures apart");
-        assert!((back.legs[1].distance_nm - rhumb_nm).abs() < 1e-9);
+        assert!((rhumb_nm - gc_nm).abs() > 1e-7, "the fixture cannot tell the measures apart");
+        assert!((back.legs[1].distance_nm - gc_nm).abs() < 1e-9);
     }
 
     #[test]

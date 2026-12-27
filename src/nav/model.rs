@@ -100,11 +100,12 @@ impl WaypointSet {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum LegKind {
     /// The shortest path. Distance and initial bearing from the geodesic.
-    #[default]
+    /// Only for a leg that asks for it: on the chart it is a curve.
     GreatCircle,
-    /// Constant bearing. Over the leg lengths a small boat sails the
-    /// difference is centimetres; the kind exists because a mariner sometimes
-    /// *wants* the constant-bearing leg, not because the maths differ much.
+    /// Constant bearing: the straight line on the chart, the one drawn there
+    /// and checked against it (and OpenCPN's too). 60 miles along 56°N, the
+    /// great circle is 360 m off it.
+    #[default]
     RhumbLine,
 }
 
@@ -397,13 +398,11 @@ pub fn leg_measure(kind: LegKind, from: LatLon, to: LatLon) -> (f64, f64) {
 
 /// Rhumb-line distance (metres) and constant bearing (radians).
 ///
-/// Spherical, on the IUGG mean radius — within ~0.3 % of the ellipsoid, which
-/// is fine for a leg table; the geodesic in [`crate::geo`] stays the measure
-/// wherever accuracy matters. The standard loxodrome formulas: the bearing
-/// comes from the meridional-parts stretch, and the east–west term uses the
-/// mean-latitude correction `q`.
+/// The straight line on the chart, which is a sphere's Mercator, measured on
+/// the ellipsoid: a degree north and a degree east have their own length
+/// there. The standard loxodrome formulas otherwise: the meridional-parts
+/// stretch, and the mean-latitude correction `q` for the east–west term.
 pub(crate) fn rhumb(a: LatLon, b: LatLon) -> (f64, f64) {
-    const R: f64 = 6_371_008.8;
     let phi1 = a.lat.to_radians();
     let phi2 = b.lat.to_radians();
     let dphi = phi2 - phi1;
@@ -421,9 +420,18 @@ pub(crate) fn rhumb(a: LatLon, b: LatLon) -> (f64, f64) {
     // Along a parallel Δψ → 0 and the ratio degenerates; cos φ is its limit.
     let q = if dpsi.abs() > 1e-12 { dphi / dpsi } else { phi1.cos() };
 
-    let distance = (dphi * dphi + q * q * dlambda * dlambda).sqrt() * R;
-    let bearing = dlambda.atan2(dpsi).rem_euclid(std::f64::consts::TAU);
-    (distance, bearing)
+    let (north_r, east_r) = earth_radii((phi1 + phi2) / 2.0);
+    let (north, east) = (dphi * north_r, q * dlambda * east_r);
+    (north.hypot(east), east.atan2(north).rem_euclid(std::f64::consts::TAU))
+}
+
+/// How the WGS 84 ellipsoid curves at a latitude (radians): the radius, in
+/// metres, for a step north and for one east.
+pub(crate) fn earth_radii(lat: f64) -> (f64, f64) {
+    const A: f64 = 6_378_137.0;
+    const E2: f64 = 0.006_694_379_990_141;
+    let w = 1.0 - E2 * lat.sin().powi(2);
+    (A * (1.0 - E2) / w.powf(1.5), A / w.sqrt())
 }
 
 #[cfg(test)]
@@ -540,7 +548,7 @@ mod tests {
         let b = LatLon::new(57.0, 11.0);
         let (rm, rb) = rhumb(a, b);
         let (gm, _) = geo::range_bearing(a, b);
-        assert!((rm - gm).abs() / gm < 0.005, "rhumb {rm} vs geodesic {gm}");
+        assert!((rm - gm).abs() / gm < 1e-5, "rhumb {rm} vs geodesic {gm}");
         assert!(rb.to_degrees() < 0.01 || rb.to_degrees() > 359.99);
 
         // Due east along a parallel: bearing exactly 090, distance the
@@ -549,14 +557,31 @@ mod tests {
         let b = LatLon::new(56.0, 12.0);
         let (rm, rb) = rhumb(a, b);
         assert!((rb.to_degrees() - 90.0).abs() < 1e-9);
-        let expected = 6_371_008.8 * (56f64).to_radians().cos() * (1f64).to_radians();
-        assert!((rm - expected).abs() < 1.0, "{rm} vs {expected}");
+        let expected: f64 = (0..100)
+            .map(|i| 11.0 + i as f64 / 100.0)
+            .map(|lon| geo::distance_m(LatLon::new(56.0, lon), LatLon::new(56.0, lon + 0.01)))
+            .sum();
+        assert!((rm - expected).abs() < 0.1, "{rm} vs {expected}");
+
+        // Aslant: again the sum of short geodesics between points on the
+        // line, and the bearing of any of them.
+        let (a, b) = (LatLon::new(54.0, 10.0), LatLon::new(56.0, 13.0));
+        let north = |lat: f64| (std::f64::consts::FRAC_PI_4 + lat.to_radians() / 2.0).tan().ln();
+        let on_line = |f: f64| {
+            let y = north(a.lat) + f * (north(b.lat) - north(a.lat));
+            LatLon::new(2.0 * y.exp().atan().to_degrees() - 90.0, a.lon + 3.0 * f)
+        };
+        let parts: Vec<_> = (0..200).map(|i| geo::range_bearing(on_line(i as f64 / 200.0), on_line((i + 1) as f64 / 200.0))).collect();
+        let (rm, rb) = rhumb(a, b);
+        let sum: f64 = parts.iter().map(|p| p.0).sum();
+        assert!((rm - sum).abs() < 2.0, "{rm} vs {sum}");
+        assert!((rb - parts[100].1).to_degrees().abs() < 0.02, "{rb} vs {}", parts[100].1);
 
         // Crossing the antimeridian goes the short way: east, one degree of
         // the equator, not 359 of them west.
         let (rm, rb) = rhumb(LatLon::new(0.0, 179.5), LatLon::new(0.0, -179.5));
         assert!((rb.to_degrees() - 90.0).abs() < 1e-9, "{}", rb.to_degrees());
-        let one_degree = 6_371_008.8 * 1f64.to_radians();
+        let one_degree = 6_378_137.0 * 1f64.to_radians();
         assert!((rm - one_degree).abs() < 1.0, "{rm} vs {one_degree}");
         // And back the other way, west.
         let (_, rb) = rhumb(LatLon::new(0.0, -179.5), LatLon::new(0.0, 179.5));
