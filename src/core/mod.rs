@@ -598,6 +598,7 @@ impl Core {
                     .transpose();
                 match result {
                     Ok(_) => {
+                        self.off_the_cards(route_id);
                         self.views.routes.status = "Route deleted".into();
                         self.views.routes.visible.remove(&route_id);
                         if self.views.routes.editing == Some(route_id) {
@@ -644,6 +645,8 @@ impl Core {
                 }
                 if let Some(id) = route_id {
                     self.views.routes.visible.insert(id);
+                    // Changed by hand, it is not to go with the plan.
+                    self.off_the_cards(id);
                 }
                 self.needs_redraw = true;
             }

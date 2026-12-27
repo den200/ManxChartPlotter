@@ -497,6 +497,18 @@ impl Core {
         }
     }
 
+    /// This route is the crew's now, or gone: no card has it to throw away
+    /// or to offer. What a card says of the weather stands.
+    pub(crate) fn off_the_cards(&mut self, route_id: uuid::Uuid) {
+        let weather = &mut self.views.weather;
+        if weather.planned.as_ref().is_some_and(|p| p.route_id == route_id) {
+            weather.planned = None;
+        }
+        if let Some(offer) = weather.reroute.as_mut().filter(|o| o.route_id == Some(route_id)) {
+            offer.route_id = None;
+        }
+    }
+
     /// Another plan is asked for while the card still asks whether to save
     /// this one: the answer was no.
     pub(crate) fn drop_unsaved_plan(&mut self) {

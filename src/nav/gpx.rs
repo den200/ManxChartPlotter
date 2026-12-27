@@ -68,6 +68,10 @@ pub struct GpxDocument {
     pub root_attrs: Vec<(String, String)>,
 }
 
+/// Each attribute of a tag is compared with all before it: a tag made to have
+/// a million of them would keep Manx busy for hours.
+const MOST_ATTRIBUTES: usize = 1000;
+
 /// Parse one GPX file.
 pub fn parse(text: &str) -> Result<GpxDocument, GpxError> {
     let mut reader = Reader::from_str(text);
@@ -82,7 +86,7 @@ pub fn parse(text: &str) -> Result<GpxDocument, GpxError> {
             Ok(Event::End(e)) if e.name().as_ref() == b"gpx" => whole = true,
             Ok(Event::Start(e)) => match e.name().as_ref() {
                 b"gpx" => {
-                    for attr in e.attributes().flatten() {
+                    for attr in e.attributes().take(MOST_ATTRIBUTES).flatten() {
                         let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
                         // Ours are regenerated on write; keeping them here
                         // would duplicate attributes in the output.
@@ -145,7 +149,7 @@ fn point_from_attrs(
 ) -> Result<Waypoint, GpxError> {
     let mut lat: Option<f64> = None;
     let mut lon: Option<f64> = None;
-    for attr in start.attributes().flatten() {
+    for attr in start.attributes().take(MOST_ATTRIBUTES).flatten() {
         let v = attr
             .unescape_value()
             .map_err(|e| GpxError::Xml(e.to_string()))?;
@@ -621,6 +625,17 @@ fn esc(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// RUSTSEC-2026-0194. Comparing them all with each other takes minutes;
+    /// reading them, well under a second.
+    #[test]
+    fn a_tag_with_no_end_of_attributes_does_not_hang() {
+        let many: String = (0..200_000).map(|i| format!(" a{i}=\"\"")).collect();
+        let xml = format!(r#"<gpx{many}><rte><rtept lat="56.4" lon="10.9"{many}/><rtept lat="56.5" lon="10.9"/></rte></gpx>"#);
+        let began = std::time::Instant::now();
+        assert_eq!(super::parse(&xml).unwrap().routes.len(), 1);
+        assert!(began.elapsed().as_secs() < 20);
+    }
+
     /// GPX 1.1: latitude is −90…90 and longitude −180…180 decimal degrees.
     /// Rust reads "NaN" and "inf" as numbers; neither is a place.
     #[test]

@@ -175,7 +175,9 @@ fn unpack(
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut bytes = Vec::with_capacity(entry.size() as usize);
+        // The size a package claims is not to be believed: room is made as
+        // the bytes come.
+        let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes)?;
         crate::paths::write_whole(&path, &bytes)?;
         if path
@@ -238,6 +240,42 @@ mod tests {
             safe_join(root, "./set/cell.oesu"),
             Some(PathBuf::from("/charts/set/cell.oesu"))
         );
+    }
+
+    /// A package that says its one byte is two to the sixty-third of them is
+    /// refused or read, and does not end Manx.
+    #[test]
+    fn a_package_that_lies_about_its_size_does_no_harm() {
+        let name = b"SET/A.oesu";
+        let crc = 0xD202EF8Du32.to_le_bytes(); // of a single zero byte
+        let le = |v: &[u16]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let mut zip = Vec::new();
+        // Local header, name, the byte.
+        zip.extend(b"PK\x03\x04");
+        zip.extend(le(&[45, 0, 0, 0, 0]));
+        zip.extend(crc);
+        zip.extend(le(&[1, 0, 1, 0, name.len() as u16, 0]));
+        zip.extend(name);
+        zip.push(0);
+        let central = zip.len() as u32;
+        // Central directory, the true size in its long form (APPNOTE 4.5.3).
+        zip.extend(b"PK\x01\x02");
+        zip.extend(le(&[45, 45, 0, 0, 0, 0]));
+        zip.extend(crc);
+        zip.extend(le(&[1, 0, 0xFFFF, 0xFFFF, name.len() as u16, 12, 0, 0, 0, 0, 0, 0, 0]));
+        zip.extend(name);
+        zip.extend(le(&[1, 8]));
+        zip.extend((1u64 << 63).to_le_bytes());
+        let size = zip.len() as u32 - central;
+        zip.extend(b"PK\x05\x06");
+        zip.extend(le(&[0, 0, 1, 1]));
+        zip.extend(size.to_le_bytes());
+        zip.extend(central.to_le_bytes());
+        zip.extend(le(&[0]));
+        let archive = zip::ZipArchive::new(Cursor::new(zip.as_slice())).unwrap().by_index(0).unwrap().size();
+        assert_eq!(archive, 1 << 63, "the lie is told");
+        let dir = tempfile::tempdir().unwrap();
+        let _ = install(&zip, b"<keyList/>", dir.path(), |_, _| {});
     }
 
     fn zip_with(entries: &[(&str, &[u8])]) -> Vec<u8> {

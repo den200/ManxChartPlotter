@@ -403,6 +403,21 @@ fn kept(core: &Core) -> (Kept, Vec<(uuid::Uuid, String)>, String) {
     (routes, notes, format!("{mob:?} {anchor:?}"))
 }
 
+/// A passage as the planner hands it over.
+fn planned(name: &str, points: &[LatLon]) -> crate::nav::wxroute::WxPlanned {
+    use crate::nav::model::{Route, Waypoint, WaypointSet};
+    let mut set = WaypointSet::default();
+    let mut route = Route::new(name);
+    let waypoints: Vec<_> = points.iter().map(|p| Waypoint::new("", p.lat, p.lon)).collect();
+    for w in &waypoints {
+        route.waypoints.push(set.insert(w.clone()));
+    }
+    route.make_legs_rhumb(&set);
+    crate::nav::wxroute::WxPlanned {
+        route, waypoints, arrival: chrono::Utc::now(), warnings: vec!["GALE".into()], agreement: None,
+    }
+}
+
 /// Metres on a flat sea, by other sums than Manx's own.
 fn flat_m(a: LatLon, b: LatLon) -> f64 {
     let north = (b.lat - a.lat) * 60.0 * 1852.0;
@@ -418,8 +433,10 @@ fn sail_at_random(seed: u64, steps: usize) {
     let mut live = false;
     let mut mob: Option<Option<LatLon>> = None;
     let mut said_depth: Option<f64> = None;
+    // Routes nobody asked to be rid of.
+    let mut keep: std::collections::BTreeSet<uuid::Uuid> = Default::default();
     for step in 0..steps {
-        let what = dice.roll(34);
+        let what = dice.roll(42);
         let routes: Vec<_> = b.core.route_store.as_ref().unwrap().routes().map(|r| r.id).collect();
         let route = dice.pick(&routes);
         let mark = route.and_then(|id| {
@@ -541,20 +558,112 @@ fn sail_at_random(seed: u64, steps: usize) {
                 }
             }
             33 if dice.roll(4) == 0 => {
-                // What is being drawn is put away first: an empty route is
-                // not kept.
+                // What is being drawn is put away first, and the offer of a
+                // better way refused: neither is kept.
                 b.act(UiAction::RouteEdit { route_id: None });
+                b.act(UiAction::RerouteKeep);
                 let was = kept(&b.core);
                 b.restart();
                 assert_eq!(kept(&b.core), was, "{ctx}: lost in a restart");
+                // A plan not yet answered is not lost either.
+                keep.extend(b.core.route_store.as_ref().unwrap().routes().map(|r| r.id));
                 // As opening the Routes window does.
                 b.core.refresh_route_rows();
                 live = false;
                 said_depth = None;
             }
+            34 | 35 => {
+                // A plan for three departures, one of them refused; or for none.
+                use super::plans::RouteNetEvent;
+                let refused = dice.roll(4);
+                let departures = (0..3)
+                    .map(|i| crate::nav::wxroute::Departure {
+                        at: chrono::Utc::now() + chrono::TimeDelta::hours(3 * i),
+                        plan: if refused == i as usize { Err("wind".into()) } else { Ok(planned(&format!("plan {step}.{i}"), &[at, place])) },
+                    })
+                    .collect();
+                let (plans, show) = super::plans::ready_plans(departures, None, true);
+                let tx = b.core.route_net_sender();
+                b.core.drop_unsaved_plan();
+                b.core.views.weather.busy = true;
+                if dice.roll(6) > 0 {
+                    tx.send(RouteNetEvent::WxPlanned { plans, show }).unwrap();
+                }
+                drop(super::plans::JobGuard(tx));
+                b.core.poll();
+                assert!(!b.core.views.weather.busy, "{ctx}: still planning");
+            }
+            36 => b.act(UiAction::PlanDeparture { index: dice.roll(4) }),
+            37 => {
+                // Kept, or thrown away, as the card does it.
+                if let Some(p) = b.core.views.weather.planned.clone() {
+                    if dice.roll(2) == 0 {
+                        b.act(UiAction::RouteDelete { route_id: p.route_id });
+                    } else {
+                        keep.insert(p.route_id);
+                    }
+                    b.act(UiAction::PlanDismiss);
+                }
+            }
+            38 => {
+                if let Some(id) = follows {
+                    use crate::nav::wxroute::Replanned;
+                    let answer = match dice.roll(5) {
+                        0 => Err("no network".into()),
+                        1 => Ok(Replanned::Keep(chrono::Utc::now(), vec!["GALE".into()])),
+                        2 => Ok(Replanned::NoWay("GALE".into())),
+                        _ => Ok(Replanned::Better(Box::new(planned(&format!("better {step}"), &[at, place])), "sooner".into())),
+                    };
+                    let tx = b.core.route_net_sender();
+                    tx.send(super::plans::RouteNetEvent::Replanned { followed: id, answer }).unwrap();
+                    drop(super::plans::JobGuard(tx));
+                }
+            }
+            39 => {
+                may_turn = b.core.views.weather.reroute.is_some();
+                keep.extend(b.core.views.weather.reroute.as_ref().and_then(|r| r.route_id));
+                b.act(UiAction::RerouteTake);
+            }
+            40 => b.act(UiAction::RerouteKeep),
+            41 => {
+                // The boat's server has a route of ours, changed or not.
+                if let Some(mut r) = route.and_then(|id| b.core.route_store.as_ref().unwrap().route(id).cloned()) {
+                    may_turn = follows == Some(r.id);
+                    let set = b.core.route_store.as_ref().unwrap().waypoints.clone();
+                    let marks = r.waypoints.iter().filter_map(|w| set.get(*w).cloned()).collect();
+                    if dice.roll(2) == 0 {
+                        r.name = format!("fetched {step}");
+                    }
+                    let tx = b.core.route_net_sender();
+                    tx.send(super::plans::RouteNetEvent::Fetched(vec![(r, marks)])).unwrap();
+                    drop(super::plans::JobGuard(tx));
+                }
+            }
             _ => {}
         }
         b.core.poll();
+        // Every route on a card is there to be sailed, and shown.
+        {
+            let core = &b.core;
+            let there = |id: uuid::Uuid| core.route_store.as_ref().unwrap().route(id).is_some();
+            let on_cards = [core.views.weather.planned.as_ref().map(|p| p.route_id), core.views.weather.reroute.as_ref().and_then(|r| r.route_id)];
+            for id in on_cards.into_iter().flatten() {
+                assert!(there(id), "{ctx}: a card offers a route that is gone");
+                assert!(core.views.routes.visible.contains(&id), "{ctx}: the route offered is not on the chart");
+            }
+            // One thrown away does not stay in the list, nor one kept leave it.
+            for r in core.route_store.as_ref().unwrap().routes().filter(|r| r.name.starts_with("plan ") || r.name.starts_with("better ")) {
+                let followed = core.route_follow.as_ref().is_some_and(|f| f.route_id == r.id);
+                let edited = core.views.routes.editing == Some(r.id);
+                if followed || edited {
+                    keep.insert(r.id);
+                }
+                assert!(keep.contains(&r.id) || on_cards.contains(&Some(r.id)), "{ctx}: {} was left behind", r.name);
+            }
+            if let Some(f) = &core.route_follow {
+                assert!(there(f.route_id), "{ctx}: she follows a route that is gone");
+            }
+        }
 
         // The man overboard is never lost, nor moved, and always on screen.
         assert_eq!(b.core.watch.mob.as_ref().map(|m| m.at.map(|p| flat_m(p, mob.flatten().unwrap_or(HERE)) < 0.01)),
