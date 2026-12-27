@@ -5,7 +5,9 @@ International Hydrographic Organization (IHO) in place of the S-52 engine that
 follows OpenCPN. The o-charts always use the S-52 engine: their licence is for
 software derived from OpenCPN.
 
-1. `tools/fetch_s101.sh` downloads the IHO files into `s101/iho`.
+In a downloaded test build, open a terminal in its folder (on Windows, Git Bash):
+
+1. `bash tools/fetch_s101.sh` downloads the IHO files into `s101/iho`.
 2. Start Manx and tick **Free charts by the new S-101 rules (test)** in the
    Display window. `MANX_S101=1` does the same for one run.
 

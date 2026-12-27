@@ -85,6 +85,11 @@ jobs:
             bash deploy/fetch-decoder.sh "${{ matrix.decoder }}" "$dir"
           fi
           cp README.md COPYING deploy/INSTALL.md "$dir/"
+          # The IHO's own files are fetched by whoever tests, never packed.
+          mkdir "$dir/tools"
+          cp tools/fetch_s101.sh "$dir/tools/"
+          cp doc/s101-test.md "$dir/S101-TEST.md"
+          test ! -e "$dir/s101"
           if [[ "${{ matrix.archive }}" == zip ]]; then
             7z a -tzip "$dir.zip" "$dir" > /dev/null
           else
