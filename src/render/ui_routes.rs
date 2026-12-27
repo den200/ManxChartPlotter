@@ -811,12 +811,20 @@ pub enum RouteHit {
 
 /// What of a route is under a press at `at`: the nearest waypoint within
 /// `waypoint_reach`, or failing that the nearest leg within `leg_reach`.
-/// All in the same units (screen pixels or points).
+/// All in the same units (screen pixels or points). `leg` answers where on
+/// the screen a leg is drawn, if it is: on a tilted chart it can come from
+/// behind the eye.
 ///
 /// A waypoint wins over the leg it ends, however the distances compare:
 /// pressing on a mark means the mark, and a leg always passes through it.
 /// The reaches are a fingertip, not the few pixels the symbol is drawn at.
-pub fn hit_route(points: &[[f32; 2]], at: [f32; 2], waypoint_reach: f32, leg_reach: f32) -> Option<RouteHit> {
+pub fn hit_route(
+    points: &[[f32; 2]],
+    leg: impl Fn(usize) -> Option<[[f32; 2]; 2]>,
+    at: [f32; 2],
+    waypoint_reach: f32,
+    leg_reach: f32,
+) -> Option<RouteHit> {
     let dist = |p: [f32; 2]| (p[0] - at[0]).hypot(p[1] - at[1]);
     let nearest = points
         .iter()
@@ -827,11 +835,9 @@ pub fn hit_route(points: &[[f32; 2]], at: [f32; 2], waypoint_reach: f32, leg_rea
     if let Some((i, _)) = nearest {
         return Some(RouteHit::Waypoint(i));
     }
-    points
-        .windows(2)
-        .enumerate()
-        .map(|(i, w)| {
-            let (a, b) = (w[0], w[1]);
+    (0..points.len().saturating_sub(1))
+        .filter_map(|i| Some((i, leg(i)?)))
+        .map(|(i, [a, b])| {
             let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
             let len2 = dx * dx + dy * dy;
             let t = if len2 > 0.0 {
@@ -848,7 +854,27 @@ pub fn hit_route(points: &[[f32; 2]], at: [f32; 2], waypoint_reach: f32, leg_rea
 
 #[cfg(test)]
 mod hit_tests {
-    use super::{hit_route, RouteHit};
+    use super::RouteHit;
+
+    fn hit_route(points: &[[f32; 2]], at: [f32; 2], waypoint_reach: f32, leg_reach: f32) -> Option<RouteHit> {
+        super::hit_route(points, |i| Some([points[i], points[i + 1]]), at, waypoint_reach, leg_reach)
+    }
+
+    /// On a tilted chart, a leg to a waypoint behind the eye is hit where it
+    /// is drawn and nowhere else.
+    #[test]
+    fn a_leg_from_behind_the_eye_is_hit_where_it_is_drawn() {
+        use crate::render::camera::{Camera, MAX_TILT};
+        let mut cam = Camera::new(0.0, 0.0, 5.0, 1280.0, 800.0);
+        cam.tilt = MAX_TILT;
+        let route = [glam::DVec2::new(200.0, 1500.0), glam::DVec2::new(600.0, -12000.0)];
+        let screen = route.map(|p| cam.world_to_screen(p.x, p.y).to_array());
+        let hit = |at| super::hit_route(&screen, |i| cam.leg_to_screen(&route, i), at, 22.0, 14.0);
+        let [a, b] = cam.segment_to_screen(route[0], route[1]).unwrap();
+        let on_it = a + (b - a) * ((700.0 - a.y) / (b.y - a.y));
+        assert_eq!(hit(on_it.to_array()), Some(RouteHit::Leg(0)));
+        assert_eq!(hit([screen[0][0] - 200.0, screen[0][1] + 200.0]), None);
+    }
 
     /// A dog-leg: (0,0) → (100,0) → (100,100).
     const ROUTE: [[f32; 2]; 3] = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0]];

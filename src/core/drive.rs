@@ -515,7 +515,7 @@ fn sail_at_random(seed: u64, steps: usize) {
             }
             26 => {
                 if let Some((route_id, index, waypoint)) = mark {
-                    may_turn = follows == Some(route_id);
+                    may_turn = follows == Some(route_id) && Some(waypoint) == before;
                     b.act(UiAction::RouteWaypointDelete { route_id, index, waypoint });
                 }
             }
@@ -729,4 +729,35 @@ fn a_boat_sailed_at_random_for_longer() {
     for seed in from.parse().unwrap()..to.parse().unwrap() {
         sail_at_random(seed, 3000);
     }
+}
+
+/// The route followed is the copy of the server's, whose marks get new
+/// numbers each time. Its end is moved there: she goes on where she was.
+#[test]
+fn a_change_far_ahead_on_the_server_does_not_send_her_back() {
+    use super::plans::RouteNetEvent;
+    use crate::nav::model::{Route, Waypoint};
+    let mut b = Boat::new();
+    let rid = uuid::Uuid::new_v4();
+    // A route from a program that sends no guids: new ids at each fetch.
+    let fetched = |far: f64| {
+        let mut r = Route::new("theirs");
+        r.id = rid;
+        let pts = [nm(0.0, 0.0), nm(2.0, 0.0), nm(2.0, 3.0), nm(0.0, 3.0), nm(0.0, far)];
+        let w: Vec<Waypoint> = pts.iter().enumerate().map(|(i, p)| Waypoint::new(format!("WP {}", i + 1), p.lat, p.lon)).collect();
+        r.waypoints = w.iter().map(|w| w.id).collect();
+        RouteNetEvent::Fetched(vec![(r, w)])
+    };
+    let tx = b.core.route_net_sender();
+    tx.send(fetched(6.0)).unwrap(); b.core.poll();
+    tx.send(fetched(7.0)).unwrap(); b.core.poll();
+    let copy = b.core.route_store.as_ref().unwrap().routes().find(|r| r.name.ends_with("(Signal K)")).unwrap().id;
+    b.at(HERE);
+    b.act(UiAction::RouteActivate { route_id: copy });
+    for p in [nm(1.0, 0.0), nm(2.0, 0.0), nm(2.0, 1.5), nm(2.0, 3.0), nm(1.0, 3.0)] { b.at(p); }
+    assert_eq!(b.core.views.routes.guidance.as_ref().unwrap().to_name, "WP 4");
+    // The end of the route is moved there; the rest is as it was.
+    tx.send(fetched(8.0)).unwrap(); b.core.poll();
+    b.at(nm(0.9, 3.0));
+    assert_eq!(b.core.views.routes.guidance.as_ref().unwrap().to_name, "WP 4");
 }

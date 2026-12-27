@@ -582,7 +582,7 @@ impl Core {
         let route = self.route_follow.as_ref().and_then(|f| {
             let store = self.route_store.as_ref()?;
             let route = store.route(f.route_id)?;
-            let rest = crate::nav::wxroute::remaining(route, &store.waypoints, f.leg);
+            let rest = crate::nav::wxroute::remaining(route, &store.waypoints, f.leg());
             Some((route.id, route.name.clone(), rest))
         });
         let (Some(at), Some((followed, name, rest)), Some(dir)) = (at, route, self.chart_root.clone()) else {

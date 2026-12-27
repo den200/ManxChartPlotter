@@ -4153,9 +4153,9 @@ impl RenderState {
         self.chart_turning = turning;
     }
 
-    /// The route being drawn, as it lies on the screen: its id, its marks
-    /// and where each is, in physical pixels.
-    fn editing_route_on_screen(&self) -> Option<(uuid::Uuid, Vec<uuid::Uuid>, Vec<[f32; 2]>)> {
+    /// The route being drawn: its id, its marks and where each is, in the
+    /// chart's metres.
+    fn edited_route(&self) -> Option<(uuid::Uuid, Vec<uuid::Uuid>, Vec<glam::DVec2>)> {
         let id = self.core.views.routes.editing?;
         let store = self.core.route_store.as_ref()?;
         let route = store.route(id)?;
@@ -4168,8 +4168,7 @@ impl RenderState {
                     wp.position.lat,
                     wp.position.lon,
                 );
-                let s = self.camera.world_to_screen(x, y);
-                Some((*wid, [s.x, s.y]))
+                Some((*wid, glam::DVec2::new(x, y)))
             })
             .unzip();
         Some((id, marks, points))
@@ -4179,9 +4178,10 @@ impl RenderState {
     /// reach is a fingertip: 22 points round a waypoint, 14 either side of
     /// a leg.
     fn route_edit_hit(&self, x: f32, y: f32) -> Option<(uuid::Uuid, Vec<uuid::Uuid>, crate::render::ui_routes::RouteHit)> {
-        let (id, marks, points) = self.editing_route_on_screen()?;
+        let (id, marks, route) = self.edited_route()?;
         let ppp = self.points_scale();
-        let hit = crate::render::ui_routes::hit_route(&points, [x, y], 22.0 * ppp, 14.0 * ppp)?;
+        let points: Vec<_> = route.iter().map(|p| self.camera.world_to_screen(p.x, p.y).to_array()).collect();
+        let hit = crate::render::ui_routes::hit_route(&points, |i| self.camera.leg_to_screen(&route, i), [x, y], 22.0 * ppp, 14.0 * ppp)?;
         Some((id, marks, hit))
     }
 

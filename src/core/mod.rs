@@ -550,7 +550,9 @@ impl Core {
                 self.ready_plans.clear();
                 self.needs_redraw = true;
             }
-            UiAction::PlanDeparture { index } => self.show_plan(index),
+            // The card is gone once its route is being drawn on.
+            UiAction::PlanDeparture { index } if self.views.weather.planned.is_some() => self.show_plan(index),
+            UiAction::PlanDeparture { .. } => {}
             UiAction::ReplanNow => self.spawn_replan(true),
             UiAction::RerouteTake => {
                 let old = self.route_follow.as_ref().map(|f| f.route_id);
