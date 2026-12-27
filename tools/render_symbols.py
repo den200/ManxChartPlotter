@@ -215,7 +215,9 @@ def parse_symbols():
                 vpy=int(vp.get("y", 0)) if vp is not None else 0,
             )
         out.append(entry)
-    return out, pal
+    # A name can come twice, and then the last counts, as in OpenCPN: the
+    # first "PA" would stand on the wreck and not beside it.
+    return list({e["name"]: e for e in out}.values()), pal
 
 
 def hpgl_bounds(hpgl, pen_units):

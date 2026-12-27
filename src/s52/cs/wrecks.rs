@@ -7,7 +7,7 @@
 
 use crate::s52::instruction::{LinePattern, RenderInstruction};
 use super::obstrn::udwhaz03;
-use crate::s52::cs::CsContext;
+use crate::s52::cs::{quapos::quapnt01, CsContext};
 use crate::s52::MarinerSettings;
 use crate::senc::{Feature, FeatureType};
 
@@ -107,6 +107,7 @@ pub fn wrecks02_instructions(
                 if isolated {
                     out.push(symbol("ISODGR51"));
                 }
+                out.extend(quapnt01(feature));
                 if v <= 20.0 {
                     out.push(sounding_text(v));
                 }
@@ -124,6 +125,7 @@ pub fn wrecks02_instructions(
                 if isolated {
                     out.push(symbol("ISODGR51"));
                 }
+                out.extend(quapnt01(feature));
             }
         }
         return out;
@@ -132,6 +134,7 @@ pub fn wrecks02_instructions(
     // Continuation A (point)
     if isolated {
         out.push(symbol("ISODGR51"));
+        out.extend(quapnt01(feature));
         return out;
     }
 
@@ -172,6 +175,7 @@ pub fn wrecks02_instructions(
             out.push(symbol(sym));
         }
     }
+    out.extend(quapnt01(feature));
 
     out
 }

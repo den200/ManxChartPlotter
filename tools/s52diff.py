@@ -347,9 +347,9 @@ def main():
         # draws the plain wreck symbol (src/s52/cs/wrecks.rs).
         attrs = feats[fid].get("attrs", {}) if fid in feats else {}
         if cls == "WRECKS" and fid in feats and not {"CATWRK", "WATLEV"} <= set(attrs):
-            if "VALSOU" not in attrs and not oraw and nraw in (["SY(WRECKS05)"], ["SY(WRECKS01)"]):
+            if "VALSOU" not in attrs and nraw[:1] in (["SY(WRECKS05)"], ["SY(WRECKS01)"]) and oraw == nraw[1:]:
                 deviations["wreck without category or water level (not drawn by OpenCPN)"] += 1
-                nraw = []
+                nraw = nraw[1:]
 
         # OpenCPN's LIGHTS06 declares `orientstr` and leaves the assignment
         # commented out, so every directional light comes out as a question
