@@ -80,8 +80,11 @@ pub struct RouteStore {
 
 /// Whether two marks are one to anybody who knows only names and places.
 fn same_mark(a: &Waypoint, b: &Waypoint) -> bool {
-    a.name == b.name
-        && (a.position.lat - b.position.lat).abs() < 1e-7
+    a.name == b.name && same_place(a, b)
+}
+
+fn same_place(a: &Waypoint, b: &Waypoint) -> bool {
+    (a.position.lat - b.position.lat).abs() < 1e-7
         && (a.position.lon - b.position.lon).abs() < 1e-7
 }
 
@@ -298,21 +301,27 @@ impl RouteStore {
             // A later fetch refreshes the same copy rather than stacking
             // up new ones; one that says nothing new leaves it, and whoever
             // is following it, alone.
-            let earlier = self.routes().find(|r| r.name == copy);
-            if let Some(earlier) = earlier {
+            let earlier = self.routes().find(|r| r.name == copy).cloned();
+            if let Some(earlier) = &earlier {
                 let there: Vec<_> = earlier.waypoints.iter().filter_map(|id| self.waypoints.get(*id)).collect();
                 if there.len() == fetched.len() && there.iter().zip(&fetched).all(|(a, b)| same_mark(a, b)) {
                     return Ok(kept);
                 }
             }
             // A mark that is still there is the same mark, for whoever is
-            // steering to it.
-            let mut there = earlier.map(|r| r.waypoints.clone()).unwrap_or_default().into_iter();
+            // steering to it. By its place: the server's marks can have no
+            // names, and are then numbered along the route.
+            let mut there = earlier.as_ref().map(|r| r.waypoints.clone()).unwrap_or_default().into_iter();
             for i in 0..route.waypoints.len() {
                 let Some(mark) = wps.iter().find(|w| w.id == route.waypoints[i]) else { continue };
-                let same = |id: &Uuid| self.waypoints.get(*id).is_some_and(|w| same_mark(w, mark));
+                let same = |id: &Uuid| self.waypoints.get(*id).is_some_and(|w| same_place(w, mark));
                 let mut look = there.clone();
                 if let Some(id) = look.find(same) {
+                    let mut renamed = self.waypoints.get(id).cloned();
+                    if let Some(w) = renamed.as_mut().filter(|w| w.name != mark.name) {
+                        w.name = mark.name.clone();
+                        self.waypoints.insert(w.clone());
+                    }
                     route.waypoints[i] = id;
                     there = look;
                 }

@@ -65,7 +65,7 @@ pub(crate) fn match_installed(
     // carries them. One chart set owned and one installed is unambiguous
     // without any key at all — and it is much the commonest case, one
     // region per boat.
-    if installed.is_empty() && charts.len() == 1 && on_disk.len() == 1 {
+    if installed.is_empty() && charts.len() == 1 && on_disk.len() == 1 && charts[0].set_stem().is_none() {
         installed.insert(charts[0].id.clone(), on_disk[0].edition);
     }
     log::info!(
@@ -131,6 +131,16 @@ mod shop_match_tests {
         assert_eq!(m.get("NO"), Some(&Edition::parse("2026/2-3")));
         assert_eq!(m.get("SE"), None, "nothing of Sweden is on disk");
         assert_eq!(m.len(), 2);
+    }
+
+    /// Denmark on disk is not the Sweden that was bought: taken for it, the
+    /// shop would be asked for an update of a set that is not there.
+    #[test]
+    fn a_set_of_another_country_is_not_the_one_bought() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_set(tmp.path(), "oeuSENC-DK-2025-1-20-base-boat", "2025/1-20");
+        let sweden = chart("SE", &["https://o-charts.org/x/oeuSENC-SE-2025-1-24/ChartList.XML"]);
+        assert!(match_installed(&[sweden], tmp.path()).is_empty());
     }
 
     /// With no links to key by, one chart owned and one set installed is
@@ -750,8 +760,9 @@ impl Core {
         for event in shop.poll() {
             match event {
                 Event::Status(text) => ui.shop.status = text,
-                Event::SignedIn { system_name } => {
+                Event::SignedIn { system_name, unknown } => {
                     ui.shop.signed_in = true;
+                    ui.shop.machine_unknown = unknown;
                     ui.shop.system_name = system_name;
                     ui.shop.password.clear();
                 }
@@ -814,6 +825,12 @@ impl Core {
                     ui.shop.grants.insert(chart_id, summary);
                     ui.shop.busy = false;
                     ui.shop.status = String::new();
+                }
+                Event::SessionOver(why) => {
+                    Self::forget_shop_session();
+                    ui.shop.signed_in = false;
+                    ui.shop.busy = false;
+                    ui.shop.status = format!("Please sign in again ({why}).");
                 }
                 Event::Failed(text) => {
                     ui.shop.busy = false;

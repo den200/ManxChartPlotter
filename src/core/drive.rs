@@ -447,7 +447,10 @@ fn sail_at_random(seed: u64, steps: usize) {
         let place = nm(dice.between(-5.0, 5.0), dice.between(-5.0, 5.0));
         let before = b.steering_to();
         let follows = b.core.route_follow.as_ref().map(|f| f.route_id);
-        let mut may_turn = false;
+        let list = follows.map(|id| b.marks(id)).unwrap_or_default();
+        let ahead: Vec<_> = list.iter().copied().skip_while(|m| Some(*m) != before).collect();
+        // Without a position she is not steered anywhere yet.
+        let mut may_turn = b.core.views.routes.guidance.is_none();
         let ctx = format!("seed {seed} step {step} what {what}");
         match what {
             0..=6 => {
@@ -496,14 +499,14 @@ fn sail_at_random(seed: u64, steps: usize) {
             16 => b.act(UiAction::RouteCreate),
             17..=19 => {
                 // Past the end of the route there was nothing further.
-                may_turn = follows.is_some_and(|id| b.marks(id).last().copied() == before);
+                may_turn |= follows.is_some_and(|id| b.marks(id).last().copied() == before);
                 b.act(UiAction::RouteAddPoint { lat: place.lat, lon: place.lon });
             }
             20 => b.act(UiAction::RouteEdit { route_id: route }),
             21 => b.act(UiAction::RouteEdit { route_id: None }),
             22 | 23 => {
                 if let Some(id) = route {
-                    may_turn = follows != Some(id);
+                    may_turn |= follows != Some(id);
                     b.act(UiAction::RouteActivate { route_id: id });
                 }
             }
@@ -515,26 +518,26 @@ fn sail_at_random(seed: u64, steps: usize) {
             }
             26 => {
                 if let Some((route_id, index, waypoint)) = mark {
-                    may_turn = follows == Some(route_id) && Some(waypoint) == before;
+                    may_turn |= follows == Some(route_id) && Some(waypoint) == before;
                     b.act(UiAction::RouteWaypointDelete { route_id, index, waypoint });
                 }
             }
             27 => {
                 if let Some((route_id, index, waypoint)) = mark {
-                    may_turn = follows == Some(route_id);
+                    may_turn |= follows == Some(route_id);
                     let delta = if dice.roll(2) == 0 { -1 } else { 1 };
                     b.act(UiAction::RouteWaypointMove { route_id, index, waypoint, delta });
                 }
             }
             28 => {
                 if let Some(id) = route {
-                    may_turn = follows == Some(id);
+                    may_turn |= follows == Some(id);
                     b.act(UiAction::RouteReverse { route_id: id });
                 }
             }
             29 => {
                 if let Some((route_id, _, waypoint)) = mark.filter(|(id, ..)| b.core.views.routes.editing == Some(*id)) {
-                    may_turn = follows == Some(route_id);
+                    may_turn |= follows == Some(route_id) && Some(waypoint) == before;
                     b.core.route_drag_begin(waypoint);
                     for _ in 0..dice.roll(4) {
                         let p = nm(dice.between(-5.0, 5.0), dice.between(-5.0, 5.0));
@@ -547,7 +550,7 @@ fn sail_at_random(seed: u64, steps: usize) {
                 }
             }
             30 => {
-                may_turn = b.core.views.routes.editing == follows;
+                may_turn |= b.core.views.routes.editing == follows;
                 b.act(UiAction::RouteWaypointUndo);
             }
             31 => b.act(UiAction::NoteSave { id: uuid::Uuid::new_v4(), lat: place.lat, lon: place.lon, text: format!("note {step}") }),
@@ -628,7 +631,7 @@ fn sail_at_random(seed: u64, steps: usize) {
             41 => {
                 // The boat's server has a route of ours, changed or not.
                 if let Some(mut r) = route.and_then(|id| b.core.route_store.as_ref().unwrap().route(id).cloned()) {
-                    may_turn = follows == Some(r.id);
+                    may_turn |= follows == Some(r.id);
                     let set = b.core.route_store.as_ref().unwrap().waypoints.clone();
                     let marks = r.waypoints.iter().filter_map(|w| set.get(*w).cloned()).collect();
                     if dice.roll(2) == 0 {
@@ -696,7 +699,21 @@ fn sail_at_random(seed: u64, steps: usize) {
         assert_eq!(follow, b.core.views.routes.active, "{ctx}");
         if let (Some(a), Some(z), false) = (before, b.steering_to(), may_turn) {
             if follows == follow {
-                assert_eq!(a, z, "{ctx}: turned for another mark");
+                let place = |m| flat_m(at, b.core.route_store.as_ref().unwrap().waypoints.get(m).unwrap().position);
+                assert_eq!(a, z, "{ctx}: turned for another mark, {:.0} m and {:.0} m; {list:?} now {:?}, {:?}", place(a), place(z), b.marks(follow.unwrap()), b.core.route_follow);
+            }
+        }
+        // No edit jumps to the end of the route past marks still ahead.
+        if let (26..=28 | 30, Some(id), Some(to)) = (what, follow, b.steering_to()) {
+            let now = b.marks(id);
+            if follows == follow && b.core.views.routes.guidance.is_some() {
+                let place = now.iter().position(|m| *m == to).unwrap();
+                let skipped = now[..place].iter().find(|m| {
+                    let place = b.core.route_store.as_ref().unwrap().waypoints.get(**m).unwrap().position;
+                    ahead.contains(m) && flat_m(at, place) > 0.11 * 1852.0
+                });
+                let turned = now.iter().eq(list.iter().rev());
+                assert!(turned || skipped.is_none(), "{ctx}: {skipped:?} skipped");
             }
         }
         if let (Some(g), Some(to)) = (&b.core.views.routes.guidance, b.steering_to()) {
@@ -760,4 +777,64 @@ fn a_change_far_ahead_on_the_server_does_not_send_her_back() {
     tx.send(fetched(8.0)).unwrap(); b.core.poll();
     b.at(nm(0.9, 3.0));
     assert_eq!(b.core.views.routes.guidance.as_ref().unwrap().to_name, "WP 4");
+}
+
+/// The same with marks that have no names: they are numbered along the
+/// route, and one put in far behind her renames every one after it.
+#[test]
+fn a_mark_put_in_behind_her_on_the_server_does_not_send_her_back() {
+    use super::plans::RouteNetEvent;
+    let mut b = Boat::new();
+    let fetched = |points: &[LatLon]| {
+        let line: Vec<_> = points.iter().map(|p| serde_json::json!([p.lon, p.lat])).collect();
+        let v = serde_json::json!({"name": "theirs", "feature": {"geometry": {"type": "LineString", "coordinates": line}, "properties": {}}});
+        RouteNetEvent::Fetched(vec![crate::signalk::resources::resource_to_route("theirs", &v).unwrap()])
+    };
+    let mut r = vec![nm(0.0, 0.0), nm(2.0, 0.0), nm(2.0, 3.0), nm(0.0, 3.0), nm(0.0, 6.0)];
+    let tx = b.core.route_net_sender();
+    tx.send(fetched(&r)).unwrap();
+    b.core.poll();
+    r[4] = nm(0.0, 7.0);
+    tx.send(fetched(&r)).unwrap();
+    b.core.poll();
+    let copy = b.core.route_store.as_ref().unwrap().routes().find(|r| r.name.ends_with("(Signal K)")).unwrap().id;
+    b.at(HERE);
+    b.act(UiAction::RouteActivate { route_id: copy });
+    for p in [nm(1.0, 0.0), nm(2.0, 0.0), nm(2.0, 1.5), nm(2.0, 3.0), nm(1.0, 3.0)] {
+        b.at(p);
+    }
+    r.insert(1, nm(1.0, -0.5));
+    tx.send(fetched(&r)).unwrap();
+    b.core.poll();
+    b.at(nm(0.9, 3.0));
+    let g = b.core.views.routes.guidance.as_ref().unwrap();
+    assert!((g.dtw_nm - 0.9).abs() < 0.01, "{g:?}");
+    assert_eq!(g.to_name, "WP 5", "its new number");
+}
+
+/// Up one side of a headland and down the other; at the end the crew turn
+/// the route round, and she goes back the way she came. And a mark deleted
+/// behind her that is brought back is still behind her.
+#[test]
+fn turned_round_she_goes_back_the_way_she_came() {
+    let mut b = Boat::new();
+    let id = b.draw(&[nm(0.0, 0.0), nm(3.0, 0.0), nm(3.0, 3.0), nm(0.0, 3.0)]);
+    let marks = b.marks(id);
+    b.at(HERE);
+    b.act(UiAction::RouteActivate { route_id: id });
+    b.at(nm(1.0, 0.0));
+    b.act(UiAction::RouteEdit { route_id: Some(id) });
+    b.act(UiAction::RouteWaypointDelete { route_id: id, index: 0, waypoint: marks[0] });
+    b.at(nm(1.1, 0.0));
+    b.act(UiAction::RouteWaypointUndo);
+    b.at(nm(1.2, 0.0));
+    assert_eq!((b.marks(id).len(), b.steering_to()), (4, Some(marks[1])));
+    for p in [nm(3.0, 0.0), nm(3.0, 3.0), nm(0.0, 3.0)] {
+        b.at(p);
+    }
+    b.act(UiAction::RouteReverse { route_id: id });
+    for (at, to) in [(nm(0.1, 3.0), 2), (nm(2.9, 3.0), 2), (nm(3.0, 3.0), 1), (nm(3.0, 0.0), 0)] {
+        b.at(at);
+        assert_eq!(b.steering_to(), Some(marks[to]), "{at:?}");
+    }
 }

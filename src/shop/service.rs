@@ -54,6 +54,8 @@ pub enum Event {
     SignedIn {
         /// What the shop calls this machine, if it knows it yet.
         system_name: Option<String>,
+        /// Why it could not be asked.
+        unknown: Option<String>,
     },
     Charts {
         charts: Vec<Chart>,
@@ -74,6 +76,13 @@ pub enum Event {
     /// A chart set is on disk and ready to draw.
     Installed { chart_id: String, summary: String },
     Failed(String),
+    /// The shop does not know the session any more.
+    SessionOver(String),
+}
+
+/// An error for the window: a session that ran out asks for the password.
+fn failed(e: &super::Error) -> Event {
+    if e.wants_sign_in() { Event::SessionOver(e.to_string()) } else { Event::Failed(e.to_string()) }
 }
 
 pub struct ShopService {
@@ -137,16 +146,12 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>) {
                         // Identify the machine before listing, so the list can
                         // say which charts are usable *here* rather than just
                         // which are owned.
-                        let mut system_name = None;
+                        let (mut system_name, mut unknown) = (None, None);
                         if let Some(fpr) = fingerprint {
                             let _ = events.send(Event::Status("Identifying this machine…".into()));
                             match client.identify_system(&s, &fpr.bytes, &fpr.name) {
                                 Ok(name) => system_name = name,
-                                Err(e) => {
-                                    let _ = events.send(Event::Status(format!(
-                                        "Could not identify this machine: {e}"
-                                    )));
-                                }
+                                Err(e) => unknown = Some(e.to_string()),
                             }
                         }
                         let _ = events.send(Event::Session {
@@ -155,6 +160,7 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>) {
                         });
                         let _ = events.send(Event::SignedIn {
                             system_name: system_name.clone(),
+                            unknown,
                         });
                         session = Some(Session { system_name, ..s });
                         list(&client, session.as_ref(), &events);
@@ -186,6 +192,7 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>) {
                     Ok(system_name) => {
                         let _ = events.send(Event::SignedIn {
                             system_name: system_name.clone(),
+                            unknown: None,
                         });
                         session = Some(Session { system_name, ..s });
                         list(&client, session.as_ref(), &events);
@@ -217,6 +224,7 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>) {
                             }
                             let _ = events.send(Event::SignedIn {
                                 system_name: Some(system_name),
+                                unknown: None,
                             });
                             list(&client, session.as_ref(), &events);
                         }
@@ -277,7 +285,7 @@ fn download(
     let (charts, _) = match client.list_charts(session) {
         Ok(v) => v,
         Err(e) => {
-            let _ = events.send(Event::Failed(e.to_string()));
+            let _ = events.send(failed(&e));
             return;
         }
     };
@@ -321,7 +329,7 @@ fn download(
             match client.assign(session, chart, &quantity.id, &system_name) {
                 Ok(uuid) => uuid,
                 Err(e) => {
-                    let _ = events.send(Event::Failed(e.to_string()));
+                    let _ = events.send(failed(&e));
                     return;
                 }
             }
@@ -367,6 +375,9 @@ fn download(
             });
             fetch_and_install(client, &grant, chart_id, root, events);
         }
+        Err(e) if e.wants_sign_in() => {
+            let _ = events.send(failed(&e));
+        }
         Err(e) => {
             // Naming the edition we asked for matters: "refused" alone cannot
             // distinguish "you may not have this chart" from "you may not have
@@ -402,7 +413,7 @@ fn fetch_and_install(
         }) {
             Ok(b) => b,
             Err(e) => {
-                let _ = events.send(Event::Failed(e.to_string()));
+                let _ = events.send(failed(&e));
                 return;
             }
         };
@@ -411,7 +422,7 @@ fn fetch_and_install(
         let keys = match client.download(&file.keys_url, &file.keys_sha256, |_, _| {}) {
             Ok(b) => b,
             Err(e) => {
-                let _ = events.send(Event::Failed(e.to_string()));
+                let _ = events.send(failed(&e));
                 return;
             }
         };
@@ -448,7 +459,7 @@ fn list(client: &ShopClient, session: Option<&Session>, events: &Sender<Event>) 
             let _ = events.send(Event::Charts { charts, systems });
         }
         Err(e) => {
-            let _ = events.send(Event::Failed(e.to_string()));
+            let _ = events.send(failed(&e));
         }
     }
 }

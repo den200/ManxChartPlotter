@@ -418,6 +418,7 @@ pub struct RenderState {
     /// The interface size in force this frame ([`crate::render::ui::UiSize::factor`]).
     ui_zoom: f32,
     pick_objects: Vec<crate::pick::PickedObject>,
+    pick_unread: bool,
     /// The query the open bubble is answering.
     pick_shown: u64,
     /// Sequence number of a query the worker has not answered yet.
@@ -1431,6 +1432,7 @@ impl RenderState {
             pick_note: None,
             ui_zoom: 1.0,
             pick_objects: Vec::new(),
+            pick_unread: false,
             pick_shown: 0,
             pick_pending: None,
 
@@ -2595,6 +2597,7 @@ impl RenderState {
                 [self.config.width, self.config.height],
                 crate::render::ui::UiState {
                     picked: self.pick_anchor.map(|_| self.pick_objects.as_slice()),
+                    pick_unread: self.pick_unread,
                     no_charts: self.core.catalog.as_ref().is_none_or(|c| c.charts.is_empty()),
                     view: self.chart_view(),
                     pick_geo,
@@ -3001,6 +3004,7 @@ impl RenderState {
                     self.pick_shown = answer.seq;
                     self.pick_anchor = Some([answer.position[0], answer.position[1]]);
                     self.pick_objects = answer.objects;
+                    self.pick_unread = answer.unread;
                     // Vessels first. A tap that lands on both a ship and the
                     // depth area under it is asking about the ship: the chart
                     // will still be there in a minute and the ship will not.

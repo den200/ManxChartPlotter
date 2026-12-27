@@ -1044,7 +1044,7 @@ impl Core {
                     // manual edit: hold on to the mark, not the index.
                     let steering_to = self.route_follow.as_ref().and_then(|f| {
                         let route = self.route_store.as_ref()?.route(f.route_id)?;
-                        Some((f.route_id, f.marks_ahead(route)))
+                        Some((f.route_id, route.waypoints.clone()))
                     });
                     let count = routes.len();
                     let mut kept_local: Vec<String> = Vec::new();

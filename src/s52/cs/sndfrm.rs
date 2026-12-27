@@ -237,7 +237,7 @@ pub fn sndfrm02(
 ///
 /// Formatting rules (from OpenCPN s52cnsy.cpp:2747-2920):
 /// - < 10: X + optional subscript (feet: rounded, no subscript)
-/// - < 31: XX + optional subscript (feet: rounded, no subscript)
+/// - < 31: XX + optional subscript (feet: cut off, no subscript)
 /// - < 100: XX
 /// - < 1000: XXX
 /// - < 10000: XXXX
@@ -265,12 +265,9 @@ fn format_depth_parts(
     }
 
     if abs_depth < 31.0 {
-        let mut b_2digit = false;
-        if settings.depth_unit == DepthUnit::Feet && depth_value > 0.0 {
-            depth_value = depth_value.round();
-            leading_digit = depth_value.abs().floor() as u32;
-            b_2digit = true;
-        }
+        // In feet no fraction, and never more water than there is: OpenCPN
+        // takes the digits before it rounds.
+        let b_2digit = settings.depth_unit == DepthUnit::Feet;
 
         let fraction = (depth_value.abs() - leading_digit as f64).abs();
         let decimal_digit = if !b_2digit && fraction != 0.0 {
@@ -764,9 +761,16 @@ mod tests {
             ..Default::default()
         };
 
-        // 5.4m -> ~17.7ft, rounded to 18, no decimal in feet < 31ft
+        // 4.8 m = 15.75 ft, 9.3 m = 30.51 ft; and 2 m = 6.56 ft, which is
+        // rounded: s52cnsy.cpp, "Continuation A" and the block after it.
+        for (metres, feet) in [(4.8, 15), (9.3, 30), (2.0, 7), (-4.0, 13)] {
+            let info = sndfrm02(metres, &feature, &settings);
+            assert_eq!((info.whole_part, info.decimal_digit), (feet, None), "{metres} m");
+        }
+
+        // 5.4 m = 17.7 ft
         let info = sndfrm02(5.4, &feature, &settings);
-        assert_eq!(info.whole_part, 18);
+        assert_eq!(info.whole_part, 17);
         assert_eq!(info.decimal_digit, None);
         assert_eq!(info.digit_count, 2);
     }
