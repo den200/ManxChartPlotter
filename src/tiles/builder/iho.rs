@@ -3,7 +3,7 @@
 use s101::{Draw, Item, LineKind, Stroke};
 
 use super::*;
-use crate::iho::{category, priority, tint_name, Drawn, PREFIX};
+use crate::iho::{category, DREDGED_AREA, priority, tint_name, Drawn, PREFIX};
 use crate::render::sectors::{SectorInstance, SECTOR_ARC, SECTOR_LEG};
 
 /// The unit of S-52 line widths, in millimetres. S-101 kept its multiples.
@@ -15,8 +15,6 @@ const TEXT_LINE_MM: f64 = 3.51;
 const LETTER_MM: f64 = 2.0;
 /// A contour shorter than this on the screen gets no label.
 const CONTOUR_LABEL_MM: f64 = 25.0;
-/// The viewing group of the depths of dredged areas.
-const DREDGED_AREA: u32 = 13030;
 
 /// The lists of a tile that its charts add to.
 pub(super) struct Lists<'a> {
@@ -38,12 +36,14 @@ fn line_key(stroke: &Stroke) -> LineStyleKey {
 }
 
 impl TileBuilder<'_> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_drawn(
         &self,
         drawn: &Drawn,
         ctx: &LoadedChartContext<'_>,
         bounds: &TileBounds,
         detailed_coverages: &[[[f64; 2]; 3]],
+        finer: &Finer,
         is_background: bool,
         to: &mut Lists<'_>,
     ) {
@@ -68,7 +68,7 @@ impl TileBuilder<'_> {
         // Two S-101 priorities can be one of Manx's: the lower one first.
         order.sort_by_key(|&i| drawn.features[i].iter().map(|item| item.priority).min());
         for i in order {
-            self.build_drawn_feature(drawn, i, ctx, bounds, detailed_coverages, is_background, to);
+            self.build_drawn_feature(drawn, i, ctx, bounds, detailed_coverages, finer, is_background, to);
         }
     }
 
@@ -80,6 +80,7 @@ impl TileBuilder<'_> {
         ctx: &LoadedChartContext<'_>,
         bounds: &TileBounds,
         detailed_coverages: &[[[f64; 2]; 3]],
+        finer: &Finer,
         is_background: bool,
         to: &mut Lists<'_>,
     ) {
@@ -103,7 +104,7 @@ impl TileBuilder<'_> {
         }
         let colour = |token: &str| engine.get_color_index(token).unwrap_or(0) as u32;
 
-        self.fill(&items, feature, ctx, bounds, detailed_coverages, is_background, to);
+        self.fill(&items, feature, ctx, bounds, finer, is_background, to);
 
         let polylines = |edges: &[u32], above: u8| -> Vec<Vec<[f64; 2]>> {
             let refs = match (&feature.area_geometry, &feature.line_geometry) {
@@ -170,6 +171,7 @@ impl TileBuilder<'_> {
         };
         let position = place.map(|p| self.global_to_vertex(p, bounds));
         let mut sounding = false;
+        let skip_name = is_point && self.skip_buoy_name(s57_code_to_acronym(feature.type_code));
 
         for (pass, (item, scale)) in items.iter().enumerate() {
             let prio = priority(item);
@@ -178,7 +180,7 @@ impl TileBuilder<'_> {
                 Draw::Fill { .. } | Draw::Pattern(_) => {}
                 Draw::Stroke { stroke, edges } => {
                     for line in polylines(edges, item.priority) {
-                        for piece in clip_polyline(&line, bounds) {
+                        for piece in cut(finer, clip_polyline(&line, bounds)) {
                             let piece = crate::tiles::clip::simplify_polyline(&piece, simplify);
                             if piece.len() > 1 {
                                 to.lines.entry(key(line_key(stroke))).or_default().push(local(&piece));
@@ -193,7 +195,7 @@ impl TileBuilder<'_> {
                     };
                     let colour = get_line_style_table().and_then(|t| t.get(&format!("{PREFIX}{name}"))).map_or("CHBLK", |s| s.color_ref.as_str());
                     for line in polylines(&[], item.priority) {
-                        for (piece, start) in clip_polyline_arc(&lc_direction(line), bounds) {
+                        for (piece, start) in cut_arc(finer, clip_polyline_arc(&lc_direction(line), bounds)) {
                             if piece.len() > 1 {
                                 let key = key(LineStyleKey::complex(symbol, colour));
                                 to.styled_lines.entry(key).or_default().push((local(&piece), start as f32));
@@ -239,7 +241,7 @@ impl TileBuilder<'_> {
                 }
                 Draw::Text(text) => {
                     let group = item.groups.iter().find(|g| **g < 100).map_or(0, |g| *g as u8);
-                    let (Some(position), false) = (position, self.should_skip_text(group)) else { continue };
+                    let (Some(position), false) = (position, self.should_skip_text(group) || skip_name && item.groups.contains(&21)) else { continue };
                     // The depth of a dredged area only when it fits in there:
                     // a channel is a chain of small ones.
                     if item.groups.contains(&DREDGED_AREA) && !has_room(text.text.len() as f64 * LETTER_MM) {
@@ -307,7 +309,7 @@ impl TileBuilder<'_> {
         feature: &Feature,
         ctx: &LoadedChartContext<'_>,
         bounds: &TileBounds,
-        detailed_coverages: &[[[f64; 2]; 3]],
+        finer: &Finer,
         is_background: bool,
         to: &mut Lists<'_>,
     ) {
@@ -315,15 +317,11 @@ impl TileBuilder<'_> {
         for (item, _) in items {
             let prio = priority(item);
             let mut colour = None;
+            let mut no_data = false;
             let pattern;
             match &item.draw {
                 Draw::Fill { colour: token, transparency } => {
-                    // "No data" only where no better chart has some.
-                    let centre = area_bounds_global(geom, ctx.info.ref_lat, ctx.info.ref_lon)
-                        .map(|b| [(b.min_x + b.max_x) / 2.0, (b.min_y + b.max_y) / 2.0]);
-                    if token == "NODTA" && centre.is_some_and(|c| point_in_any_triangle(c, detailed_coverages)) {
-                        return;
-                    }
+                    no_data = token == "NODTA";
                     pattern = tint_name(token, *transparency).and_then(|name| crate::render::pattern_id_from_name(&name));
                     if pattern.is_none() {
                         colour = engine.get_color_index(token).map(u32::from);
@@ -351,6 +349,16 @@ impl TileBuilder<'_> {
                     triangle(&triangulate_fan(&clip_triangle(tri, bounds)));
                 }
             });
+            // As in `build_areas`: over a finer chart only the depths and the
+            // land beneath it, and not that nothing is known there.
+            if !finer.is_empty() && (prio >= 2 || no_data) {
+                cut_away(finer, bounds, &mut to.packet.area_vertices, from, |v| (v.position, v.shade), |v, position, shade| {
+                    AreaVertex { position, shade, ..v }
+                });
+                cut_away(finer, bounds, &mut to.packet.pattern_vertices, pattern_from, |v| (v.position, 0.0), |v, position, _| {
+                    crate::render::PatternVertex { position, ..v }
+                });
+            }
             to.areas.push((
                 prio,
                 is_background,

@@ -2276,6 +2276,10 @@ impl RenderState {
         }
         self.update_mariner_symbols();
         self.update_chart_up();
+        // A new day can bring other buoys.
+        if self.s52_engine.as_ref().is_some_and(|e| e.settings.s101 && e.settings.today != crate::iho::today(chrono::Local::now())) {
+            self.apply_display();
+        }
 
         // In tile mode, keep the camera near the loaded chart extent.
         // This prevents panning/gesture glitches from throwing the view outside the

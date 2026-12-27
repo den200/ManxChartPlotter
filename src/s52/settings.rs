@@ -106,6 +106,9 @@ pub struct MarinerSettings {
     /// Draw free S-57 charts by the IHO's S-101 rules (`crate::iho`), to
     /// compare them with this engine. Does nothing without the IHO files.
     pub s101: bool,
+    /// The day on board, `20261225`, for the seasons that S-101 knows. `None`
+    /// without S-101, and when the clock is plainly wrong.
+    pub today: Option<String>,
 }
 
 impl Default for MarinerSettings {
@@ -151,6 +154,7 @@ impl Default for MarinerSettings {
             show_meta_objects: false,
             depth_relief: false,
             s101: false,
+            today: None,
         }
     }
 }

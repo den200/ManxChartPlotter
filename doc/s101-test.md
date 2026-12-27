@@ -36,6 +36,9 @@ Manx differs from the IHO's rules on purpose in this:
 - "by" and "bn" before the names of buoys and beacons are left out.
 - Objects out of their season are not drawn. When the clock is plainly wrong
   all are.
-- Light sectors are half the size, as in the S-52 engine.
+- Light sectors are half the size, as in the S-52 engine, and so is the line of a
+  directional light: the IHO's goes as far as the light.
+- A restriction (`RESTRN`) that the catalogue does not foresee for an area is
+  shown there all the same.
 - The shallow water pattern and the marks for "more information" and "has a
   date" are off, as S-52 has them until asked for.

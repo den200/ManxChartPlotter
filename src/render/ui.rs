@@ -1137,6 +1137,7 @@ impl DisplayView {
         if !pinned("MANX_S101") {
             s.s101 = self.s101;
         }
+        s.today = s.s101.then(|| crate::iho::today(chrono::Local::now())).flatten();
         s
     }
 }

@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use s101::symbols::{colours, Colours, Drawings, Symbol};
 use s101::{Draw, Item, Object, Primitive, Rules, Settings};
@@ -22,7 +22,11 @@ const FOLDER: &str = "s101/iho";
 const SAFETY_HEIGHT: f64 = 20.0;
 
 /// Charts whose drawing is kept. A screen shows a few.
-const KEPT: usize = 64;
+
+/// The viewing group of dredged areas, and that of the depths among texts:
+/// the name of the area is not one.
+pub const DREDGED_AREA: u32 = 13030;
+const DEPTH_TEXT: u32 = 11;
 
 /// What to draw for a chart.
 pub struct Drawn {
@@ -354,13 +358,13 @@ fn settings_for(engine: &S52Engine) -> Settings {
 
 /// The day on board, `20261225`. `None` when the clock is plainly wrong, as
 /// on a Pi that has not found the time yet: then no season is over.
-fn today(now: chrono::DateTime<chrono::Local>) -> Option<String> {
+pub fn today(now: chrono::DateTime<chrono::Local>) -> Option<String> {
     use chrono::Datelike;
     (now.year() >= 2026).then(|| now.format("%Y%m%d").to_string())
 }
 
 /// Makes a text of the rules short enough for a chart.
-fn tidy(text: &mut String, class: &str, feature: &crate::senc::Feature, engine: &S52Engine) {
+fn tidy(text: &mut String, is_dredged_depth: bool, feature: &crate::senc::Feature, engine: &S52Engine) {
     // "by" and "bn" before the names of buoys and beacons say what the
     // symbol shows.
     if let Some(name) = text.strip_prefix("by ").or(text.strip_prefix("bn ")) {
@@ -368,7 +372,7 @@ fn tidy(text: &mut String, class: &str, feature: &crate::senc::Feature, engine: 
     }
     // `4.7m (20250421)`: the year will do, and the depth in the mariner's
     // unit, like the soundings beside it.
-    if let ("DRGARE", Some(depth)) = (class, feature.attribute_float("DRVAL1")) {
+    if let (true, Some(depth)) = (is_dredged_depth, feature.attribute_float("DRVAL1")) {
         let info = crate::s52::sndfrm02(depth, feature, &engine.settings);
         let tenths = info.decimal_digit.map(|d| format!(".{d}")).unwrap_or_default();
         let sign = if depth < 0.0 { "-" } else { "" };
@@ -392,8 +396,9 @@ pub fn draw(chart: &ChartData, engine: &S52Engine, today: Option<&str>) -> Optio
         let object = &cell.objects[i];
         items.retain(|item| is_shown(item, &object.class, engine, today));
         for item in items.iter_mut() {
+            let is_dredged_depth = [DREDGED_AREA, DEPTH_TEXT].iter().all(|g| item.groups.contains(g));
             if let Draw::Text(text) = &mut item.draw {
-                tidy(&mut text.text, &object.class, &chart.features[i], engine);
+                tidy(&mut text.text, is_dredged_depth, &chart.features[i], engine);
             }
         }
         for item in items.iter() {
@@ -412,33 +417,37 @@ pub fn draw(chart: &ChartData, engine: &S52Engine, today: Option<&str>) -> Optio
             }
         }
     }
+    if let Some(first) = drawn.complaints.first() {
+        log::warn!("S-101 rules: {} complaints, the first: {first}", drawn.complaints.len());
+    }
     Some(Drawn { features: drawn.objects, edges, complaints: drawn.complaints })
 }
 
 type Slot = Arc<OnceLock<Option<Arc<Drawn>>>>;
 
+/// The charts that are drawn already, as long as they are loaded, for one
+/// set of settings. By the chart itself and not its file: an update brings
+/// another chart under the same name.
+static KEPT: Mutex<Vec<(Weak<ChartData>, String, Slot)>> = Mutex::new(Vec::new());
+
 /// What to draw for a chart, kept for the next tile. `None` leaves the chart
 /// to the S-52 engine.
-pub fn drawn(id: u64, chart: &ChartData, engine: &S52Engine) -> Option<Arc<Drawn>> {
-    static KEPT_CHARTS: Mutex<Vec<(u64, String, Slot)>> = Mutex::new(Vec::new());
+pub fn drawn(chart: &Arc<ChartData>, engine: &S52Engine) -> Option<Arc<Drawn>> {
     if !engine.settings.s101 || !available() {
         return None;
     }
-    let today = today(chrono::Local::now());
-    let settings = format!("{today:?} {:?}", engine.settings);
+    let settings = format!("{:?}", engine.settings);
     let slot = {
-        let mut kept = KEPT_CHARTS.lock().unwrap();
-        let found = kept.iter().position(|(i, s, _)| *i == id && *s == settings);
-        let entry = found.map(|i| kept.remove(i)).unwrap_or_else(|| (id, settings, Slot::default()));
-        let slot = Arc::clone(&entry.2);
-        // The least recently used is first.
-        kept.push(entry);
-        if kept.len() > KEPT {
-            kept.remove(0);
-        }
-        slot
+        let mut kept = KEPT.lock().unwrap();
+        kept.retain(|(c, s, _)| c.strong_count() > 0 && *s == settings);
+        let found = kept.iter().find(|(c, ..)| std::ptr::eq(c.as_ptr(), Arc::as_ptr(chart)));
+        found.map(|k| Arc::clone(&k.2)).unwrap_or_else(|| {
+            let slot = Slot::default();
+            kept.push((Arc::downgrade(chart), settings, Arc::clone(&slot)));
+            slot
+        })
     };
-    slot.get_or_init(|| draw(chart, engine, today.as_deref()).map(Arc::new)).clone()
+    slot.get_or_init(|| draw(chart, engine, engine.settings.today.as_deref()).map(Arc::new)).clone()
 }
 
 #[cfg(test)]
@@ -520,6 +529,34 @@ mod tests {
         eprintln!("{} features in {:?}", chart.features.len(), start.elapsed());
         assert_eq!(drawn.complaints, Vec::<String>::new());
         assert!(drawn.features.iter().filter(|f| !f.is_empty()).count() > chart.features.len() / 2);
+        // The name of a dredged area is not its depth over again.
+        let texts = |f: &Vec<Item>| f.iter().filter_map(|i| if let Draw::Text(t) = &i.draw { Some(t.text.clone()) } else { None }).collect::<Vec<_>>();
+        let mut named = 0;
+        for (f, items) in chart.features.iter().zip(&drawn.features).filter(|(f, _)| s57_code_to_acronym(f.type_code) == "DRGARE") {
+            if let Some(name) = f.attribute_str("OBJNAM") {
+                assert_eq!(texts(items).iter().filter(|t| t.ends_with(" m") || t.contains(" m (")).count(), 1, "{:?}", texts(items));
+                assert!(texts(items).iter().any(|t| t == name), "{:?}", texts(items));
+                named += 1;
+            }
+        }
+        assert!(named > 0);
+    }
+
+    /// An update puts another chart at the same place, with other objects.
+    #[test]
+    #[ignore = "needs the IHO files: tools/fetch_s101.sh"]
+    fn a_new_edition_gets_a_new_drawing() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/s57-harbour/US5BOSBE.000");
+        let senc = crate::s57::senc_encode::encode(&crate::s57::cell::Cell::open(&path).unwrap());
+        let mut engine = S52Engine::load("assets/s52/chartsymbols.xml").unwrap();
+        engine.settings.s101 = true;
+        let old = Arc::new(ChartData::parse(senc.clone()).unwrap());
+        let first = drawn(&old, &engine).unwrap();
+        assert!(Arc::ptr_eq(&first, &drawn(&old, &engine).unwrap()), "kept for the next tile");
+        let mut new = ChartData::parse(senc).unwrap();
+        new.features.truncate(100);
+        assert_eq!(drawn(&Arc::new(new), &engine).unwrap().features.len(), 100);
+        assert_eq!(first.features.len(), old.features.len());
     }
 
     #[test]
@@ -548,12 +585,12 @@ mod tests {
         for (unit, text) in [(DepthUnit::Meters, "4.7 m (2025)"), (DepthUnit::Feet, "15 ft (2025)"), (DepthUnit::Fathoms, "2.5 fm (2025)")] {
             engine.settings.depth_unit = unit;
             let mut label = "4.7m (20250421)".to_owned();
-            tidy(&mut label, "DRGARE", &area, &engine);
+            tidy(&mut label, true, &area, &engine);
             assert_eq!(label, text);
         }
-        for (long, short) in [("by Middelgrund N", "Middelgrund N"), ("bn 7", "7"), ("Byfjorden", "Byfjorden")] {
+        for (long, short) in [("by Middelgrund N", "Middelgrund N"), ("bn 7", "7"), ("Byfjorden", "Byfjorden"), ("Basin (North)", "Basin (North)")] {
             let mut name = long.to_owned();
-            tidy(&mut name, "BOYLAT", &area, &engine);
+            tidy(&mut name, false, &area, &engine);
             assert_eq!(name, short);
         }
     }

@@ -484,7 +484,9 @@ fn named_attributes(o: &Object, class: &str, catalogue: &Catalogue) -> Vec<(Stri
         }
         let value = renumber(name, value);
         for binding in catalogue.attributes_of(class, name) {
-            let value = if binding.permitted.is_empty() {
+            // A ban holds in an anchorage too, even where the catalogue does
+            // not foresee it, and the rules know all of them.
+            let value = if binding.permitted.is_empty() || name == "RESTRN" {
                 value.clone()
             } else {
                 join(list(&value).filter(|v| binding.permitted.contains(v)))

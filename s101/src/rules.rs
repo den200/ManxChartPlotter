@@ -478,6 +478,35 @@ mod tests {
         assert_eq!(turns[3], 135.0);
     }
 
+    /// RESTRN 7: entry prohibited, 14: to be avoided. Whatever the area, the
+    /// ban is on the chart.
+    #[test]
+    #[ignore = "needs the IHO files: tools/fetch_s101.sh"]
+    fn entry_prohibited_is_shown_in_any_area() {
+        for class in ["ACHARE", "DRGARE", "FAIRWY", "RESARE"] {
+            for ban in ["7", "8", "14"] {
+                let mut sea = Sea::default();
+                let ring = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0], [0.0, 0.0]];
+                sea.add(class, Primitive::Area, &[("RESTRN", ban), ("DRVAL1", "5")], &[1], ring);
+                let items = sea.draw().remove(0);
+                assert!(symbols(&items).iter().any(|s| s.starts_with("ENTRES")), "{class} {ban}: {items:?}");
+            }
+        }
+    }
+
+    /// The line of a directional light, from the light to seaward: ORIENT is
+    /// the bearing as seen from the ship.
+    #[test]
+    #[ignore = "needs the IHO files: tools/fetch_s101.sh"]
+    fn a_directional_light_has_its_line() {
+        let mut sea = Sea::default();
+        let light = [("CATLIT", "1"), ("ORIENT", "270"), ("COLOUR", "1"), ("LITCHR", "2"), ("VALNMR", "12")];
+        sea.add("LIGHTS", Primitive::Point, &light, &[], vec![[0.0, 0.0]]);
+        let items = sea.draw().remove(0);
+        assert!(items.iter().any(|i| matches!(i.draw, Draw::Ray { bearing: 90.0, length: 25.0, .. })), "{items:?}");
+        assert!(!items.iter().any(|i| matches!(&i.draw, Draw::Stroke { .. })), "{items:?}");
+    }
+
     /// Two edges with the same deep water behind them are both drawn.
     #[test]
     #[ignore = "needs the IHO files: tools/fetch_s101.sh"]

@@ -4,6 +4,9 @@
 //! either set something (`FontColor:CHBLK`) or draw something with what is set
 //! (`TextInstruction:Kiel`).
 
+/// The legs of light sectors, in millimetres (the rule LightSectored).
+const LEG_MM: f64 = 25.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
     Solid,
@@ -157,11 +160,11 @@ pub(crate) fn parse(stream: &str) -> Vec<Item> {
                 // name there is that of the whole object.
                 s.edges.extend(part().strip_prefix('E').and_then(|e| e.parse::<u32>().ok()));
             }
-            // The rays with a length on the ground are for lights that are
-            // switched to their full range.
+            // The ray of a directional light is as long as the light reaches,
+            // in metres on the ground. It is drawn like the leg of a sector.
             "AugmentedRay" => {
                 let (_, bearing, unit, length) = (part(), number(part()), part(), number(part()));
-                (s.ray, s.arc) = ((unit == "LocalCRS").then_some((bearing, length)), None);
+                (s.ray, s.arc) = (Some((bearing, if unit == "LocalCRS" { length } else { LEG_MM })), None);
             }
             "ArcByRadius" => {
                 let (_, _, radius, start, sweep) = (part(), part(), number(part()), number(part()), number(part()));

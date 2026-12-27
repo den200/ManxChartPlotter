@@ -1274,6 +1274,7 @@ impl<'a> TileBuilder<'a> {
                     ctx,
                     &bounds,
                     &detailed_coverages,
+                    &finer,
                     is_background,
                     &mut iho::Lists {
                         packet: &mut packet,
@@ -1650,8 +1651,8 @@ impl<'a> TileBuilder<'a> {
 
     /// What to draw for a free chart by the IHO's S-101 rules, if the user
     /// wants that. Kept, so the first call for a chart does the work.
-    pub fn by_iho_rules(&self, info: &ChartInfo, chart: &ChartData, engine: &S52Engine) -> Option<Arc<crate::iho::Drawn>> {
-        ChartCatalog::is_s57(&info.path).then(|| crate::iho::drawn(info.id, chart, engine)).flatten()
+    pub fn by_iho_rules(&self, info: &ChartInfo, chart: &Arc<ChartData>, engine: &S52Engine) -> Option<Arc<crate::iho::Drawn>> {
+        ChartCatalog::is_s57(&info.path).then(|| crate::iho::drawn(chart, engine)).flatten()
     }
 
     pub fn load_chart(&self, info: &ChartInfo) -> Result<Arc<ChartData>, BuildError> {
@@ -4678,6 +4679,17 @@ mod tests {
     /// the right half, and where the depths lie beneath, all of it does.
     #[test]
     fn over_a_finer_chart_a_coarser_one_leaves_no_marks() {
+        coarse_beneath_fine(false);
+    }
+
+    #[test]
+    #[ignore = "needs the IHO files: tools/fetch_s101.sh"]
+    fn nor_does_it_by_the_iho_rules() {
+        assert!(crate::iho::available());
+        coarse_beneath_fine(true);
+    }
+
+    fn coarse_beneath_fine(s101: bool) {
         use crate::senc::{AreaGeometry, BBox, EdgeTable, TriPrim, TriPrimType};
         let tile = TileId::from_mercator(1_200_000.0, 7_500_000.0, 14);
         let b = tile.bounds();
@@ -4720,7 +4732,7 @@ mod tests {
         let coarse = vec![
             coarse_cover,
             area("DEPARE", &deep, whole),
-            area("DRGARE", &[("DRVAL1", 3.0)], [0.2, 0.4, 0.8, 0.6]),
+            area(if s101 { "OBSTRN" } else { "DRGARE" }, &[("DRVAL1", 3.0)], [0.2, 0.4, 0.8, 0.6]),
         ];
         let fine = vec![coverage, area("DEPARE", &deep, [-0.1, -0.1, 0.5, 1.1])];
 
@@ -4737,13 +4749,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let decryptor = Mutex::new(CachedDecryptor::s57_only_in(tmp.path().to_path_buf()));
         let (keys, covers) = (KeyStore::new(), CoverageCache::default());
-        let engine = S52Engine::load(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/s52/chartsymbols.xml")).unwrap();
+        let mut engine = S52Engine::load(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/s52/chartsymbols.xml")).unwrap();
+        engine.settings.s101 = s101;
         let packet = TileBuilder::with_cache(&catalog, &keys, &decryptor, &charts, &covers)
             .with_view_params(crate::tiles::meters_per_pixel(14) as f32, 3.8, 512.0, 512.0, 0.0, 0.0)
             .with_s52_engine(&engine)
             .build_cpu(tile)
             .unwrap();
-        // The coarse chart's dredged area is its only fill above priority 1.
+        // The coarse chart's dredged area, or its foul ground, is its only
+        // fill above priority 1.
         let from = packet.bg_area_priority_offsets[2] as usize;
         let (depths, dredged) = packet.bg_area_vertices.split_at(from);
         let half = size / 2.0;
