@@ -10,6 +10,8 @@ pub(crate) struct RouteSnapshot {
     route_id: uuid::Uuid,
     waypoints: Vec<uuid::Uuid>,
     positions: Vec<(uuid::Uuid, crate::geo::LatLon)>,
+    /// How it was being followed.
+    follow: Option<crate::nav::follow::Following>,
     /// What the edit was, for the Undo button: "Moved WP 3".
     what: String,
 }
@@ -421,7 +423,7 @@ impl Core {
             .route_follow
             .as_ref()
             .filter(|f| f.route_id == id)
-            .and_then(|f| Some(f.marks_ahead(self.route_store.as_ref()?.route(id)?)));
+            .and_then(|_| Some(self.route_store.as_ref()?.route(id)?.waypoints.clone()));
 
         let Some(store) = self.route_store.as_mut() else { return };
         let Some(mut route) = store.route(id).cloned() else { return };
@@ -595,10 +597,19 @@ impl Core {
         if let Some(Err(e)) = saved {
             self.route_not_saved(&e);
         }
+        self.followed_mark_moved(drag.waypoint);
         self.refresh_route_rows();
         self.update_route_following();
         self.needs_redraw = true;
         true
+    }
+
+    fn followed_mark_moved(&mut self, mark: uuid::Uuid) {
+        let Some(follow) = self.route_follow.as_mut() else { return };
+        let route = self.route_store.as_ref().and_then(|s| s.route(follow.route_id));
+        if route.is_some_and(|r| r.waypoints.contains(&mark)) {
+            follow.mark_moved();
+        }
     }
 
     /// The route as it stands, to be kept for Undo before an edit.
@@ -613,6 +624,7 @@ impl Core {
                 .iter()
                 .filter_map(|w| Some((*w, store.waypoints.get(*w)?.position)))
                 .collect(),
+            follow: self.route_follow.clone().filter(|f| f.route_id == id),
             what: what.to_string(),
         })
     }
@@ -634,24 +646,41 @@ impl Core {
     }
 
     /// Take back the last edit made to the route being drawn.
+    /// The mark she is making for, if this route is the one followed.
+    fn steering_to(&self, id: uuid::Uuid) -> Option<uuid::Uuid> {
+        let follow = self.route_follow.as_ref().filter(|f| f.route_id == id)?;
+        follow.target(self.route_store.as_ref()?.route(id)?)
+    }
+
     pub(crate) fn undo_route_edit(&mut self) {
         let Some(snapshot) = self.route_undo.pop() else { return };
-        if let Some(store) = self.route_store.as_mut() {
-            for (id, position) in &snapshot.positions {
-                let moved = store.waypoints.get(*id).is_some_and(|w| w.position != *position);
-                if moved {
-                    store.move_waypoint_unsaved(*id, *position);
-                    if let Some(wp) = store.waypoints.get(*id).cloned() {
-                        let _ = store.update_waypoint(wp);
-                    }
+        for (id, position) in &snapshot.positions {
+            let Some(store) = self.route_store.as_mut() else { break };
+            if store.waypoints.get(*id).is_some_and(|w| w.position != *position) {
+                store.move_waypoint_unsaved(*id, *position);
+                if let Some(wp) = store.waypoints.get(*id).cloned() {
+                    let _ = store.update_waypoint(wp);
                 }
+                self.followed_mark_moved(*id);
             }
         }
         let waypoints = snapshot.waypoints;
+        let leads = self.route_follow.as_ref().is_some_and(|f| f.leg().is_none());
+        let steering_to = self.steering_to(snapshot.route_id).filter(|_| leads);
         self.edit_route(snapshot.route_id, |route| {
             route.waypoints = waypoints;
             true
         });
+        // Making for the mark that led the route, and for the same one before
+        // the edit: what comes back before it is behind her, not new.
+        if let (Some(mut then), Some(mark)) = (snapshot.follow, steering_to) {
+            let store = self.route_store.as_ref();
+            if store.and_then(|s| then.target(s.route(then.route_id)?)) == Some(mark) {
+                then.mark_moved();
+                self.route_follow = Some(then);
+                self.update_route_following();
+            }
+        }
         self.views.routes.undo = self.route_undo.last().map(|s| s.what.clone());
         self.views.routes.selected = None;
     }
