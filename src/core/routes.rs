@@ -80,6 +80,39 @@ pub(crate) fn unique_route_name(store: Option<&crate::nav::RouteStore>) -> Strin
 }
 
 impl Core {
+    /// The notes on the chart.
+    pub(crate) fn notes(&self) -> Vec<crate::render::ui_notes::NoteView> {
+        let marks = self.route_store.iter().flat_map(|s| s.loose_waypoints());
+        marks.map(|w| crate::render::ui_notes::NoteView { id: w.id, at: w.position, text: w.note() }).collect()
+    }
+
+    pub(crate) fn save_note(&mut self, id: uuid::Uuid, at: crate::geo::LatLon, text: &str) {
+        self.change_notes("saved", |store| store.save_note(id, at, text));
+    }
+
+    pub(crate) fn delete_note(&mut self, id: uuid::Uuid) {
+        self.change_notes("deleted", |store| store.delete_waypoint(id));
+    }
+
+    /// Done, the field closes; if it could not be, it stays and says why.
+    fn change_notes(
+        &mut self,
+        what: &str,
+        change: impl FnOnce(&mut crate::nav::RouteStore) -> Result<(), crate::nav::store::StoreError>,
+    ) {
+        self.ensure_route_store();
+        let done = match self.route_store.as_mut() {
+            Some(store) => change(store).map_err(|e| e.to_string()),
+            None => Err(self.views.routes.status.clone()),
+        };
+        match (done, self.views.note.as_mut()) {
+            (Ok(()), _) => self.views.note = None,
+            (Err(e), Some(draft)) => draft.error = format!("The note could not be {what}: {e}"),
+            (Err(e), None) => log::warn!("note not {what}: {e}"),
+        }
+        self.needs_redraw = true;
+    }
+
     /// If a planner pin is armed, fill its field from this tap and disarm.
     /// Answers whether the tap was claimed.
     pub(crate) fn plan_pick_fill(&mut self, at: crate::geo::LatLon) -> bool {

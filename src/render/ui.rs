@@ -41,6 +41,9 @@ pub enum UiAction {
     LogFit,
     LogExport { day: chrono::NaiveDate, csv: bool },
     LogDelete(chrono::NaiveDate),
+    /// Write a note on the chart, or change the words of one.
+    NoteSave { id: uuid::Uuid, lat: f64, lon: f64, text: String },
+    NoteDelete { id: uuid::Uuid },
     /// Close the object-query bubble.
     DismissPick,
     /// The display settings changed: re-apply them and save.
@@ -1341,6 +1344,10 @@ pub struct UiState<'a> {
     pub pick_from_boat: Option<(f64, f64)>,
     /// Its name, when it was looked up by name.
     pub pick_name: Option<&'a str>,
+    /// The note that was tapped, of `notes`.
+    pub pick_note: Option<uuid::Uuid>,
+    /// The notes on the chart.
+    pub notes: Vec<super::ui_notes::NoteView>,
     /// Which query the bubble answers. Each one gets its own window, so a
     /// new tap opens beside itself rather than where the first one did.
     pub pick_id: u64,
@@ -1384,6 +1391,8 @@ impl UiState<'_> {
             pick_geo: None,
             pick_from_boat: None,
             pick_name: None,
+            pick_note: None,
+            notes: Vec::new(),
             pick_id: 0,
             own_ship: None,
             ais: Vec::new(),
@@ -1421,6 +1430,8 @@ pub struct Views {
     /// The menu bar's passage planner.
     pub plan: PlanView,
     pub search: SearchView,
+    /// The note being written on the card of a tap.
+    pub note: Option<super::ui_notes::NoteDraft>,
     /// The boat's specs and polar.
     pub boat: BoatView,
     /// The wind field over the chart.
