@@ -327,8 +327,18 @@ pub fn dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("logbook"))
 }
 
+/// The day a moment belongs to, by the clock on the wall: half of a day's
+/// sail must not land under yesterday because it is still yesterday in
+/// Greenwich.
 pub fn day_of(t: i64) -> NaiveDate {
-    DateTime::from_timestamp(t, 0).unwrap_or_default().date_naive()
+    #[cfg(test)]
+    return day_in(t, &Utc);
+    #[cfg(not(test))]
+    day_in(t, &chrono::Local)
+}
+
+fn day_in(t: i64, zone: &impl chrono::TimeZone) -> NaiveDate {
+    DateTime::from_timestamp(t, 0).unwrap_or_default().with_timezone(zone).date_naive()
 }
 
 pub fn log_path(dir: &Path, day: NaiveDate) -> PathBuf {
@@ -409,14 +419,14 @@ pub fn read_notes(dir: &Path, day: NaiveDate) -> Vec<Note> {
     notes
 }
 
-pub fn add_note(dir: &Path, note: &Note) -> std::io::Result<()> {
+pub fn add_note(dir: &Path, day: NaiveDate, note: &Note) -> std::io::Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(dir)?;
     let line = serde_json::to_string(note).map_err(std::io::Error::other)?;
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(notes_path(dir, day_of(note.t)))?;
+        .open(notes_path(dir, day))?;
     // On a line of its own, whatever a power cut left before it.
     writeln!(f, "\n{line}")?;
     f.sync_data()
@@ -424,7 +434,12 @@ pub fn add_note(dir: &Path, note: &Note) -> std::io::Result<()> {
 
 /// Remove a note (by its exact content), rewriting the day's file.
 pub fn delete_note(dir: &Path, note: &Note) -> std::io::Result<()> {
-    let day = day_of(note.t);
+    // The boat may have changed its time zone since.
+    let its = day_of(note.t);
+    let near = [Some(its), its.pred_opt(), its.succ_opt()];
+    let Some(day) = near.into_iter().flatten().find(|d| read_notes(dir, *d).contains(note)) else {
+        return Ok(());
+    };
     let kept: Vec<String> = read_notes(dir, day)
         .into_iter()
         .filter(|n| n != note)
@@ -449,7 +464,9 @@ pub struct Summary {
     pub first: Option<Sample>,
     pub last: Option<Sample>,
     pub distance_nm: f64,
+    /// Time under way with the logbook running, and the distance in it.
     pub underway_s: i64,
+    underway_nm: f64,
     pub max_sog: Option<f64>,
     pub max_tws: Option<f64>,
     pub max_aws: Option<f64>,
@@ -459,7 +476,7 @@ pub struct Summary {
 impl Summary {
     /// Average over ground while under way.
     pub fn avg_sog(&self) -> Option<f64> {
-        (self.underway_s > 60).then(|| self.distance_nm / (self.underway_s as f64 / 3600.0))
+        (self.underway_s > 60).then(|| self.underway_nm / (self.underway_s as f64 / 3600.0))
     }
 
     pub fn start(&self) -> Option<LatLon> {
@@ -470,6 +487,9 @@ impl Summary {
         self.last.and_then(|s| s.position())
     }
 }
+
+/// Longer than this between two samples, seconds, the logbook was not running.
+const LOG_GAP_S: i64 = 180;
 
 /// Faster than any boat that keeps this logbook, knots.
 const TOO_FAST_KN: f64 = 100.0;
@@ -511,7 +531,7 @@ pub fn summarize(samples: &[Sample]) -> Summary {
         last: samples.last().copied(),
         ..Default::default()
     };
-    let mut last_pos: Option<(LatLon, i64)> = None;
+    let mut last_pos: Option<(LatLon, &Sample)> = None;
     for (i, x) in samples.iter().enumerate() {
         s.max_sog = max(s.max_sog, x.get(Field::Sog));
         s.max_tws = max(s.max_tws, x.get(Field::Tws));
@@ -520,17 +540,26 @@ pub fn summarize(samples: &[Sample]) -> Summary {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // Stopped, the position wanders with the GPS and the anchor chain,
+        // miles of it in a night.
+        let stopped = |x: &Sample| x.get(Field::Sog).is_some_and(|v| v < MOVING_KN);
+        let mut run = 0.0;
         if let Some(p) = x.position() {
-            if let Some(d) = last_pos.and_then(|q| sailed(q, (p, x.t))) {
-                s.distance_nm += d / crate::geo::METRES_PER_NM;
+            if let Some((q, before)) = last_pos {
+                let resting = stopped(x) && x.t - before.t <= LOG_GAP_S && stopped(before);
+                if !resting {
+                    run = sailed((q, before.t), (p, x.t)).unwrap_or(0.0) / crate::geo::METRES_PER_NM;
+                }
             }
-            last_pos = Some((p, x.t));
+            last_pos = Some((p, x));
         }
+        s.distance_nm += run;
         // Time under way: a sample moving, and not after a gap in the log.
         if i > 0 {
             let dt = x.t - samples[i - 1].t;
-            if (1..=180).contains(&dt) && x.get(Field::Sog).is_some_and(|v| v >= MOVING_KN) {
+            if (1..=LOG_GAP_S).contains(&dt) && x.get(Field::Sog).is_some_and(|v| v >= MOVING_KN) {
                 s.underway_s += dt;
+                s.underway_nm += run;
             }
         }
     }
@@ -659,7 +688,7 @@ impl Recorder {
     pub fn offer(&mut self, s: Sample, now: Instant) -> bool {
         let day = day_of(s.t);
         if self.day != Some(day) {
-            // Midnight UTC, or the first sample since starting: finish the
+            // Midnight, or the first sample since starting: finish the
             // old day's file and pick up the new one where it left off.
             self.flush();
             // What the old day could not write must not be counted against
@@ -976,6 +1005,35 @@ mod tests {
         assert_eq!(track(&night).len(), 1);
     }
 
+    /// Six in the evening in Auckland is six in the morning in Greenwich, and
+    /// one in the morning in Copenhagen still the day before there.
+    #[test]
+    fn a_day_is_the_one_on_the_boats_own_clock() {
+        let zone = |hours: i32| chrono::FixedOffset::east_opt(hours * 3600).unwrap();
+        let at = |text: &str| DateTime::parse_from_rfc3339(text).unwrap().timestamp();
+        let date = |d| NaiveDate::from_ymd_opt(2026, 6, d).unwrap();
+        assert_eq!(day_in(at("2026-06-10T08:00:00+12:00"), &zone(12)), date(10));
+        assert_eq!(day_in(at("2026-06-10T01:00:00+02:00"), &zone(2)), date(10));
+        assert_eq!(day_in(at("2026-06-10T23:00:00-08:00"), &zone(-8)), date(10));
+    }
+
+    /// Eight hours at anchor, swinging 20 m, are not a passage; and the
+    /// average is over the hours the logbook ran.
+    #[test]
+    fn swinging_at_anchor_is_not_distance_sailed() {
+        let swing = |i: i64| 57.0 + if i % 2 == 0 { 0.0 } else { 20.0 / 111_120.0 };
+        let night: Vec<_> = (0..480).map(|i| sample(1_790_000_000 + 60 * i, swing(i), 11.0, 0.1, 0.0)).collect();
+        assert_eq!(summarize(&night).distance_nm, 0.0);
+        // An hour at 6 kn, ten hours with Manx closed, 60 NM on, another.
+        let hour = |t: i64, lat: f64| {
+            (0..=60).map(move |i| sample(1_790_000_000 + t + 60 * i, lat + 0.1 * i as f64 / 60.0, 11.0, 6.0, 0.0))
+        };
+        let passage: Vec<_> = hour(0, 57.0).chain(hour(11 * 3600, 58.1)).collect();
+        let s = summarize(&passage);
+        assert!((s.distance_nm - 72.0).abs() < 0.2, "{}", s.distance_nm);
+        assert!((s.avg_sog().unwrap() - 6.0).abs() < 0.02, "{:?}", s.avg_sog());
+    }
+
     /// A Pi finds the network and its clock goes back an hour: the hour is
     /// recorded, not waited out.
     #[test]
@@ -1027,12 +1085,12 @@ mod tests {
         let dir = scratch("cut-note");
         let note = |t, text: &str| Note { t, lat: None, lon: None, text: text.into() };
         let (first, last) = (note(1_790_000_000, "Tea"), note(1_790_000_600, "Reefed"));
-        add_note(&dir, &first).unwrap();
+        add_note(&dir, day_of(first.t), &first).unwrap();
         let path = notes_path(&dir, day_of(first.t));
         let mut bytes = std::fs::read(&path).unwrap();
         bytes.extend(b"{\"t\":1790000300,\"text\":\"L\xc3");
         std::fs::write(&path, bytes).unwrap();
-        add_note(&dir, &last).unwrap();
+        add_note(&dir, day_of(last.t), &last).unwrap();
         assert_eq!(read_notes(&dir, day_of(first.t)), vec![first, last]);
     }
 
@@ -1041,13 +1099,18 @@ mod tests {
         let dir = scratch("notes");
         let n1 = Note { t: 1_790_000_000, lat: Some(57.0), lon: Some(10.0), text: "Reefed, wind 22 kn".into() };
         let n2 = Note { t: 1_790_000_600, lat: None, lon: None, text: "Tea".into() };
-        add_note(&dir, &n2).unwrap();
-        add_note(&dir, &n1).unwrap();
         let day = day_of(n1.t);
+        add_note(&dir, day, &n2).unwrap();
+        add_note(&dir, day, &n1).unwrap();
         assert_eq!(read_notes(&dir, day), vec![n1.clone(), n2.clone()]);
         assert_eq!(days(&dir), vec![day]);
         delete_note(&dir, &n1).unwrap();
         assert_eq!(read_notes(&dir, day), vec![n2]);
+        // One written when the boat's clock was in another zone.
+        let day_before = day.pred_opt().unwrap();
+        add_note(&dir, day_before, &n1).unwrap();
+        delete_note(&dir, &n1).unwrap();
+        assert!(read_notes(&dir, day_before).is_empty());
         let gpx = to_gpx(day, &[sample(n1.t, 57.0, 10.0, 1.0, 0.0)], &[n1]);
         assert!(gpx.contains("<name>Reefed, wind 22 kn</name>"));
         assert!(crate::nav::gpx::parse(&gpx).is_ok());

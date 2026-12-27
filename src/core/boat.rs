@@ -12,7 +12,7 @@ impl Core {
     pub(crate) fn log_sample(&self) -> Option<crate::nav::logbook::Sample> {
         use crate::nav::logbook::{Field, Sample};
         let own = &self.fleet.own;
-        let fresh = |path: &str| own.get(path).filter(|r| !r.is_stale()).and_then(|r| r.number());
+        let fresh = |path: &str| own.number_within(path, crate::signalk::state::stale_after(path));
         const KN: f64 = 3600.0 / 1852.0;
         let mut s = Sample::new(chrono::Utc::now().timestamp());
         if let Some((at, true)) = self.own_fix() {
@@ -21,7 +21,7 @@ impl Core {
         }
         s.set(Field::Sog, fresh("navigation.speedOverGround").map(|v| v * KN));
         s.set(Field::Cog, fresh("navigation.courseOverGroundTrue").map(f64::to_degrees));
-        s.set(Field::Heading, fresh("navigation.headingTrue").map(f64::to_degrees));
+        s.set(Field::Heading, own.compass_live().map(|h| h.to_degrees().rem_euclid(360.0)));
         s.set(Field::Stw, fresh("navigation.speedThroughWater").map(|v| v * KN));
         s.set(Field::Depth, self.depth_under_boat().map(|d| d.metres));
         s.set(Field::Aws, fresh("environment.wind.speedApparent").map(|v| v * KN));
@@ -46,12 +46,16 @@ impl Core {
             }
             Some(d) => {
                 let end = logbook::read_day(self.logbook.dir(), d).last().map(|s| s.t).unwrap_or_else(|| {
-                    d.and_hms_opt(12, 0, 0).map(|t| t.and_utc().timestamp()).unwrap_or_default()
+                    d.and_hms_opt(12, 0, 0)
+                        .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
+                        .map(|t| t.timestamp())
+                        .unwrap_or_default()
                 });
                 Note { t: end, lat: None, lon: None, text }
             }
         };
-        match logbook::add_note(self.logbook.dir(), &note) {
+        let day = day.unwrap_or_else(|| logbook::day_of(note.t));
+        match logbook::add_note(self.logbook.dir(), day, &note) {
             Ok(()) => self.log_state.message = None,
             Err(e) => self.log_state.message = Some(format!("Could not save the note: {e}")),
         }

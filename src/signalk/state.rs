@@ -22,6 +22,15 @@ use super::delta::{Delta, Value};
 /// stopped, and the number on screen is a memory rather than a measurement.
 pub const STALE_AFTER: Duration = Duration::from_secs(5);
 
+/// How long a reading of this kind stands. The weather and the tanks change
+/// over hours, and their sensors report by the minute.
+pub fn stale_after(path: &str) -> Duration {
+    let slow = path.starts_with("tanks.")
+        || path.starts_with("environment.")
+            && ["temperature", "pressure", "humidity"].iter().any(|kind| path.to_ascii_lowercase().ends_with(kind));
+    if slow { Duration::from_secs(300) } else { STALE_AFTER }
+}
+
 #[derive(Debug, Clone)]
 pub struct Reading {
     pub value: Value,
@@ -180,14 +189,19 @@ impl Vessel {
     /// `limit`: a compass that has died gives way to one that has not. The
     /// variation may be any age — it changes over miles, not seconds.
     pub fn heading_within(&self, limit: Duration) -> Option<f64> {
-        if let Some(h) = self.number_within("navigation.headingTrue", limit) {
-            return Some(h);
-        }
-        let magnetic = self.number_within("navigation.headingMagnetic", limit);
-        if let (Some(m), Some(variation)) = (magnetic, self.number("navigation.magneticVariation")) {
-            return Some(m + variation);
-        }
-        self.number_within("navigation.courseOverGroundTrue", limit)
+        self.compass_within(limit).or_else(|| self.number_within("navigation.courseOverGroundTrue", limit))
+    }
+
+    fn compass_within(&self, limit: Duration) -> Option<f64> {
+        self.number_within("navigation.headingTrue", limit).or_else(|| {
+            let magnetic = self.number_within("navigation.headingMagnetic", limit)?;
+            Some(magnetic + self.number("navigation.magneticVariation")?)
+        })
+    }
+
+    /// The true heading while a compass gives one.
+    pub fn compass_live(&self) -> Option<f64> {
+        self.compass_within(STALE_AFTER)
     }
 
     /// The server's clock is about to be judged afresh: what is held keeps
@@ -368,6 +382,16 @@ mod tests {
     /// The other half, without which `is_stale` could answer `false` for
     /// ever and the test above would still pass: a reading older than the
     /// limit is stale, one comfortably inside it is not.
+    #[test]
+    fn a_barometer_that_reports_by_the_minute_is_not_dead() {
+        for path in ["environment.outside.pressure", "environment.water.temperature", "environment.inside.relativeHumidity", "tanks.fuel.0.currentLevel"] {
+            assert!(stale_after(path) >= Duration::from_secs(120), "{path}");
+        }
+        for path in ["navigation.position", "environment.depth.belowKeel", "environment.wind.speedApparent", "propulsion.port.temperature"] {
+            assert_eq!(stale_after(path), STALE_AFTER, "{path}");
+        }
+    }
+
     #[test]
     fn a_reading_that_has_gone_quiet_is_stale() {
         assert!(reading_from(STALE_AFTER + Duration::from_secs(1), 3.0).is_stale());
