@@ -595,6 +595,7 @@ impl Core {
         let set = self.wx_settings();
         let (safety, assumed) = self.safety_from_boat();
         self.replanning = true;
+        self.replan_outdated = false;
         self.replan_asked = asked;
         self.replanned_at = Some(chrono::Utc::now());
         if asked {
@@ -662,13 +663,30 @@ impl Core {
         self.needs_redraw = true;
     }
 
+    /// In ten minutes, not in three hours.
+    pub(crate) fn look_again_soon(&mut self) {
+        self.replanned_at = Some(chrono::Utc::now() - chrono::Duration::minutes(170));
+    }
+
     pub(crate) fn take_replanned(&mut self, followed: uuid::Uuid, answer: Result<crate::nav::wxroute::Replanned, String>) {
         use crate::nav::wxroute::Replanned;
         use crate::render::ui::RerouteView;
         self.replanning = false;
+        if std::mem::take(&mut self.replan_outdated) && self.route_follow.as_ref().map(|f| f.route_id) == Some(followed) {
+            // Looked for from the route as it was: once more, for the crew
+            // if they asked.
+            let asked = std::mem::take(&mut self.replan_asked);
+            self.look_again_soon();
+            if asked {
+                self.views.weather.busy = false;
+                self.views.weather.status.clear();
+                self.spawn_replan(true);
+            }
+            return;
+        }
         if matches!(&answer, Err(e) if e == CANCELLED) {
             // Another plan was asked for, or none: look again before long.
-            self.replanned_at = Some(chrono::Utc::now() - chrono::Duration::minutes(170));
+            self.look_again_soon();
             self.replan_asked = false;
             return;
         }
@@ -1077,7 +1095,10 @@ impl Core {
                         if let (Some(follow), Some(route)) =
                             (self.route_follow.as_mut(), route)
                         {
-                            follow.retarget(&route, &ahead);
+                            if route.waypoints != ahead {
+                                follow.retarget(&route, &ahead);
+                                self.followed_route_changed();
+                            }
                         }
                     }
                 }

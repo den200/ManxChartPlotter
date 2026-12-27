@@ -89,6 +89,8 @@ pub struct Core {
     /// A followed route is being held against the newest forecast, and when
     /// that was last done.
     pub(crate) replanning: bool,
+    /// The route was changed while it was: the answer is of no use.
+    pub(crate) replan_outdated: bool,
     /// The crew wait for its answer.
     pub(crate) replan_asked: bool,
     pub(crate) replanned_at: Option<chrono::DateTime<chrono::Utc>>,
@@ -173,6 +175,7 @@ impl Core {
             route_net_jobs: 0,
             ready_plans: Vec::new(),
             replanning: false,
+            replan_outdated: false,
             replan_asked: false,
             replanned_at: None,
             place_names: Default::default(),

@@ -41,11 +41,15 @@ pub struct Following {
     pub config: FollowConfig,
     /// The way to the route's first mark, for a boat not there yet.
     start: ToStart,
-    /// Set by an edit until the next mark is reached: where she was at the
-    /// first position after it. The leg to the mark is another now, and what
-    /// was abeam of the old one says nothing. She has passed it once she is
-    /// past it coming from here.
-    edited: Option<Option<LatLon>>,
+    /// The mark this leg ends at is behind her: she reached the route's end,
+    /// or an edit left nothing ahead. A mark added after it is the next one.
+    done: bool,
+    /// Where she was at the last position.
+    last: Option<LatLon>,
+    /// Set by an edit that changed the leg she is on: where she was. If she
+    /// was beyond the mark by the new leg, that is the edit's doing: she has
+    /// passed it once she is past it coming from here.
+    seen_from: Option<LatLon>,
 }
 
 /// A route is entered at its beginning: steered straight to its second mark,
@@ -55,10 +59,7 @@ enum ToStart {
     /// No position yet to tell.
     Unknown,
     /// Steering to the first mark, from here.
-    From(LatLon),
-    /// Steering to it because an edit made the mark she was making for the
-    /// first of the route: from where, once there is a position.
-    Held(Option<LatLon>),
+    From(Option<LatLon>),
     Reached,
 }
 
@@ -67,7 +68,8 @@ enum ToStart {
 /// A route can pass a mark twice, so the marks alone do not tell. The two
 /// lists are laid beside one another so that most of them match in order;
 /// what is left over was moved. In doubt, a mark is the later one: one that
-/// is still ahead.
+/// is still ahead. And a new mark where an old one is gone is that one, in
+/// another place: a route fetched again has no other way to say so.
 fn places_before(now: &[Uuid], before: &[Uuid]) -> Vec<Option<usize>> {
     let (n, m) = (now.len(), before.len());
     // The most that match, in order, of the first `i` and the first `j`.
@@ -83,20 +85,32 @@ fn places_before(now: &[Uuid], before: &[Uuid]) -> Vec<Option<usize>> {
     }
     let mut was = vec![None; n];
     let mut used = vec![false; m];
+    let mut matched = vec![(n, m)];
     let (mut i, mut j) = (n, m);
     while i > 0 && j > 0 {
         if now[i - 1] == before[j - 1] {
-            (was[i - 1], used[j - 1]) = (Some(j - 1), true);
             (i, j) = (i - 1, j - 1);
+            (was[i], used[j]) = (Some(j), true);
+            matched.push((i, j));
         } else if most[i - 1][j] >= most[i][j - 1] {
             i -= 1;
         } else {
             j -= 1;
         }
     }
-    for i in (0..n).filter(|&i| was[i].is_none()).collect::<Vec<_>>() {
-        if let Some(j) = (0..m).rev().find(|&j| !used[j] && before[j] == now[i]) {
-            (was[i], used[j]) = (Some(j), true);
+    for i in 0..n {
+        if was[i].is_none() {
+            was[i] = (0..m).rev().find(|&j| !used[j] && before[j] == now[i]);
+            was[i].into_iter().for_each(|j| used[j] = true);
+        }
+    }
+    // Between two that match, from the later one back.
+    for (k, &(end_i, end_j)) in matched.iter().enumerate() {
+        let (from_i, from_j) = matched.get(k + 1).map_or((0, 0), |&(i, j)| (i + 1, j + 1));
+        let gone = (from_j..end_j).rev().filter(|&j| !used[j]).collect::<Vec<_>>();
+        let new = (from_i..end_i).rev().filter(|&i| was[i].is_none()).collect::<Vec<_>>();
+        for (i, j) in new.into_iter().zip(gone) {
+            was[i] = Some(j);
         }
     }
     was
@@ -147,7 +161,9 @@ impl Following {
             leg: 0,
             config,
             start: ToStart::Unknown,
-            edited: None,
+            done: false,
+            last: None,
+            seen_from: None,
         })
     }
 
@@ -161,15 +177,62 @@ impl Following {
 
     /// The leg she is on: none on the way to the route's start.
     pub fn leg(&self) -> Option<usize> {
-        (!matches!(self.start, ToStart::From(_) | ToStart::Held(_))).then_some(self.leg)
+        (!matches!(self.start, ToStart::From(_))).then_some(self.leg)
+    }
+
+    /// Whether the mark she makes for is behind her: nothing is left ahead.
+    pub fn done(&self) -> bool {
+        self.done
+    }
+
+    /// A position while there is no route to steer by.
+    pub fn seen(&mut self, position: LatLon) {
+        self.last = Some(position);
     }
 
     /// A mark of the route was put in another place.
-    pub fn mark_moved(&mut self) {
-        self.edited = Some(None);
-        if let ToStart::From(at) = self.start {
-            self.start = ToStart::Held(Some(at));
+    pub fn mark_moved(&mut self, route: &Route, mark: Uuid) {
+        if !route.waypoints.contains(&mark) {
+            return;
         }
+        match self.start {
+            ToStart::From(_) if route.waypoints.first() == Some(&mark) => self.make_for_the_start(),
+            ToStart::From(_) => self.seen_from = self.seen_from.or(self.last),
+            _ => {
+                let Some(leg) = route.legs.get(self.leg) else { return };
+                if leg.to == mark {
+                    (self.done, self.seen_from) = (false, self.last);
+                } else if leg.from == mark {
+                    self.seen_from = self.seen_from.or(self.last);
+                }
+            }
+        }
+    }
+
+    /// To the route's first mark, from where she is.
+    fn make_for_the_start(&mut self) {
+        (self.leg, self.done) = (0, false);
+        (self.start, self.seen_from) = (ToStart::From(self.last), self.last);
+    }
+
+    /// An edit is undone, and she has passed nothing since: she is where she
+    /// was on the route before it, as this follower had it. `now` is how she
+    /// was followed until the Undo, `steered_to` the mark she was making for,
+    /// unless the Undo moved it; `route` is as it was before the edit.
+    pub fn resumed(mut self, route: &Route, now: &Following, steered_to: Option<Uuid>) -> Option<Following> {
+        if self.start == ToStart::Unknown {
+            return None;
+        }
+        (self.last, self.seen_from) = (now.last, now.last);
+        if self.target(route) == steered_to {
+            self.seen_from = now.seen_from.or(now.last);
+            self.done = now.done;
+            if self.done && self.leg + 1 < route.legs.len() {
+                // Reached as the end of the route, and it goes on again.
+                (self.leg, self.done, self.seen_from) = (self.leg + 1, false, now.last);
+            }
+        }
+        Some(self)
     }
 
     /// Re-point the follower after the route's waypoint list was edited;
@@ -188,50 +251,53 @@ impl Following {
         if now == before {
             return;
         }
-        self.edited = Some(None);
         let turned = now.iter().eq(before.iter().rev());
         match self.start {
             // With no position yet nothing is behind her.
             ToStart::Unknown if self.leg == 0 => return,
             // Not at the route's start yet: she goes to whichever it is now.
-            ToStart::From(at) | ToStart::Held(Some(at)) if now.first() == before.first() => {
-                self.start = ToStart::Held(Some(at));
+            ToStart::From(_) if turned => {
+                (self.start, self.seen_from) = (ToStart::Unknown, None);
                 return;
             }
-            ToStart::Held(None) if now.first() == before.first() => return,
-            ToStart::From(_) => {
-                self.start = if turned { ToStart::Unknown } else { ToStart::Held(None) };
+            ToStart::From(_) if now.first() == before.first() => {
+                self.seen_from = self.seen_from.or(self.last);
                 return;
             }
-            // That mark ends the route now.
-            ToStart::Held(_) if turned => {
-                (self.leg, self.start) = (route.legs.len().saturating_sub(1), ToStart::Reached);
-                return;
-            }
-            ToStart::Held(_) => {
-                self.start = ToStart::Held(None);
-                return;
-            }
+            ToStart::From(_) => return self.make_for_the_start(),
             ToStart::Unknown | ToStart::Reached => {}
         }
+        let leg_of = |list: &[Uuid], leg: usize| (list.get(leg).copied(), list.get(leg + 1).copied());
+        let old = leg_of(before, self.leg);
         if turned {
             self.leg = route.legs.len().saturating_sub(self.leg + 1);
+            (self.done, self.seen_from) = (false, self.last);
             return;
         }
         let was = places_before(now, before);
-        let Some(mut next) = was.iter().position(|w| w.is_some_and(|w| w > self.leg)) else {
+        let behind = self.leg + usize::from(self.done);
+        let ahead = was.iter().position(|w| w.is_some_and(|w| w > behind));
+        // With none of them left, what was put after the last one known.
+        let after = was.iter().rposition(|w| w.is_some()).map_or(0, |i| i + 1);
+        if let Some(mut next) = ahead.or(Some(after).filter(|&i| i < now.len())) {
+            while next > 0 && was[next - 1].is_none() {
+                next -= 1;
+            }
+            if next == 0 {
+                // It leads the route now, and no leg ends there.
+                return self.make_for_the_start();
+            }
+            (self.leg, self.done) = (next - 1, false);
+        } else {
             // Nothing left ahead: the end of the route as it is.
             self.leg = route.legs.len().saturating_sub(1);
-            return;
-        };
-        while next > 0 && was[next - 1].is_none() {
-            next -= 1;
+            self.done = !route.legs.is_empty();
         }
-        if next == 0 {
-            // It leads the route now, and no leg ends there.
-            (self.leg, self.start) = (0, ToStart::Held(None));
-        } else {
-            self.leg = next - 1;
+        let new = leg_of(now, self.leg);
+        if new.1 != old.1 {
+            self.seen_from = self.last;
+        } else if new.0 != old.0 {
+            self.seen_from = self.seen_from.or(self.last);
         }
     }
 
@@ -246,29 +312,33 @@ impl Following {
             return None;
         }
         let first = set.get(*route.waypoints.first()?)?;
-        let (off_m, back) = geo::range_bearing(first.position, position);
+        let (off_m, _) = geo::range_bearing(first.position, position);
         let radius_nm = first.arrival_radius_nm.unwrap_or(self.config.default_arrival_radius_nm);
         // The first leg with a length says which way the route goes.
         let onward = route.legs.iter().filter_map(|l| set.get(l.to)).find(|w| geo::distance_m(first.position, w.position) > 1.0);
-        let short_of_it = onward.is_some_and(|next| {
-            let ahead = geo::range_bearing(first.position, next.position).1;
-            off_m / METRES_PER_NM > radius_nm
-                && match self.start {
-                    ToStart::Held(None) => true,
-                    // Like any mark: until she is past it.
-                    ToStart::Held(Some(from)) => (back - geo::range_bearing(first.position, from).1).cos() > 0.0,
-                    _ => (back - ahead).cos() < 0.0,
-                }
-        });
+        let short = |at: LatLon| {
+            onward.is_some_and(|next| {
+                let ahead = geo::range_bearing(first.position, next.position).1;
+                (geo::range_bearing(first.position, at).1 - ahead).cos() < 0.0
+            })
+        };
+        self.seen_from = self.seen_from.filter(|at| !short(*at));
+        let short_of_it = onward.is_some()
+            && off_m / METRES_PER_NM > radius_nm
+            && match self.seen_from {
+                // Like any mark: until she is past it.
+                Some(at) => !passed_abeam(at, first.position, position),
+                None => short(position),
+            };
         if !short_of_it {
-            self.start = ToStart::Reached;
+            (self.start, self.seen_from) = (ToStart::Reached, None);
             return None;
         }
         let from = match self.start {
-            ToStart::From(at) | ToStart::Held(Some(at)) => at,
+            ToStart::From(Some(at)) => at,
             _ => position,
         };
-        self.start = if matches!(self.start, ToStart::Held(_)) { ToStart::Held(Some(from)) } else { ToStart::From(from) };
+        self.start = ToStart::From(Some(from));
         let (dtw_m, btw) = geo::range_bearing(position, first.position);
         let dtw_nm = dtw_m / METRES_PER_NM;
         Some(Guidance {
@@ -276,7 +346,7 @@ impl Following {
             from: first.id,
             to: first.id,
             to_name: first.name.clone(),
-            xte_nm: if geo::distance_m(from, first.position) > 1.0 { cross_track_nm(from, first.position, position) } else { 0.0 },
+            xte_nm: cross_track_nm(from, first.position, position),
             btw_deg: btw.to_degrees(),
             dtw_nm,
             bod_deg: geo::range_bearing(from, first.position).1.to_degrees(),
@@ -304,6 +374,7 @@ impl Following {
         sog_kt: Option<f64>,
         cog_deg: Option<f64>,
     ) -> Option<Guidance> {
+        self.last = Some(position);
         if route.id != self.route_id || route.legs.is_empty() {
             return None;
         }
@@ -311,10 +382,6 @@ impl Following {
         let toward = |btw_deg: f64| Some(sog_kt? * (cog_deg? - btw_deg).to_radians().cos());
         if let Some(g) = self.to_start(route, set, position) {
             return Some(Guidance { vmg_kt: toward(g.btw_deg), sog_kt, ..g });
-        }
-
-        if self.edited == Some(None) {
-            self.edited = Some(Some(position));
         }
 
         // Advance through any arrival circles we are already inside.
@@ -336,25 +403,30 @@ impl Following {
                 // that passes the mark outside its circle has still passed it.
                 // Not for the last mark: the route ends by arriving, and
                 // sailing past the end is something the crew should see.
+                let beyond = |at: LatLon| {
+                    set.get(leg.from).is_some_and(|from| {
+                        // Two marks in one place: the first was passed to
+                        // get here, and so was the second.
+                        geo::distance_m(from.position, to.position) <= 1.0
+                            || passed_abeam(from.position, to.position, at)
+                    })
+                };
+                self.seen_from = self.seen_from.filter(|at| beyond(*at));
                 let passed = !last
-                    && match self.edited.flatten() {
+                    && match self.seen_from {
                         Some(at) => passed_abeam(at, to.position, position),
-                        None => set.get(leg.from).is_some_and(|from| {
-                            // Two marks in one place: the first was passed to
-                            // get here, and so was the second.
-                            geo::distance_m(from.position, to.position) <= 1.0
-                                || passed_abeam(from.position, to.position, position)
-                        }),
+                        None => beyond(position),
                     };
                 if !passed {
                     break;
                 }
             } else if last {
                 finished = true;
+                self.done = true;
                 break;
             }
             self.leg += 1;
-            self.edited = None;
+            self.seen_from = None;
         }
 
         let leg = &route.legs[self.leg];
@@ -425,7 +497,11 @@ fn passed_abeam(from: LatLon, to: LatLon, at: LatLon) -> bool {
 fn cross_track_nm(from: LatLon, to: LatLon, at: LatLon) -> f64 {
     const R: f64 = 6_371_008.8;
     let (d13_m, theta13) = geo::range_bearing(from, at);
-    let (_, theta12) = geo::range_bearing(from, to);
+    let (d12_m, theta12) = geo::range_bearing(from, to);
+    if d12_m <= 1.0 {
+        // Two marks in one place have no line between them.
+        return 0.0;
+    }
     let xte_m = ((d13_m / R).sin() * (theta13 - theta12).sin()).asin() * R;
     xte_m / METRES_PER_NM
 }
@@ -434,10 +510,9 @@ fn cross_track_nm(from: LatLon, to: LatLon, at: LatLon) -> f64 {
 /// Positive to starboard of the leg.
 ///
 /// A rhumb line is straight on the Mercator chart, so the distance is
-/// measured there and brought back to the ground by the Mercator scale at
-/// the boat, cos(latitude). Exact for the small distances XTE is about.
+/// measured there, square to it, and brought back to the ground by the scale
+/// at the boat. Exact for the small distances XTE is about.
 fn rhumb_cross_track_nm(from: LatLon, to: LatLon, at: LatLon) -> f64 {
-    const R: f64 = 6_371_008.8;
     let north = |p: LatLon| (std::f64::consts::FRAC_PI_4 + p.lat.to_radians() / 2.0).tan().ln();
     // East of `from`, the short way round.
     let east = |p: LatLon| (p.lon - from.lon + 180.0).rem_euclid(360.0).to_radians() - std::f64::consts::PI;
@@ -449,7 +524,9 @@ fn rhumb_cross_track_nm(from: LatLon, to: LatLon, at: LatLon) -> f64 {
     }
     // x east, y north: a positive cross product puts the boat to port.
     let off = -(lx * py - ly * px) / length;
-    off * at.lat.to_radians().cos() * R / METRES_PER_NM
+    let lat = at.lat.to_radians();
+    let (north_r, east_r) = super::model::earth_radii(lat);
+    off * lat.cos() * (ly / length * east_r).hypot(lx / length * north_r) / METRES_PER_NM
 }
 
 #[cfg(test)]
@@ -527,6 +604,9 @@ mod tests {
         let mid = LatLon::new(56.0, 11.0 + dlon / 2.0);
 
         let mut f = Following::start(&route, FollowConfig::default()).unwrap();
+        let g = f.update(&route, &set, mid, None, None).unwrap();
+        assert!(g.xte_nm.abs() * METRES_PER_NM < 0.5, "as drawn on the chart: {}", g.xte_nm);
+        route.legs[0].kind = LegKind::GreatCircle;
         let g = f.update(&route, &set, mid, None, None).unwrap();
         let great_m = g.xte_nm * METRES_PER_NM;
         assert!((great_m - 90.0).abs() < 2.0, "great circle: {great_m} m");

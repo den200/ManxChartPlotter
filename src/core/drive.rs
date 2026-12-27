@@ -1,7 +1,7 @@
 //! Manx driven by a program: a boat with its own folders, readings, buttons
 //! and restarts, and what must hold after every one of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use super::Core;
@@ -837,4 +837,362 @@ fn turned_round_she_goes_back_the_way_she_came() {
         b.at(at);
         assert_eq!(b.steering_to(), Some(marks[to]), "{at:?}");
     }
+}
+
+/// Follow a route sailed so far, its editor open.
+fn under_way(points: &[LatLon], sailed: &[LatLon]) -> (Boat, uuid::Uuid, Vec<uuid::Uuid>) {
+    let mut b = Boat::new();
+    let id = b.draw(points);
+    b.at(sailed[0]);
+    b.act(UiAction::RouteActivate { route_id: id });
+    sailed.iter().for_each(|p| b.at(*p));
+    b.act(UiAction::RouteEdit { route_id: Some(id) });
+    let marks = b.marks(id);
+    (b, id, marks)
+}
+
+impl Boat {
+    fn add(&mut self, p: LatLon) {
+        self.act(UiAction::RouteAddPoint { lat: p.lat, lon: p.lon });
+    }
+    fn delete(&mut self, id: uuid::Uuid, index: usize) {
+        self.act(UiAction::RouteWaypointDelete { route_id: id, index, waypoint: self.marks(id)[index] });
+    }
+    fn drag(&mut self, mark: uuid::Uuid, to: LatLon) {
+        self.core.route_drag_begin(mark);
+        self.core.route_drag_move(to);
+        self.core.route_drag_end();
+        self.core.poll();
+    }
+}
+
+fn line() -> Vec<LatLon> {
+    vec![nm(0.0, 0.0), nm(3.0, 0.0), nm(6.0, 0.0), nm(9.0, 0.0)]
+}
+
+/// Nearly abeam of a mark, 0.2 miles off: whatever is done to the route now,
+/// also to that mark, she has passed it once she is by.
+#[test]
+fn an_edit_abeam_of_a_mark_does_not_hold_her_there() {
+    let points = [nm(0.0, 0.0), nm(3.0, 0.0), nm(6.0, -3.0), nm(9.0, -3.0)];
+    for edit in 0..4 {
+        let (mut b, _, m) = under_way(&points, &[nm(0.0, 0.0), nm(1.0, -0.1), nm(2.98, -0.2)]);
+        match edit {
+            0 => {}
+            1 => b.add(nm(12.0, -3.0)),
+            2 => b.drag(m[3], nm(9.0, -2.0)),
+            _ => b.drag(m[1], nm(3.0, 0.01)),
+        }
+        assert_eq!(b.steering_to(), Some(m[1]), "edit {edit}");
+        b.at(nm(3.2, -0.3));
+        assert_eq!(b.steering_to(), Some(m[2]), "edit {edit}");
+    }
+    // The same at the route's first mark.
+    let (mut b, _, m) = under_way(&[nm(3.0, 0.0), nm(3.0, -5.0), nm(8.0, -5.0)], &[nm(0.0, 0.5), nm(2.0, 0.2)]);
+    b.drag(m[2], nm(9.0, -5.0));
+    b.at(nm(2.8, -0.2));
+    assert_eq!(b.steering_to(), Some(m[1]));
+}
+
+/// A mark far ahead is moved while there is no position, or held while she
+/// passes the next one: passed is passed.
+#[test]
+fn a_mark_passed_during_an_edit_elsewhere_stays_passed() {
+    let (mut b, _, m) = under_way(&line(), &[nm(0.0, 0.0), nm(2.0, 0.0)]);
+    b.silence(60);
+    b.drag(m[3], nm(9.0, 1.0));
+    b.at(nm(4.0, 0.0));
+    assert_eq!(b.steering_to(), Some(m[2]));
+
+    let (mut b, _, m) = under_way(&line(), &[nm(0.0, 0.0), nm(2.0, 0.0)]);
+    b.core.route_drag_begin(m[3]);
+    b.core.route_drag_move(nm(9.0, 1.0));
+    b.at(nm(2.9, 0.15));
+    b.at(nm(3.1, 0.15));
+    b.core.route_drag_end();
+    b.core.poll();
+    assert_eq!(b.steering_to(), Some(m[2]));
+}
+
+/// Undo at once is as if nothing had been done, on every leg.
+#[test]
+fn undo_leaves_her_where_she_was_on_the_route() {
+    let points: Vec<_> = (0..5).map(|k| nm(3.0 * k as f64, (k % 2) as f64)).collect();
+    let middle = |a: LatLon, b: LatLon| LatLon::new((a.lat + b.lat) / 2.0, (a.lon + b.lon) / 2.0);
+    let mut tried = 0;
+    for leg in 0..4 {
+        for i in 0..5 {
+            for delta in [0, -1, 1] {
+                let mut sailed = points[..=leg].to_vec();
+                sailed.push(middle(points[leg], points[leg + 1]));
+                let (mut b, id, m) = under_way(&points, &sailed);
+                assert_eq!(b.steering_to(), Some(m[leg + 1]));
+                match delta {
+                    0 => b.delete(id, i),
+                    _ => b.act(UiAction::RouteWaypointMove { route_id: id, index: i, waypoint: m[i], delta }),
+                }
+                if b.marks(id) == m {
+                    continue;
+                }
+                b.act(UiAction::RouteWaypointUndo);
+                assert_eq!((b.marks(id), b.steering_to()), (m.clone(), Some(m[leg + 1])), "leg {leg}, mark {i}, {delta}");
+                b.at(points[leg + 1]);
+                if leg < 3 {
+                    assert_eq!(b.steering_to(), Some(m[leg + 2]), "leg {leg}, mark {i}, {delta}");
+                }
+                tried += 1;
+            }
+        }
+    }
+    assert!(tried > 40, "{tried}");
+}
+
+/// The last mark taken out and another put somewhere else; a route made
+/// longer after she reached its end, or passed it close by.
+#[test]
+fn a_new_destination_is_steered_to_and_not_the_mark_behind() {
+    let (mut b, id, _) = under_way(&line(), &[nm(0.0, 0.0), nm(3.0, 0.0), nm(6.0, 0.0), nm(7.5, 0.0)]);
+    b.delete(id, 3);
+    b.at(nm(7.6, 0.0));
+    b.add(nm(9.0, 2.0));
+    b.at(nm(7.8, 0.5));
+    assert_eq!(b.steering_to(), b.marks(id).last().copied());
+
+    for (reached, now) in [(true, nm(9.4, 0.0)), (true, nm(9.0, 0.4)), (true, nm(8.7, 0.0)), (false, nm(9.3, 0.15))] {
+        let mut sailed = vec![nm(0.0, 0.0), nm(3.0, 0.0), nm(6.0, 0.0)];
+        sailed.extend(reached.then_some(nm(9.0, 0.0)));
+        sailed.push(now);
+        let (mut b, id, _) = under_way(&line(), &sailed);
+        b.add(nm(12.0, 0.0));
+        assert_eq!(b.steering_to(), b.marks(id).last().copied(), "{now:?}");
+    }
+}
+
+/// All its marks taken out and others put in: she begins at the first.
+#[test]
+fn a_route_drawn_anew_under_way_is_entered_at_its_beginning() {
+    let (mut b, id, _) = under_way(&line()[..2], &[nm(0.0, 0.0), nm(1.0, 0.0)]);
+    b.delete(id, 1);
+    b.delete(id, 0);
+    for p in [nm(2.0, 2.0), nm(5.0, 2.0), nm(8.0, 2.0)] {
+        b.add(p);
+    }
+    assert_eq!((b.marks(id).len(), b.steering_to()), (3, Some(b.marks(id)[0])));
+}
+
+/// The server's marks have all been shifted a little, or one behind her has.
+#[test]
+fn marks_shifted_on_the_server_are_still_the_same_marks() {
+    use super::plans::RouteNetEvent;
+    use crate::nav::model::{Route, Waypoint};
+    for leg in 0..3 {
+        for shifted in [vec![1, 2, 3], vec![1], vec![2, 3], vec![0, 1, 2, 3]] {
+            let mut b = Boat::new();
+            let rid = uuid::Uuid::new_v4();
+            let fetched = |points: &[LatLon]| {
+                let mut r = Route::new("theirs");
+                r.id = rid;
+                let marks: Vec<_> = points.iter().enumerate().map(|(i, p)| Waypoint::new(format!("WP {}", i + 1), p.lat, p.lon)).collect();
+                r.waypoints = marks.iter().map(|w| w.id).collect();
+                RouteNetEvent::Fetched(vec![(r, marks)])
+            };
+            let tx = b.core.route_net_sender();
+            for points in [&line()[..2], &line()] {
+                tx.send(fetched(points)).unwrap();
+                b.core.poll();
+            }
+            let copy = b.core.route_store.as_ref().unwrap().routes().find(|r| r.name.ends_with("(Signal K)")).unwrap().id;
+            b.at(HERE);
+            b.act(UiAction::RouteActivate { route_id: copy });
+            (0..=leg).for_each(|k| b.at(line()[k]));
+            b.at(nm(3.0 * leg as f64 + 1.0, 0.0));
+            let mut points = line();
+            shifted.iter().for_each(|&i| points[i] = nm(3.0 * i as f64, 0.5));
+            tx.send(fetched(&points)).unwrap();
+            b.core.poll();
+            b.at(nm(3.0 * leg as f64 + 1.1, 0.0));
+            assert_eq!(b.steering_to(), Some(b.marks(copy)[leg + 1]), "leg {leg}, shifted {shifted:?}");
+        }
+    }
+}
+
+/// On the way to the first mark, that mark is put behind her: she goes back
+/// to it, as to any other.
+#[test]
+fn the_first_mark_put_behind_her_is_not_skipped() {
+    let (mut b, _, m) = under_way(&[nm(5.0, 0.0), nm(5.0, 5.0), nm(8.0, 5.0)], &[nm(0.0, 0.0), nm(3.0, 0.0)]);
+    b.drag(m[0], nm(2.0, 0.0));
+    assert_eq!(b.steering_to(), Some(m[0]));
+}
+
+/// A leg checked along the straight line on the chart is sailed along it,
+/// also once an edit was undone; and so is a leg drawn by hand.
+#[test]
+fn a_leg_is_steered_along_the_line_on_the_chart() {
+    let (mut b, id, _) = under_way(&[nm(0.0, 0.0), nm(0.0, 60.0), nm(0.0, 120.0)], &[nm(0.0, 0.0), nm(0.0, 30.0)]);
+    let off = |b: &Boat| b.core.views.routes.guidance.as_ref().unwrap().xte_nm.abs() * 1852.0;
+    assert!(off(&b) < 1.0, "{} m", off(&b));
+    b.delete(id, 1);
+    b.act(UiAction::RouteWaypointUndo);
+    assert!(off(&b) < 1.0, "{} m", off(&b));
+}
+
+/// A better way to where the route led is no offer once it leads elsewhere.
+#[test]
+fn a_better_way_to_the_old_destination_is_not_offered() {
+    use crate::nav::wxroute::Replanned;
+    for edit_first in [true, false] {
+        let (mut b, id, m) = under_way(&line(), &[nm(0.0, 0.0), nm(1.0, 0.0)]);
+        let better = Replanned::Better(Box::new(planned("better", &[nm(1.0, 0.0), nm(9.0, 0.0)])), "sooner".into());
+        b.core.replanning = true;
+        if edit_first {
+            b.drag(m[3], nm(6.0, 5.0));
+        }
+        b.core.take_replanned(id, Ok(better));
+        if !edit_first {
+            assert!(b.core.views.weather.reroute.is_some());
+            b.drag(m[3], nm(6.0, 5.0));
+        }
+        assert_eq!(b.core.views.weather.reroute, None, "edit first: {edit_first}");
+    }
+}
+
+/// She sails along her route, always for the mark shown, while the crew
+/// change it. Kept beside her is a plain list of the marks she has rounded,
+/// and from that alone it is known which one is next: after an edit the
+/// first past those rounded. At the end of it she gets to the end.
+fn sail_and_edit(seed: u64) {
+    let mut dice = Dice(seed * 6_364_136_223 + 7);
+    let points: Vec<_> = (0..5).map(|_| nm(dice.between(0.0, 6.0), dice.between(0.0, 6.0))).collect();
+    let mut at = nm(-1.0, -1.0);
+    let (mut b, id, marks) = under_way(&points, &[at]);
+    // Those she was past already when she joined.
+    let mut rounded: BTreeSet<_> = marks.into_iter().take_while(|m| Some(*m) != b.steering_to()).collect();
+    // What Undo takes back: a move or not, what was rounded before
+    // and after.
+    let mut done: Vec<(bool, BTreeSet<uuid::Uuid>, BTreeSet<uuid::Uuid>)> = Vec::new();
+    for step in 0..550 {
+        let place = |b: &Boat, m| b.core.route_store.as_ref().unwrap().waypoints.get(m).unwrap().position;
+        let list = b.marks(id);
+        let to = b.steering_to();
+        let to_at = to.map(|m| place(&b, m));
+        let what = if step < 300 { dice.roll(24) } else { 23 };
+        let ctx = format!("seed {seed} step {step} what {what}: {list:?} to {to:?}, rounded {rounded:?}, {:?}", b.core.route_follow);
+        let marks_left = |m: &uuid::Uuid| list.contains(m);
+        let (mut moved, mut as_before) = (false, false);
+        let mut edited = None;
+        match what {
+            0 | 1 if list.len() < 9 => {
+                b.add(nm(dice.between(0.0, 6.0), dice.between(0.0, 6.0)));
+                edited = Some(rounded.clone());
+            }
+            2 if list.len() > 2 => {
+                b.delete(id, dice.roll(list.len()));
+                edited = Some(rounded.clone());
+            }
+            3 => {
+                let m = dice.pick(&list).unwrap();
+                b.drag(m, nm(dice.between(0.0, 6.0), dice.between(0.0, 6.0)));
+                edited = Some(rounded.clone());
+            }
+            // (Two marks swapped are a route turned round.)
+            4 | 5 if list.len() > 2 => {
+                let index = dice.roll(list.len());
+                let delta = if dice.roll(3) == 0 { 1 } else { -1 };
+                b.act(UiAction::RouteWaypointMove { route_id: id, index, waypoint: list[index], delta });
+                moved = b.marks(id) != list;
+                edited = moved.then(|| rounded.clone());
+            }
+            6 | 7 if !done.is_empty() => {
+                b.act(UiAction::RouteWaypointUndo);
+                let (was_move, then, after) = done.pop().unwrap();
+                moved = was_move;
+                // Put back where she had been at it already.
+                as_before = to.is_some_and(|m| then.contains(&m));
+                let same = |m: &uuid::Uuid| after.contains(m) == rounded.contains(m);
+                if list.iter().all(same) {
+                    rounded = then;
+                    moved = false;
+                    as_before = true;
+                }
+            }
+            _ => {
+                let Some(mark) = to else { panic!("{ctx}") };
+                let mark = place(&b, mark);
+                let far = flat_m(at, mark) / 1852.0;
+                let go = (0.3 / far.max(1e-9)).min(1.0);
+                at = LatLon::new(at.lat + (mark.lat - at.lat) * go, at.lon + (mark.lon - at.lon) * go);
+                b.at(at);
+                let now = b.steering_to().unwrap();
+                let (was, is) = (list.iter().position(|m| Some(*m) == to).unwrap(), list.iter().position(|m| *m == now).unwrap());
+                assert!(is >= was, "{ctx}: turned back while sailing");
+                assert!(go < 1.0 || is > was || was + 1 == list.len(), "{ctx}: held at a mark she is on");
+                let end = b.core.views.routes.guidance.as_ref().unwrap().finished;
+                rounded.extend(&list[was..is + usize::from(end)]);
+                continue;
+            }
+        }
+        let list_now = b.marks(id);
+        if list_now == list && what != 3 && what < 6 {
+            continue;
+        }
+        // The mark she makes for, or has just reached, in another place is one
+        // to go to.
+        if !as_before && to.is_some_and(|m| list_now.contains(&m) && place(&b, m) != to_at.unwrap()) {
+            rounded.remove(&to.unwrap());
+        }
+        // What comes after it is ahead, also what she was at once before.
+        if let Some(k) = list_now.iter().position(|m| Some(*m) == to && !rounded.contains(m)) {
+            rounded.retain(|m| !list_now[k..].contains(m));
+        }
+        if moved {
+            // The first she has not rounded; the marks after it are ahead.
+            let next = list_now.iter().position(|m| !rounded.contains(m) || (!marks_left(m) && rounded.is_empty())).unwrap_or(list_now.len());
+            rounded = list_now[..next].iter().copied().collect();
+        }
+        // The end of the route is not passed, only reached; but like any mark
+        // she is by, across the leg, it is behind her once another follows.
+        if let (Some(m), Some(k)) = (to.filter(|m| list.last() == Some(m)), list_now.iter().position(|m| Some(*m) == to)) {
+            if k > 0 && k + 1 < list_now.len() {
+                let (from, mark) = (place(&b, list_now[k - 1]), place(&b, m));
+                let east = mark.lat.to_radians().cos();
+                let by = (mark.lat - from.lat) * (at.lat - mark.lat) + (mark.lon - from.lon) * (at.lon - mark.lon) * east * east;
+                if by > 0.0 && b.steering_to() == Some(list_now[k + 1]) {
+                    rounded.insert(m);
+                }
+            }
+        }
+        let mut next = list_now.iter().rposition(|m| rounded.contains(m)).map_or(0, |i| i + 1).min(list_now.len() - 1);
+        // One she is on already is reached.
+        let on_it = |m| {
+            let off_nm = flat_m(at, place(&b, m)) / 1852.0;
+            // Right on the circle a flat sea and a round one may differ.
+            off_nm < 0.1 && (off_nm < 0.099 || b.steering_to() != Some(m))
+        };
+        while next + 1 < list_now.len() && on_it(list_now[next]) {
+            next += 1;
+        }
+        assert_eq!(b.steering_to(), Some(list_now[next]), "{ctx}: now {list_now:?}");
+        // One that came back behind her stays there.
+        rounded.extend(&list_now[..next]);
+        if b.core.views.routes.guidance.as_ref().is_some_and(|g| g.finished) {
+            rounded.insert(list_now[next]);
+        }
+        if let Some(before) = edited {
+            done.push((moved, before, rounded.clone()));
+        }
+    }
+    let g = b.core.views.routes.guidance.as_ref().unwrap();
+    assert!(g.finished, "seed {seed}: did not get to the end: {g:?}");
+}
+
+#[test]
+fn whatever_is_done_to_her_route_she_sails_all_of_it_in_order() {
+    (1..=60).for_each(sail_and_edit);
+}
+
+#[test]
+#[ignore = "the same for longer"]
+fn whatever_is_done_to_her_route_for_longer() {
+    (100..4000).for_each(sail_and_edit);
 }
