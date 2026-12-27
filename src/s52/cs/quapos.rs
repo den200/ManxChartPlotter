@@ -7,13 +7,29 @@
 
 use crate::s52::instruction::{LinePattern, RenderInstruction};
 use crate::s52::MarinerSettings;
-use crate::senc::{Feature, ObjectClass};
+use crate::senc::{Feature, FeatureType, ObjectClass};
+
+/// QUAPNT01: "PA", "PD" or "Rep" beside something whose place is uncertain.
+pub(super) fn quapnt01(feature: &Feature) -> Option<RenderInstruction> {
+    let name = match feature.attribute_int("QUAPOS")? {
+        4 => "QUAPOS01",
+        5 => "QUAPOS02",
+        7 | 8 => "QUAPOS03",
+        // S-52 has a "?" for these, LOWACC03, which OpenCPN's symbols lack.
+        2 | 3 | 6 | 9 => "QUAPOS01",
+        _ => return None,
+    };
+    Some(RenderInstruction::Symbol { name: name.to_string(), rotation: None })
+}
 
 /// QUAPOS01 - Position accuracy styling per OpenCPN.
 pub fn quapos01_instructions(
     feature: &Feature,
     _settings: &MarinerSettings,
 ) -> Vec<RenderInstruction> {
+    if feature.feature_type != FeatureType::Line {
+        return quapnt01(feature).into_iter().collect();
+    }
     let quapos = feature.attribute_int("QUAPOS").unwrap_or(0);
 
     if (2..10).contains(&quapos) {
@@ -50,7 +66,7 @@ pub fn quapos01_instructions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::senc::{AttributeValue, FeatureType};
+    use crate::senc::AttributeValue;
 
     fn make_feature(object_class: ObjectClass, attrs: Vec<(&str, AttributeValue)>) -> Feature {
         let mut attributes = crate::senc::Attributes::new();
@@ -66,6 +82,30 @@ mod tests {
             point_geometry: None,
             line_geometry: None,
             multipoint_geometry: None,
+        }
+    }
+
+    /// CSQUAPNT01 in s52cnsy.cpp, which OBSTRN04 and WRECKS02 add to what
+    /// they draw for a point or an area.
+    #[test]
+    fn an_uncertain_position_is_written_beside_a_danger() {
+        use crate::s52::cs::{execute_cs, CsContext};
+        let settings = MarinerSettings::default();
+        for (class, procedure) in [
+            (ObjectClass::Wreck, "WRECKS02"),
+            (ObjectClass::Obstruction, "OBSTRN04"),
+            (ObjectClass::UnderwaterRock, "OBSTRN04"),
+            (ObjectClass::Other, "QUAPOS01"),
+        ] {
+            for kind in [FeatureType::Point, FeatureType::Area] {
+                for (quality, mark) in [(4, Some("SY(QUAPOS01)")), (5, Some("SY(QUAPOS02)")), (8, Some("SY(QUAPOS03)")), (10, None), (1, None)] {
+                    let mut f = make_feature(class, vec![("QUAPOS", AttributeValue::Integer(quality))]);
+                    f.feature_type = kind;
+                    let drawn = s52(&execute_cs(procedure, &f, &settings, CsContext::EMPTY).unwrap());
+                    let marks: Vec<_> = drawn.iter().filter(|i| i.starts_with("SY(QUAPOS")).map(String::as_str).collect();
+                    assert_eq!(marks, Vec::from_iter(mark), "{procedure} {kind:?} {quality}: {drawn:?}");
+                }
+            }
         }
     }
 

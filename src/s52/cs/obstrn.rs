@@ -7,7 +7,7 @@
 //! OpenCPN reference: s52cnsy.cpp:1655-1970
 
 use crate::s52::instruction::{LinePattern, RenderInstruction};
-use crate::s52::cs::CsContext;
+use crate::s52::cs::{quapos::quapnt01, CsContext};
 use crate::s52::MarinerSettings;
 use crate::senc::{Feature, FeatureType, ObjectClass};
 
@@ -314,6 +314,7 @@ pub fn obstrn04_instructions(
             if result.show_sounding {
                 out.push(sounding_text(result.depth_value.unwrap_or(0.0)));
             }
+            out.extend(quapnt01(feature));
         }
 
         FeatureType::Line => {
@@ -394,6 +395,7 @@ pub fn obstrn04_instructions(
                     color: line_color.to_string(),
                 });
             }
+            out.extend(quapnt01(feature));
         }
     }
 

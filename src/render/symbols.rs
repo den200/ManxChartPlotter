@@ -768,4 +768,16 @@ mod tests {
             assert_eq!(atlas.get_pixel(x + w / 2, y + h / 2).0, depvs, "{palette}");
         }
     }
+
+    /// "PA", "PD" and "Rep" stand up and to the left of the danger they
+    /// belong to, not on it: their pivot is their lower right corner. The
+    /// table has "PA" twice, and only the last one is so.
+    #[test]
+    fn an_uncertain_position_stands_beside_the_danger() {
+        let json: AtlasJson = serde_json::from_str(include_str!("../../assets/symbols/atlas.json")).unwrap();
+        for name in ["QUAPOS01", "QUAPOS02", "QUAPOS03"] {
+            let [x, y] = json.symbols[name].pivot;
+            assert!(x > 0.9 && y < 0.1, "{name}: {x} {y}");
+        }
+    }
 }

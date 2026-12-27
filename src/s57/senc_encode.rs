@@ -26,6 +26,8 @@ const SENC_VERSION: u16 = 200;
 
 const OBJL_M_COVR: u16 = 302;
 const OBJL_SOUNDG: u16 = 129;
+const ATTR_QUAPOS: u16 = 402;
+const PRECISELY_KNOWN: &str = "10";
 const ATTR_CATCOV: u16 = 18;
 
 struct Writer {
@@ -340,6 +342,15 @@ pub fn encode_with_ids(cell: &Cell) -> (Vec<u8>, Vec<u32>) {
                 w.record(65, &payload);
             }
         }
+        // How sure a position is stands with the position, not with the
+        // object. As OpenCPN has it, only for points (o_senc.cpp).
+        if geometry.0 == 80 {
+            let at = cell.vectors.get(&f.fspt[0].name);
+            let quality = at.and_then(|v| v.attrs.iter().find(|(c, _)| *c == ATTR_QUAPOS)).map(|(_, q)| q.trim());
+            if let Some(payload) = quality.filter(|q| *q != PRECISELY_KNOWN).and_then(|q| attribute(ATTR_QUAPOS, q)) {
+                w.record(65, &payload);
+            }
+        }
         w.record(geometry.0, &geometry.1);
     }
 
@@ -590,6 +601,29 @@ mod tests {
         ));
         let cell = Cell::open(&path).unwrap();
         ChartData::parse(encode(&cell)).expect("the SENC reader accepts it")
+    }
+
+    /// "Position approximate" is an attribute of the point in S-57, and
+    /// S-52 asks the object for it.
+    #[test]
+    fn an_uncertain_position_is_told_with_the_object() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/s57/US4MA1BD.000");
+        let mut cell = Cell::open(std::path::Path::new(path)).unwrap();
+        for v in cell.vectors.values_mut() {
+            v.attrs.retain(|(c, _)| *c != ATTR_QUAPOS);
+        }
+        let points = |cell: &Cell| {
+            let chart = ChartData::parse(encode(cell)).unwrap();
+            let of_points = chart.features.into_iter().filter(|f| f.point_geometry.is_some());
+            of_points.map(|f| f.attribute_int("QUAPOS")).collect::<Vec<_>>()
+        };
+        assert!(points(&cell).iter().all(Option::is_none));
+        for (quality, told) in [("4", Some(4)), ("10", None)] {
+            for v in cell.vectors.values_mut() {
+                v.attrs = vec![(ATTR_QUAPOS, quality.to_owned())];
+            }
+            assert!(points(&cell).iter().all(|q| *q == told), "{quality}");
+        }
     }
 
     /// A hole that touches the outline at the corner it starts from is still

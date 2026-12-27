@@ -172,7 +172,11 @@ impl RenderInstruction {
     /// Returns all successfully parsed instructions.
     pub fn parse_all(s: &str) -> Vec<Self> {
         s.split(';')
-            .filter_map(|part| Self::parse_single(part.trim()))
+            .filter_map(|part| match part.trim() {
+                // LNDARE's rows close this one after the next instruction.
+                "CS(QUAPOS01" => Self::parse_single("CS(QUAPOS01)"),
+                part => Self::parse_single(part),
+            })
             .collect()
     }
 
@@ -577,7 +581,7 @@ mod tests {
             "SY(LNDARE01);CS(QUAPOS01;TX(OBJNAM,1,2,3,'15118',-1,-1,CHBLK,26))",
         );
         let text: Vec<String> = parsed.iter().map(|i| i.to_s52()).collect();
-        assert_eq!(text, ["SY(LNDARE01)", "TX(OBJNAM,1,2,3,'15118',-1,-1,CHBLK,26)"]);
+        assert_eq!(text, ["SY(LNDARE01)", "CS(QUAPOS01)", "TX(OBJNAM,1,2,3,'15118',-1,-1,CHBLK,26)"]);
     }
 
     /// to_s52 is what the conformance harness diffs against OpenCPN, so
