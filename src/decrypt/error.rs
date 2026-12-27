@@ -26,6 +26,9 @@ pub enum DecryptError {
     #[error("oexserverd exited unexpectedly: {0}")]
     Process(String),
 
+    #[error("oexserverd is not running")]
+    HelperGone,
+
     #[error("No install key available for chart {0}")]
     MissingKey(String),
 

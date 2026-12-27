@@ -441,20 +441,36 @@ fn render_value(name: &str, value: &AttributeValue) -> String {
 ///
 /// The cells ship these in a directory named after the cell — `OC-45-AAVIN5/
 /// DKNO7001.TXT` — holding the cautions and regulatory text a paper chart
-/// prints in its margin.
+/// prints in its margin. A free S-57 cell has them beside it.
 fn read_note(chart_path: &Path, file: &str) -> Option<String> {
     let stem = chart_path.file_stem()?;
-    let dir = chart_path.parent()?.join(stem);
-    let text = std::fs::read(dir.join(file))
-        .or_else(|_| std::fs::read(dir.join(file.to_uppercase())))
-        .ok()?;
-    let text = String::from_utf8_lossy(&text).trim().to_string();
+    let beside = chart_path.parent()?;
+    // A file name, never a way out of the chart's folder.
+    let file = Path::new(file).file_name()?.to_str()?;
+    let bytes = [beside.join(stem), beside.to_path_buf()]
+        .iter()
+        .flat_map(|dir| [dir.join(file), dir.join(file.to_uppercase())])
+        .find_map(|path| std::fs::read(path).ok())?;
+    // S-57 text is Latin-1 unless it reads as UTF-8.
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
+    let text = text.trim().to_string();
     (!text.is_empty()).then_some(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NOAA's layout, `US5MA1HS/US5MA1HS.000` with the notes beside it, and
+    /// Latin-1 text.
+    #[test]
+    fn the_note_of_a_free_cell_is_found_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("US347HSB.TXT"), b"Caution: 5\xb0 variation\r\n").unwrap();
+        let chart = dir.path().join("US5MA1HS.000");
+        assert_eq!(read_note(&chart, "US347HSB.TXT").as_deref(), Some("Caution: 5° variation"));
+    }
 
     fn obj(acronym: &str, chart: &str, scale: u32, attrs: &[(&str, &str)]) -> PickedObject {
         PickedObject {

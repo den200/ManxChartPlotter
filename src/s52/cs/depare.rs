@@ -52,9 +52,9 @@ pub fn depare02(feature: &Feature, settings: &MarinerSettings) -> DepthColorToke
         drval2
     };
 
-    let shallow = settings.shallow_contour as f64;
-    let safety = settings.safety_contour as f64;
-    let deep = settings.deep_contour as f64;
+    let shallow = crate::s52::settings::metres(settings.shallow_contour);
+    let safety = crate::s52::settings::metres(settings.safety_contour);
+    let deep = crate::s52::settings::metres(settings.deep_contour);
 
     // Start with drying (DEPIT) as default
     let mut token = DepthColorToken::Drying;
@@ -173,6 +173,17 @@ mod tests {
         let mut f = make_depare(drval1, drval2);
         f.object_class = ObjectClass::DredgedArea;
         f
+    }
+
+    /// 5.4 as an f32 is 5.400000095: an area that begins at the safety
+    /// contour is on its safe side all the same.
+    #[test]
+    fn an_area_from_exactly_the_safety_contour_is_safe() {
+        for depth in [5.4, 9.1, 18.2, 3.6] {
+            let settings = MarinerSettings { safety_contour: depth as f32, ..test_contours() };
+            let token = depare02(&make_depare(depth, 30.0), &settings);
+            assert_eq!(token, DepthColorToken::MediumDeep, "{depth}");
+        }
     }
 
     #[test]

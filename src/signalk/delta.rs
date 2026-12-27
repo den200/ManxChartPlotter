@@ -25,6 +25,8 @@ pub struct Update {
     /// `timestamp`. Absent when the server gave none, or one that cannot
     /// be read.
     pub sent: Option<chrono::DateTime<chrono::Utc>>,
+    /// Who measured it: the update's `$source`, else its source's label.
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +75,10 @@ struct RawDelta {
 struct RawUpdate {
     #[serde(default)]
     timestamp: Option<String>,
+    #[serde(default, rename = "$source")]
+    source_ref: Option<String>,
+    #[serde(default)]
+    source: serde_json::Value,
     #[serde(default)]
     values: Vec<RawValue>,
 }
@@ -131,8 +137,15 @@ pub fn parse(text: &str) -> Option<Delta> {
             .as_deref()
             .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
             .map(|t| t.with_timezone(&chrono::Utc));
+        let source = update
+            .source_ref
+            .or_else(|| update.source.get("label")?.as_str().map(str::to_string));
+        let from = updates.len();
         for v in update.values {
             expand(&v.path, &v.value, sent, &mut updates);
+        }
+        for u in &mut updates[from..] {
+            u.source.clone_from(&source);
         }
     }
     (!updates.is_empty()).then_some(Delta {
@@ -159,9 +172,14 @@ fn expand(
     sent: Option<chrono::DateTime<chrono::Utc>>,
     out: &mut Vec<Update>,
 ) {
-    // A delta may carry an empty path when it updates a whole subtree. There
-    // is nothing to label or display, so it is not a reading.
+    // An empty path addresses the vessel itself: `{"name": "FREJA"}` is how
+    // AIS names arrive. Its members are readings; it is not one.
     if path.is_empty() {
+        if let serde_json::Value::Object(map) = v {
+            for (k, child) in map.iter().filter(|(k, _)| !k.is_empty()) {
+                expand(k, child, sent, out);
+            }
+        }
         return;
     }
     let push = |out: &mut Vec<Update>, value| {
@@ -169,6 +187,7 @@ fn expand(
             path: path.to_string(),
             value,
             sent,
+            source: None,
         })
     };
     match v {
@@ -183,6 +202,8 @@ fn expand(
                 map.get("latitude").and_then(serde_json::Value::as_f64),
                 map.get("longitude").and_then(serde_json::Value::as_f64),
             ) {
+                // A receiver without a fix may send 91°, 181° for "none".
+                (Some(lat), Some(lon)) if lat.abs() > 90.0 || lon.abs() > 180.0 => push(out, Value::Null),
                 (Some(lat), Some(lon)) => push(out, Value::Position { lat, lon }),
                 _ => {
                     for (k, child) in map {
@@ -199,6 +220,15 @@ fn expand(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AIS and some receivers send 91° N 181° E for "not available"
+    /// (ITU-R M.1371): that is no position, not one off the chart.
+    #[test]
+    fn a_position_that_cannot_be_is_none() {
+        let text = r#"{"updates":[{"values":[{"path":"navigation.position",
+            "value":{"latitude":91.0,"longitude":181.0}}]}]}"#;
+        assert_eq!(parse(text).unwrap().updates[0].value, Value::Null);
+    }
 
     #[test]
     fn a_delta_yields_its_path_value_pairs() {
@@ -348,6 +378,21 @@ mod tests {
     fn an_empty_path_is_not_a_reading() {
         // Sent when a whole subtree is replaced; there is nothing to label.
         assert!(parse(r#"{"updates":[{"values":[{"path":"","value":null}]}]}"#).is_none());
+    }
+
+    /// Signal K, "Delta format": static data belongs to the vessel, so it
+    /// comes with an empty path. Every AIS name does.
+    #[test]
+    fn a_ships_name_arrives_under_an_empty_path() {
+        let d = parse(
+            r#"{"context":"vessels.urn:mrn:imo:mmsi:219000001","updates":[{"$source":"ais.1","values":[
+                {"path":"","value":{"name":"FREJA","communication":{"callsignVhf":"OXYZ"}}}]}]}"#,
+        )
+        .expect("a delta");
+        let got: Vec<_> = d.updates.iter().map(|u| (u.path.as_str(), &u.value)).collect();
+        assert!(got.contains(&("name", &Value::Text("FREJA".into()))), "{got:?}");
+        assert!(got.contains(&("communication.callsignVhf", &Value::Text("OXYZ".into()))), "{got:?}");
+        assert_eq!(d.updates[0].source.as_deref(), Some("ais.1"));
     }
 
     /// The awkward shapes a real server sends, each of which once had to be

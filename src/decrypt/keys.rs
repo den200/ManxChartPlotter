@@ -117,7 +117,7 @@ impl KeyStore {
     }
 }
 
-fn parse_keylist(content: &str, source: &Path) -> DecryptResult<Vec<ChartKey>> {
+pub(crate) fn parse_keylist(content: &str, source: &Path) -> DecryptResult<Vec<ChartKey>> {
     let mut reader = Reader::from_str(content);
     reader.trim_text(true);
 

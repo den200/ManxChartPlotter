@@ -193,6 +193,20 @@ impl DepthAreaIndex {
         self.areas.is_empty()
     }
 
+    /// The surroundings of one feature among its chart's `features`, without
+    /// an index of the rest.
+    pub fn around(
+        feature: &crate::senc::Feature,
+        features: &[crate::senc::Feature],
+        ref_lat: f64,
+        ref_lon: f64,
+    ) -> CsContext {
+        match feature_position(feature) {
+            Some(p) => Self::build_near(features, ref_lat, ref_lon, Some((p, p))).context_at(p),
+            None => CsContext::default(),
+        }
+    }
+
     /// The depth areas containing `point` (global Mercator metres).
     pub fn context_at(&self, point: [f64; 2]) -> CsContext {
         let mut area_drval1 = Vec::new();
@@ -236,14 +250,16 @@ fn feature_position(feature: &crate::senc::Feature) -> Option<[f64; 2]> {
         let (mx, my) = crate::tiles::latlon_to_mercator(pg.x, pg.y);
         return Some([mx, my]);
     }
-    if let Some(ag) = &feature.area_geometry {
-        let (mx, my) = crate::tiles::latlon_to_mercator(
-            (ag.extent.min_y + ag.extent.max_y) / 2.0,
-            (ag.extent.min_x + ag.extent.max_x) / 2.0,
-        );
-        return Some([mx, my]);
-    }
-    None
+    let extent = match (&feature.area_geometry, &feature.line_geometry) {
+        (Some(area), _) => &area.extent,
+        (None, Some(line)) => &line.extent,
+        (None, None) => return None,
+    };
+    let (mx, my) = crate::tiles::latlon_to_mercator(
+        (extent.min_y + extent.max_y) / 2.0,
+        (extent.min_x + extent.max_x) / 2.0,
+    );
+    Some([mx, my])
 }
 
 fn point_in_triangle(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
@@ -472,6 +488,7 @@ mod tests {
             };
         }
         assert_eq!(index.context_for(&obstruction).area_drval1, [10.0]);
+        assert_eq!(DepthAreaIndex::around(&obstruction, &features, REF_LAT, REF_LON).area_drval1, [10.0]);
 
         // A feature with no geometry has no surroundings.
         let mut bare = obstruction.clone();

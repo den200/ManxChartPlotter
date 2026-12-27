@@ -64,6 +64,10 @@ impl std::fmt::Display for PolarError {
 
 impl std::error::Error for PolarError {}
 
+/// No polar is faster than this. The record under sail is 65.45 kn
+/// (Vestas Sailrocket 2, 500 m, World Sailing Speed Record Council 2012).
+const FASTEST_KT: f64 = 100.0;
+
 impl Polar {
     /// Parse the standard grid format: first row TWS headers, first column
     /// TWA, cells boat speed in knots. Delimiter — tab, semicolon, comma or
@@ -72,21 +76,25 @@ impl Polar {
         let mut rows: Vec<(f64, Vec<(f64, f64)>)> = Vec::new(); // twa -> [(tws, stw)]
         let mut header: Option<Vec<f64>> = None;
 
-        for line in text.lines() {
-            let line = line.trim();
+        for raw in text.lines() {
+            let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
                 continue;
             }
-            let fields = split_fields(line);
+            let mut fields = split_fields(line);
             if fields.is_empty() {
                 continue;
             }
             if header.is_none() {
+                // An empty corner cell before a tab went with the trimming.
+                if raw.starts_with('\t') && number(fields[0]).is_some() {
+                    fields.insert(0, "");
+                }
                 // The first cell is a label ("TWA", "twa/tws", empty…); the
                 // rest must be numbers.
                 let tws: Vec<f64> = fields[1..]
                     .iter()
-                    .filter_map(|f| f.parse::<f64>().ok().filter(|v| v.is_finite()))
+                    .filter_map(|f| number(f).filter(|v| v.is_finite()))
                     .collect();
                 if tws.len() != fields.len() - 1 || tws.is_empty() {
                     return Err(PolarError::Malformed(format!(
@@ -97,18 +105,25 @@ impl Polar {
                 continue;
             }
             let tws_cols = header.as_ref().unwrap();
-            let twa: f64 = fields[0]
-                .parse::<f64>()
-                .ok()
+            let twa: f64 = number(fields[0])
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| PolarError::Malformed(format!("row without TWA: {line:?}")))?;
             // A cell that is not a finite number is a missing value, like an
-            // empty one.
+            // empty one — but one that is something else means the file is
+            // not what it was taken for, and a speed would go missing unseen.
+            if let Some(odd) = fields[1..].iter().find(|f| !matches!(**f, "" | "-") && number(f).is_none()) {
+                return Err(PolarError::Malformed(format!("{odd:?} is not a speed, in {line:?}")));
+            }
             let speeds: Vec<(f64, f64)> = fields[1..]
                 .iter()
                 .zip(tws_cols)
-                .filter_map(|(f, &tws)| f.parse::<f64>().ok().filter(|s| s.is_finite()).map(|s| (tws, s)))
+                .filter_map(|(f, &tws)| number(f).filter(|s| s.is_finite()).map(|s| (tws, s)))
                 .collect();
+            // A lost decimal point: no boat sails like that, and the arrival
+            // it gives would be believed.
+            if let Some((_, fast)) = speeds.iter().find(|(_, s)| *s > FASTEST_KT) {
+                return Err(PolarError::Malformed(format!("{fast} kn is no boat's speed, in {line:?}")));
+            }
             if !speeds.is_empty() {
                 rows.push((twa, speeds));
             }
@@ -288,6 +303,12 @@ fn bracket(values: impl Iterator<Item = f64>, x: f64) -> (usize, usize) {
     (vals.len() - 2, vals.len() - 1)
 }
 
+/// A number as spreadsheets write it: 4.5, or 4,5 where the comma marks the
+/// decimals. A file delimited by commas has none left in its cells.
+fn number(cell: &str) -> Option<f64> {
+    cell.parse().or_else(|_| cell.replacen(',', ".", 1).parse()).ok()
+}
+
 fn split_fields(line: &str) -> Vec<&str> {
     for delim in [';', '\t', ','] {
         if line.contains(delim) {
@@ -306,6 +327,36 @@ fn split_fields(line: &str) -> Vec<&str> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Saved from a spreadsheet with the corner cell left empty: the first
+    /// wind speed is still a wind speed, not the label.
+    #[test]
+    fn an_empty_corner_cell_in_a_tabbed_file_keeps_the_columns() {
+        let p = Polar::parse("\t6\t10\n90\t4.0\t6.0\n120\t5.0\t7.0\n").unwrap();
+        assert_eq!(p.speed_kt(90.0, 6.0), Some(4.0));
+        assert_eq!(p.speed_kt(90.0, 10.0), Some(6.0));
+    }
+
+    /// A European spreadsheet writes 4,5 for four and a half, and parts the
+    /// cells with semicolons or tabs.
+    #[test]
+    fn decimal_commas_are_read() {
+        for delimiter in [";", "\t"] {
+            let text = "twa;6,5;10\n52,5;4,5;6\n120;5,25;7,1\n".replace(';', delimiter);
+            let p = Polar::parse(&text).unwrap();
+            assert!((p.speed_kt(52.5, 6.5).unwrap() - 4.5).abs() < 0.01);
+            assert_eq!(p.min_twa_deg, 52.5);
+            assert!((p.speed_kt(120.0, 10.0).unwrap() - 7.1).abs() < 1e-5);
+        }
+    }
+
+    /// A cell that holds neither a number nor nothing is not left out in
+    /// silence.
+    #[test]
+    fn a_cell_that_is_no_number_is_refused() {
+        assert!(Polar::parse("twa\t6\t10\n90\t4.5kn\t6\n").is_err());
+        assert!(Polar::parse("twa\t6\t10\n90\t-\t6\n").is_ok());
+    }
 
     /// A header written strongest-first is unusual but legal, and used to
     /// return the boat speed for the wrong wind without a word: the lookup
@@ -429,6 +480,14 @@ twa/tws\t6\t10\t14\t20
             let p = Polar::parse(&text).unwrap();
             assert!((p.speed_kt(90.0, 10.0).unwrap() - 6.0).abs() < 1e-6);
         }
+    }
+
+    /// "5.85" that lost its point.
+    #[test]
+    fn an_impossible_speed_is_refused() {
+        let table = |v: &str| Polar::parse(&format!("TWA\t6\t12\n45\t4.1\t{v}\n90\t5.0\t6.9\n"));
+        assert!(table("5.85").is_ok());
+        assert!(table("585").err().unwrap().to_string().contains("585 kn"));
     }
 
     #[test]

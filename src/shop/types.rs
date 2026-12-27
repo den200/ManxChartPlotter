@@ -115,14 +115,6 @@ impl Chart {
             .find_map(|url| super::installed::set_stem(url))
     }
 
-    /// A slot held by a USB key, if the licence is on one.
-    pub fn dongle_slot(&self) -> Option<&Slot> {
-        self.quantities
-            .iter()
-            .flat_map(|q| q.slots.iter())
-            .find(|s| is_dongle_name(&s.assigned_system))
-    }
-
     /// How many slots the licence carries in total.
     ///
     /// `maxSlots` is per quantity, and buying the same country twice in one
@@ -370,12 +362,6 @@ mod tests {
         // Right prefix, wrong length; and right shape, but not hex.
         assert!(!is_dongle_name("sgl001EC"));
         assert!(!is_dongle_name("sglZZZZZZZZ"));
-
-        let c = denmark();
-        assert_eq!(
-            c.dongle_slot().map(|s| s.assigned_system.as_str()),
-            Some("sgl001ECF71")
-        );
     }
 
     #[test]

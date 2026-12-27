@@ -160,6 +160,15 @@ impl TileId {
         glam::DVec2::new(x, y)
     }
 
+    /// [`bounds`](Self::bounds), the way round the world that is nearest `x`.
+    /// Tiles are numbered from the date line, so with the camera beside it
+    /// half of those on the screen have bounds a whole world away.
+    pub fn bounds_near(&self, x: f64) -> TileBounds {
+        let b = self.bounds();
+        let shift = crate::render::projection::Projection::nearest_x(b.center().0, x) - b.center().0;
+        TileBounds::new(b.min_x + shift, b.max_x + shift, b.min_y, b.max_y)
+    }
+
     /// Get tile containing a Mercator point
     pub fn from_mercator(mx: f64, my: f64, z: u8) -> Self {
         let n_i = 1i64 << z;
@@ -390,6 +399,7 @@ pub fn visible_tiles_lod(
 ) -> Vec<TileId> {
     let mut out = Vec::new();
     let mut stack: Vec<TileId> = visible_tiles(bounds, z_min, 1.0);
+    let middle = bounds.center().0;
     // A runaway refinement would be a hang, not a glitch: 4^(z_max - z_min)
     // tiles is millions if the stop rule is ever wrong about a tile.
     const MAX_TILES: usize = 4096;
@@ -398,7 +408,7 @@ pub fn visible_tiles_lod(
             out.push(t);
             continue;
         }
-        let b = t.bounds();
+        let b = t.bounds_near(middle);
         if !contains(&b) {
             continue;
         }
@@ -573,6 +583,27 @@ mod tests {
         let mut xs: Vec<u32> = visible_tiles(&bounds, z, 1.0).iter().map(|t| t.x).collect();
         xs.sort();
         assert_eq!(xs, vec![0, 7]);
+    }
+
+    /// The first column seen from just west of the date line lies straight
+    /// on past it, and so do the tiles of a tilted view.
+    #[test]
+    fn tiles_past_the_antimeridian_lie_beside_the_camera() {
+        let first = TileId { z: 8, x: 0, y: 128 };
+        let w = WORLD_WIDTH / 256.0;
+        let b = first.bounds_near(ORIGIN_SHIFT - 1000.0);
+        assert!((b.min_x - ORIGIN_SHIFT).abs() < 1e-6 && (b.max_x - ORIGIN_SHIFT - w).abs() < 1e-6, "{b:?}");
+        let last = TileId { z: 8, x: 255, y: 128 };
+        let b = last.bounds_near(1000.0 - ORIGIN_SHIFT);
+        assert!((b.max_x + ORIGIN_SHIFT).abs() < 1e-6, "{b:?}");
+        assert_eq!(first.bounds_near(1000.0 - ORIGIN_SHIFT).min_x, first.bounds().min_x, "at home");
+
+        let view = TileBounds::new(ORIGIN_SHIFT - 0.4 * w, ORIGIN_SHIFT + 0.4 * w, 10.0, 20.0);
+        let mpp = (w / 256.0) as f32;
+        let mut xs: Vec<u32> =
+            visible_tiles_lod(&view, 4, 8, &|_, _| mpp, &|b| b.intersects(&view)).iter().map(|t| t.x).collect();
+        xs.sort();
+        assert_eq!(xs, vec![0, 255]);
     }
 
     /// A view whose edge lies exactly on a tile boundary should not pull in

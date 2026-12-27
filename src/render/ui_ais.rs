@@ -17,19 +17,20 @@
 //!   soon. This is the only emphasis on the layer, so it means one thing, and
 //!   it adds to the S-52 symbol rather than replacing it.
 
-use egui::{Align2, Context, FontId, Pos2, Stroke, Vec2};
+use crate::geo::LatLon;
+use crate::render::chart_view::ChartView;
+use egui::{Align2, Context, FontId, Stroke, Vec2};
 
-/// One target, resolved by the renderer which owns the camera.
+/// One target.
 #[derive(Debug, Clone)]
 pub struct AisTarget {
     /// Its Signal K context: which vessel, for the collision alarm.
     pub id: String,
-    pub screen: [f32; 2],
-    /// Hull orientation, radians clockwise from screen-up (north, when
-    /// north-up).
-    pub heading: Option<f32>,
-    /// Course over ground, for the vector.
-    pub cog: Option<f32>,
+    pub at: LatLon,
+    /// Hull orientation, radians true.
+    pub heading: Option<f64>,
+    /// Course over ground, radians true, for the vector.
+    pub cog: Option<f64>,
     /// Speed over ground, m/s.
     pub sog: Option<f32>,
     pub label: Option<String>,
@@ -37,6 +38,8 @@ pub struct AisTarget {
     pub lost: bool,
     /// Closest approach, when it could be computed: metres and seconds.
     pub cpa: Option<(f32, f32)>,
+    /// How far off it is, metres, once the closest approach is past.
+    pub opening: Option<f32>,
 }
 
 /// How near, and how soon, before a target is called dangerous. Set by the
@@ -56,6 +59,17 @@ impl CpaAlarm {
     }
 }
 
+impl CpaAlarm {
+    /// Outside the limits, but not by enough to clear an alarm already
+    /// raised: within a fifth of them, or past the closest point (`opening`)
+    /// but still nearer than the limit. Two boats swinging at anchor pass
+    /// and approach by turns, and each turn rang as a new alarm.
+    pub fn held_by(&self, cpa: Option<(f32, f32)>, opening: Option<f32>) -> bool {
+        CpaAlarm { distance_m: self.distance_m * 1.2, seconds: self.seconds * 1.2 }.triggered_by(cpa)
+            || opening.is_some_and(|range_m| range_m < self.distance_m)
+    }
+}
+
 /// Roughly how far the S-52 target symbol reaches from its pivot, in points.
 /// Used only to keep the overlay's text and rings clear of the glyph — the
 /// glyph's real geometry belongs to the presentation library.
@@ -63,10 +77,13 @@ const SIZE: f32 = 9.0;
 /// How far ahead the course vector reaches.
 const VECTOR_MINUTES: f32 = 6.0;
 
-pub fn draw(ctx: &Context, targets: &[AisTarget], mpp: f32, alarm: CpaAlarm) {
+pub fn draw(ctx: &Context, chart: &ChartView, targets: &[AisTarget], alarm: CpaAlarm) {
     if targets.is_empty() {
         return;
     }
+    // Ground metres at the middle of the view: the vectors are distances
+    // over the ground too.
+    let mpp = chart.metres_per_point_here();
     let painter = ctx.layer_painter(egui::LayerId::background());
     let screen = ctx.screen_rect().expand(SIZE * 4.0);
     // The palette's own ink: near-black by day, and no brighter than the
@@ -75,7 +92,7 @@ pub fn draw(ctx: &Context, targets: &[AisTarget], mpp: f32, alarm: CpaAlarm) {
     let ink = theme.ink;
 
     for target in targets {
-        let pos = Pos2::new(target.screen[0], target.screen[1]);
+        let pos = chart.at(target.at);
         if !screen.contains(pos) {
             continue;
         }
@@ -95,7 +112,7 @@ pub fn draw(ctx: &Context, targets: &[AisTarget], mpp: f32, alarm: CpaAlarm) {
         // pipeline; only the line between them is left here, because the
         // presentation library has no symbol for a line of arbitrary length.
         if target.under_way && !target.lost {
-            if let (Some(cog), Some(sog)) = (target.cog, target.sog) {
+            if let (Some(cog), Some(sog)) = (target.cog.map(|c| chart.bearing(c)), target.sog) {
                 if sog > 0.2 && mpp > 0.0 {
                     let length = sog * VECTOR_MINUTES * 60.0 / mpp;
                     if length > SIZE {
@@ -175,7 +192,7 @@ mod tests {
     fn target() -> AisTarget {
         AisTarget {
             id: String::new(),
-            screen: [100.0, 100.0],
+            at: LatLon::new(56.0, 10.0),
             heading: Some(0.0),
             cog: Some(0.0),
             sog: Some(5.0),
@@ -183,6 +200,7 @@ mod tests {
             under_way: true,
             lost: false,
             cpa: None,
+            opening: None,
         }
     }
 

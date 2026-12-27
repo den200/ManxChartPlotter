@@ -267,7 +267,7 @@ impl AreaGeometry {
         let edge_count = cursor.read_u32::<LittleEndian>()?;
 
         // Skip contour counts (not needed for fill rendering)
-        cursor.seek(SeekFrom::Current((contour_count * 4) as i64))?;
+        cursor.seek(SeekFrom::Current(contour_count as i64 * 4))?;
 
         // Verify offset to first TriPrim.
         // Expected offset = 44 + 4*contour_count (32 extent + 12 counts + contour array)

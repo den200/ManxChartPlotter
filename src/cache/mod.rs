@@ -11,12 +11,12 @@
 //! the cache removes whatever they left ([`SencCache::purge_licensed`]).
 //! Cache location: ~/.cache/manx/senc/
 
-mod cached_decryptor;
+pub(crate) mod cached_decryptor;
 
 pub use cached_decryptor::CachedDecryptor;
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// What every cached file's name starts with: a converted free S-57 cell.
@@ -94,14 +94,17 @@ impl SencCache {
 
     /// Write SENC data to cache
     pub fn write_cache(&self, chart_name: &str, data: &[u8]) -> io::Result<()> {
-        // Written aside and renamed into place: several cells are converted
-        // in parallel, and a reader must never see half a file.
-        let path = self.cache_path(chart_name);
-        let tmp = path.with_extension(format!("senc.tmp{}", std::process::id()));
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(data)?;
-        drop(file);
-        fs::rename(&tmp, &path)
+        crate::paths::write_whole(&self.cache_path(chart_name), data)
+    }
+
+    /// Delete the cached files whose name (without `.senc`) `stale` picks.
+    pub fn remove_where(&self, stale: impl Fn(&str) -> bool) {
+        for entry in fs::read_dir(&self.cache_dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.strip_suffix(".senc").is_some_and(&stale) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// Clear all cached files

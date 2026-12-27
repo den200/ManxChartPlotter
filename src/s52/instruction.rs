@@ -285,16 +285,6 @@ impl RenderInstruction {
         }
     }
 
-    /// Check if this is a LineStyle instruction
-    pub fn is_line_style(&self) -> bool {
-        matches!(self, Self::LineStyle { .. })
-    }
-
-    /// Check if this is an AreaColor instruction
-    pub fn is_area_color(&self) -> bool {
-        matches!(self, Self::AreaColor { .. })
-    }
-
     /// Render back to canonical S-52 instruction text, e.g. "LS(SOLD,1,CSTLN)".
     ///
     /// Used by the `--dump-ir` conformance harness so Manx's resolved
@@ -625,9 +615,9 @@ mod tests {
     fn test_parse_multiple() {
         let instructions = RenderInstruction::parse_all("AC(LANDA);AP(AIRARE02);LS(SOLD,1,CHBLK)");
         assert_eq!(instructions.len(), 3);
-        assert!(instructions[0].is_area_color());
+        assert!(matches!(instructions[0], RenderInstruction::AreaColor { .. }));
         assert!(matches!(instructions[1], RenderInstruction::AreaPattern { .. }));
-        assert!(instructions[2].is_line_style());
+        assert!(matches!(instructions[2], RenderInstruction::LineStyle { .. }));
     }
 
     #[test]
@@ -804,16 +794,6 @@ mod tests {
 
         assert!(parse_instructions("LS(SOLD,1);CS();LC()").is_empty());
         assert_eq!(parse_instructions("CS();LC(LOWACC21)"), [LineOp::LC("LOWACC21".into())]);
-    }
-
-    #[test]
-    fn instruction_kind_predicates_say_no_to_other_kinds() {
-        let ls = RenderInstruction::parse_single("LS(SOLD,1,CSTLN)").unwrap();
-        let ac = RenderInstruction::parse_single("AC(LANDA)").unwrap();
-        let sy = RenderInstruction::parse_single("SY(BOYSAW12)").unwrap();
-        assert!(ls.is_line_style() && !ls.is_area_color());
-        assert!(ac.is_area_color() && !ac.is_line_style());
-        assert!(!sy.is_line_style() && !sy.is_area_color());
     }
 
     /// LS, AC and TX/TE carry a colour token; symbols, patterns, complex

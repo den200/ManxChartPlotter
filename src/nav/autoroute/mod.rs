@@ -13,6 +13,7 @@
 
 pub mod grid;
 pub mod hazards;
+mod locks;
 
 pub use hazards::SafetyConfig;
 
@@ -46,6 +47,9 @@ pub enum PlanError {
     Disconnected,
     /// The sea between the endpoints is closed at this draft and offing.
     Unreachable,
+    /// The short way between the ends crosses the 180° meridian, which the
+    /// plane the router works in is cut along.
+    DateLine,
     /// The user cancelled the plan.
     Cancelled,
 }
@@ -68,6 +72,11 @@ impl std::fmt::Display for PlanError {
             PlanError::Uncharted { which } => write!(
                 f,
                 "the {which} lies outside your charts — install the chart set that covers it"
+            ),
+            PlanError::DateLine => write!(
+                f,
+                "the passage crosses the 180° meridian — plan it in two parts, one to \
+                 each side of it"
             ),
             PlanError::Cancelled => write!(f, "cancelled"),
             PlanError::Unreachable => {
@@ -106,11 +115,246 @@ pub struct Corridor {
     pub start: LatLon,
     pub finish: LatLon,
     pub warnings: Vec<String>,
+    /// Overhead cables of unknown height the corridor was let under, as
+    /// Mercator segments. Empty unless the skipper asked for that way.
+    pub cables: Vec<[[f64; 2]; 2]>,
+    /// The canals along the way and the water round its locks, as Mercator
+    /// triangles: a sailing boat goes through them under engine.
+    pub canals: Vec<[[f64; 2]; 3]>,
+    /// The traffic lanes on the charts, and which way each goes.
+    pub lanes: Vec<([[f64; 2]; 3], f64)>,
+}
+
+/// A way the route did not take, because it goes under an overhead cable
+/// whose height the chart does not give.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CableWay {
+    pub nm: f64,
+    /// The first such cable on it.
+    pub at: LatLon,
+}
+
+/// Every overhead cable of unknown height, as Mercator segments.
+fn unknown_cables(sources: &[ChartSource<'_>]) -> Vec<[[f64; 2]; 2]> {
+    let mut out = Vec::new();
+    for s in sources {
+        let (rx, ry) = crate::tiles::latlon_to_mercator(s.info.ref_lat, s.info.ref_lon);
+        for f in s.data.features.iter().filter(|f| hazards::is_unknown_overhead(f)) {
+            if let Some(g) = &f.line_geometry {
+                for ring in g.resolve(&s.data.edge_table) {
+                    out.extend(ring.windows(2).map(|w| {
+                        [w[0], w[1]].map(|p| [rx + p[0] as f64, ry + p[1] as f64])
+                    }));
+                }
+            }
+            if let Some(g) = &f.area_geometry {
+                g.for_each_triangle_global(s.info.ref_lat, s.info.ref_lon, |t| {
+                    out.extend([[t[0], t[1]], [t[1], t[2]], [t[2], t[0]]]);
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The traffic lanes on the charts that say which way they go: triangles,
+/// and the direction in degrees.
+fn traffic_lanes(sources: &[ChartSource<'_>]) -> Vec<([[f64; 2]; 3], f64)> {
+    let mut out = Vec::new();
+    for s in sources {
+        for (f, way) in s.data.features.iter().filter_map(|f| Some((f, hazards::lane_direction(f)?))) {
+            if let Some(g) = &f.area_geometry {
+                g.for_each_triangle_global(s.info.ref_lat, s.info.ref_lon, |t| out.push((t, way)));
+            }
+        }
+    }
+    out
+}
+
+/// Where a way first runs against the traffic in a lane: "A vessel using a
+/// traffic separation scheme shall proceed in the appropriate traffic lane in
+/// the general direction of traffic flow for that lane" (COLREG 10(b)(i)).
+/// Crossing one is another matter.
+fn against_the_traffic(lanes: &[([[f64; 2]; 3], f64)], points: &[[f64; 2]]) -> Option<LatLon> {
+    const STEP_M: f64 = 200.0;
+    for w in points.windows(2).filter(|_| !lanes.is_empty()) {
+        let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+        let course = d[0].atan2(d[1]).to_degrees();
+        let n = (d[0].hypot(d[1]) / STEP_M).ceil().max(1.0) as usize;
+        for i in 0..n {
+            let t = (i as f64 + 0.5) / n as f64;
+            let p = [w[0][0] + d[0] * t, w[0][1] + d[1] * t];
+            let against = |way: f64| ((course - way + 180.0).rem_euclid(360.0) - 180.0).abs() > 120.0;
+            if lanes.iter().any(|(tri, way)| against(*way) && grid::point_in_triangle(p, *tri)) {
+                let (lat, lon) = Projection::to_wgs84(p[0], p[1]);
+                return Some(LatLon::new(lat, lon));
+            }
+        }
+    }
+    None
+}
+
+/// The canals and locks near a way, for [`Corridor::canals`]. Only charts
+/// that look closely enough to draw a canal's banks have a say in where it
+/// ends.
+fn canals_along(sources: &[ChartSource<'_>], locks: &[locks::Gate], points: &[[f64; 2]], k: f64) -> Vec<[[f64; 2]; 3]> {
+    const COARSEST: i64 = 300_000;
+    const LOCK_M: f64 = 300.0;
+    let lo = |i: usize| points.iter().map(|p| p[i]).fold(f64::MAX, f64::min);
+    let hi = |i: usize| points.iter().map(|p| p[i]).fold(f64::MIN, f64::max);
+    let (min, max) = ([lo(0), lo(1)], [hi(0), hi(1)]);
+    let mut out = Vec::new();
+    for s in sources.iter().filter(|s| s.info.native_scale as i64 <= COARSEST) {
+        for g in s.data.features.iter().filter(|f| hazards::is_canal(f)).filter_map(|f| f.area_geometry.as_ref()) {
+            g.for_each_triangle_global(s.info.ref_lat, s.info.ref_lon, |t| {
+                let off = |i: usize| t.iter().all(|p| p[i] < min[i]) || t.iter().all(|p| p[i] > max[i]);
+                if !off(0) && !off(1) {
+                    out.push(t);
+                }
+            });
+        }
+    }
+    for m in locks.iter().map(locks::middle) {
+        let r = LOCK_M * k;
+        let c = [[-r, -r], [r, -r], [r, r], [-r, r]].map(|d| [m[0] + d[0], m[1] + d[1]]);
+        out.extend([[c[0], c[1], c[2]], [c[0], c[2], c[3]]]);
+    }
+    out
+}
+
+/// Where a way (Mercator) crosses `lines` — cables, lock gates — in the
+/// order met. Places closer than `apart_m` are one: a power line has several
+/// wires, an area two edges, a lock two gates.
+fn crossings(cables: &[[[f64; 2]; 2]], points: &[[f64; 2]], apart_m: f64) -> Vec<LatLon> {
+    let mut out: Vec<LatLon> = Vec::new();
+    for w in points.windows(2) {
+        let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+        let mut on_leg: Vec<f64> = cables
+            .iter()
+            .filter_map(|[p, q]| {
+                let e = [q[0] - p[0], q[1] - p[1]];
+                let det = d[0] * e[1] - d[1] * e[0];
+                let r = [p[0] - w[0][0], p[1] - w[0][1]];
+                let t = (r[0] * e[1] - r[1] * e[0]) / det;
+                let u = (r[0] * d[1] - r[1] * d[0]) / det;
+                ((0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u)).then_some(t)
+            })
+            .collect();
+        on_leg.sort_by(f64::total_cmp);
+        for t in on_leg {
+            let (lat, lon) = Projection::to_wgs84(w[0][0] + d[0] * t, w[0][1] + d[1] * t);
+            let at = LatLon::new(lat, lon);
+            if out.last().is_none_or(|l| crate::geo::distance_m(*l, at) > apart_m) {
+                out.push(at);
+            }
+        }
+    }
+    out
+}
+
+/// Wires closer than this are one line.
+const CABLES_APART_M: f64 = 200.0;
+/// Spans closer than this open together.
+const BRIDGES_APART_M: f64 = 200.0;
+/// Gates closer than this are one lock, or one flight of them.
+const LOCKS_APART_M: f64 = 1_000.0;
+
+/// What to say of a way that passes under `cables`, if it does.
+pub fn cable_warning(cables: &[[[f64; 2]; 2]], points: &[[f64; 2]]) -> Option<String> {
+    let at = crossings(cables, points, CABLES_APART_M);
+    let places: Vec<String> =
+        at.iter().map(|p| crate::nav::pointfx::place_label(p.lat, p.lon)).collect();
+    (!places.is_empty()).then(|| {
+        format!(
+            "THIS ROUTE GOES UNDER {} OF UNKNOWN HEIGHT, near {} — the chart does not say if \
+             your mast fits. Find out the height before you go",
+            if places.len() == 1 { "AN OVERHEAD CABLE" } else { "OVERHEAD CABLES" },
+            places.join(" and near ")
+        )
+    })
+}
+
+/// The way there under cables of unknown height, if it is worth telling the
+/// skipper about: at least a tenth and a mile shorter than the route found
+/// (`found_nm`), or the only one there is.
+pub fn way_under_cables(
+    sources: &[ChartSource<'_>],
+    start: LatLon,
+    finish: LatLon,
+    safety: &SafetyConfig,
+    margin_factor: f64,
+    found_nm: Option<f64>,
+) -> Option<CableWay> {
+    let worth = |nm: f64| found_nm.is_none_or(|f| nm <= 0.9 * f && nm <= f - 1.0);
+    // Nothing is shorter than the straight line, so most passages end here.
+    if safety.allow_unknown_overhead
+        || !worth(crate::geo::distance_m(start, finish) / METRES_PER_NM)
+        || unknown_cables(sources).is_empty()
+    {
+        return None;
+    }
+    let asked = SafetyConfig { allow_unknown_overhead: true, ..*safety };
+    let c = corridor(sources, start, finish, &asked, margin_factor).ok()?;
+    let nm = c.nm();
+    let at = *crossings(&c.cables, &c.points, CABLES_APART_M).first()?;
+    worth(nm).then_some(CableWay { nm, at })
+}
+
+impl Corridor {
+    /// Is this place in a canal or at a lock?
+    pub fn in_canal(&self, p: [f64; 2]) -> bool {
+        self.canals.iter().any(|t| grid::point_in_triangle(p, *t))
+    }
+
+    /// What to say first of a route along `points`: the cables it passes
+    /// under, then the bridges that must open for it and the locks it goes
+    /// through.
+    pub fn notes_on_the_way(&self, points: &[[f64; 2]]) -> Vec<String> {
+        let mut notes: Vec<String> = cable_warning(&self.cables, points).into_iter().collect();
+        if let Some(at) = against_the_traffic(&self.lanes, points) {
+            notes.push(format!(
+                "THIS ROUTE GOES AGAINST THE TRAFFIC IN A SHIPPING LANE, near {} — use the lane going your \
+                 way, or keep out of them",
+                crate::nav::pointfx::place_label(at.lat, at.lon)
+            ));
+        }
+        let places = |lines: &[[[f64; 2]; 2]], apart_m: f64| -> Vec<String> {
+            crossings(lines, points, apart_m)
+                .iter()
+                .map(|p| crate::nav::pointfx::place_label(p.lat, p.lon))
+                .collect()
+        };
+        let bridges = places(&self.grid.bridges, BRIDGES_APART_M);
+        if !bridges.is_empty() {
+            notes.push(format!(
+                "{} must open for you, near {} — check opening hours and how to call. Waiting \
+                 there is not counted",
+                if bridges.len() == 1 { "a bridge" } else { "bridges" },
+                bridges.join(" and near ")
+            ));
+        }
+        let locks = places(&self.grid.locks, LOCKS_APART_M);
+        if !locks.is_empty() {
+            notes.push(format!(
+                "goes through {} near {} — check opening hours, depth and fees. Waiting \
+                 there is not counted",
+                if locks.len() == 1 { "a lock" } else { "locks" },
+                locks.join(" and near ")
+            ));
+        }
+        notes
+    }
+
+    /// Its length over the ground.
+    pub fn nm(&self) -> f64 {
+        self.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum::<f64>()
+            / (METRES_PER_NM * self.k)
+    }
 }
 
 /// Said when a route crosses an area the chart asks care in.
 pub const CAUTION_AREA_NOTE: &str =
-    "the route crosses a caution, restricted or exercise area — check the chart for what applies there";
+    "the route crosses a caution, restricted, exercise or traffic separation area — check the chart for what applies there";
 
 /// How far an endpoint may be moved off the hard, and how far from each end
 /// the offing fades in. A mile: the length of a harbour and its approach.
@@ -142,6 +386,9 @@ pub fn corridor(
 ) -> Result<Corridor, PlanError> {
     if sources.is_empty() {
         return Err(PlanError::NoCharts);
+    }
+    if crosses_date_line(start, finish) {
+        return Err(PlanError::DateLine);
     }
     let a = merc(start);
     let b = merc(finish);
@@ -192,8 +439,7 @@ pub fn corridor(
             offing_soft_m: safety.offing_soft_nm * nm,
             ends: vec![a, b],
             taper_m: reach,
-            gates: coarse.gates.clone(),
-            gate_taper_m: GATE_TAPER_NM * nm,
+            gates: grid::Gates::new(coarse.gates.clone(), GATE_TAPER_NM * nm),
             loose: true,
         };
         let way = match grid::find_path(&coarse, cs, cg, &way_params) {
@@ -231,7 +477,11 @@ pub fn corridor(
                 };
                 let (start_at, finish_at) =
                     (to_latlon(points[0]), to_latlon(points[points.len() - 1]));
+                // What the coarse grid found shut, and the fine one opened.
+                coarse.bridges.append(&mut fine.bridges);
                 return Ok(Corridor {
+                    lanes: traffic_lanes(sources),
+                    canals: canals_along(sources, &coarse.locks, &points, k),
                     grid: coarse,
                     k,
                     params,
@@ -239,6 +489,11 @@ pub fn corridor(
                     start: start_at,
                     finish: finish_at,
                     warnings,
+                    cables: if safety.allow_unknown_overhead {
+                        unknown_cables(sources)
+                    } else {
+                        Vec::new()
+                    },
                 });
             }
             Err(FineError::Plan(e)) => return Err(e),
@@ -284,6 +539,11 @@ pub fn corridor(
         }
     }
     Err(PlanError::Unreachable)
+}
+
+/// Is the short way from `a` to `b` across the 180° meridian?
+pub fn crosses_date_line(a: LatLon, b: LatLon) -> bool {
+    (a.lon - b.lon).abs() > 180.0
 }
 
 /// Does any fine cell inside coarse cell `(x, y)` hold water the strict
@@ -365,8 +625,7 @@ fn fine_route(
         offing_soft_m: safety.offing_soft_nm * nm,
         ends: vec![a_free, b_free],
         taper_m: reach,
-        gates: fine.gates.clone(),
-        gate_taper_m: GATE_TAPER_NM * nm,
+        gates: grid::Gates::new(fine.gates.clone(), GATE_TAPER_NM * nm),
         loose: false,
     };
 
@@ -484,7 +743,8 @@ pub fn plan_in_box(
 /// The corridor as an ordinary route: its vertices as waypoints, named for
 /// what they are. `start` and `finish` are the requested ends, for the name.
 pub fn route_from_corridor(corridor: &Corridor, start: LatLon, finish: LatLon) -> Planned {
-    let warnings = corridor.warnings.clone();
+    let mut warnings = corridor.warnings.clone();
+    warnings.splice(0..0, corridor.notes_on_the_way(&corridor.points));
     let points: Vec<LatLon> = corridor
         .points
         .iter()
@@ -572,55 +832,104 @@ fn stamp_hazards(grid: &mut Grid, sources: &[ChartSource<'_>], safety: &SafetyCo
     grid.close_all();
     let mut ordered: Vec<&ChartSource> = sources.iter().collect();
     ordered.sort_by(|x, y| y.info.native_scale.cmp(&x.info.native_scale));
-    let mut gates = Vec::new();
-    for source in &ordered {
-        stamp_chart(grid, source, safety, &mut gates);
-    }
+    // Each thread stamps every chart on its own band of rows. All of them
+    // collect the same gates.
+    let covers: Vec<grid::Coverage> = ordered.iter().map(|s| coverage(s)).collect();
+    let covers: Vec<&grid::Coverage> = covers.iter().collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let mut bands = grid.split(threads);
+    let stamped: Vec<_> = std::thread::scope(|scope| {
+        let (ordered, covers) = (&ordered, &covers);
+        let work: Vec<_> = bands
+            .iter_mut()
+            .map(|band| {
+                scope.spawn(move || {
+                    let mut openings = Openings::default();
+                    let mut from = 0;
+                    // Charts of one scale are opened together before any of
+                    // them is stamped: each knows only its own side of the
+                    // edge they share.
+                    for same in ordered.chunk_by(|x, y| x.info.native_scale == y.info.native_scale) {
+                        let to = from + same.len();
+                        band.cover(&covers[from..to], &covers[from..]);
+                        for c in &covers[from..to] {
+                            openings.overrule(c);
+                        }
+                        for source in same {
+                            stamp_chart(band, source, safety, &mut openings);
+                        }
+                        from = to;
+                    }
+                    openings
+                })
+            })
+            .collect();
+        work.into_iter().map(|w| w.join().expect("a stamping thread")).collect()
+    });
+    grid.join(bands);
+    let openings = stamped.into_iter().next().unwrap_or_default();
     // Opening bridges last, over every chart: the spans either side of an
     // opening (and a finer chart's piers and fenders) are stamped over the
     // cells it shares with them, and a 30 m opening is a single cell. Carved
     // any earlier, a later chart would stamp it shut again.
-    for span in gates {
-        if let Some(centre) = grid.open_gate(&span) {
-            grid.gates.push(centre);
-        }
+    for span in &openings.spans {
+        grid.open_gate(span);
+    }
+    grid.bridges.extend(openings.lines);
+    if safety.use_canals {
+        locks::open_locks(grid, &openings.locks, &ordered, safety);
     }
     grid.finalize();
 }
 
-/// Rasterize one chart: erase its own coverage, then stamp what it forbids.
-///
-/// Opening bridge spans are not carved here but collected into `gates`, one
-/// list of triangles per span, for the caller to open once every chart is
-/// down.
-fn stamp_chart(
-    grid: &mut Grid,
-    source: &ChartSource<'_>,
-    safety: &SafetyConfig,
-    gates: &mut Vec<Vec<[[f64; 2]; 3]>>,
-) {
-    let info = source.info;
-    let data = source.data;
-    let (ref_mx, ref_my) = crate::tiles::latlon_to_mercator(info.ref_lat, info.ref_lon);
+/// What opens for a boat: collected while the charts are stamped, and opened
+/// once every one of them is down.
+#[derive(Default)]
+struct Openings {
+    /// Opening bridge spans, a list of triangles each.
+    spans: Vec<Vec<[[f64; 2]; 3]>>,
+    /// Opening bridges drawn as a line. They shut nothing, and are only
+    /// there to be named.
+    lines: Vec<[[f64; 2]; 2]>,
+    /// Lock gates, with their chart's scale.
+    locks: Vec<(locks::Gate, i64)>,
+}
 
-    // The eraser pass: within this chart's stated coverage, this chart is
-    // the truth, so whatever a coarser chart said there is wiped — and on a
-    // grid that starts closed, this is also what opens charted water.
-    let mut covered = false;
-    for feature in &data.features {
+impl Openings {
+    /// An opening bridge on a coarser chart, where this one looks closer: if
+    /// it opens, this chart says so itself, and if it does not, the coarser
+    /// chart's opening must not be carved through what this one shows there.
+    fn overrule(&mut self, cover: &grid::Coverage) {
+        for &tri in &cover.triangles {
+            self.spans.retain(|span| {
+                let pts: Vec<_> = span.iter().flatten().collect();
+                let n = pts.len().max(1) as f64;
+                let centre = [
+                    pts.iter().map(|p| p[0]).sum::<f64>() / n,
+                    pts.iter().map(|p| p[1]).sum::<f64>() / n,
+                ];
+                !grid::point_in_triangle(centre, tri)
+            });
+            self.lines.retain(|l| !grid::point_in_triangle(locks::middle(l), tri));
+            self.locks.retain(|(g, _)| !grid::point_in_triangle(locks::middle(g), tri));
+        }
+    }
+}
+
+/// Where this chart is the truth: its stated coverage, or its extent if it
+/// states none — the best claim it makes.
+fn coverage(source: &ChartSource<'_>) -> grid::Coverage {
+    let info = source.info;
+    let mut triangles = Vec::new();
+    for feature in &source.data.features {
         if !feature.is_coverage() || feature.attribute_int("CATCOV") != Some(1) {
             continue;
         }
         if let Some(geom) = &feature.area_geometry {
-            geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |tri| {
-                grid.clear_triangle(tri);
-                covered = true;
-            });
+            geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |tri| triangles.push(tri));
         }
     }
-    if !covered {
-        // A cell with no stated coverage: its extent is the best claim it
-        // makes. Its own land and shoals are stamped next either way.
+    if triangles.is_empty() {
         let e = &info.extent_mercator;
         let (sw, se, ne, nw) = (
             [e.min_x, e.min_y],
@@ -628,9 +937,17 @@ fn stamp_chart(
             [e.max_x, e.max_y],
             [e.min_x, e.max_y],
         );
-        grid.clear_triangle([sw, se, ne]);
-        grid.clear_triangle([sw, ne, nw]);
+        triangles.extend([[sw, se, ne], [sw, ne, nw]]);
     }
+    grid::Coverage::new(triangles)
+}
+
+/// Rasterize what one chart forbids. Its coverage is open already
+/// ([`Grid::cover`]).
+fn stamp_chart(grid: &mut Grid, source: &ChartSource<'_>, safety: &SafetyConfig, openings: &mut Openings) {
+    let info = source.info;
+    let data = source.data;
+    let (ref_mx, ref_my) = crate::tiles::latlon_to_mercator(info.ref_lat, info.ref_lon);
 
     let contour = safety.safety_contour_m();
     for feature in &data.features {
@@ -639,6 +956,7 @@ fn stamp_chart(
             if let Some(mp) = &feature.multipoint_geometry {
                 for p in &mp.points {
                     if (p[2] as f64) < contour {
+                        grid.hold = true;
                         grid.stamp_point([ref_mx + p[0] as f64, ref_my + p[1] as f64], true);
                     }
                 }
@@ -649,11 +967,32 @@ fn stamp_chart(
             continue;
         };
         let hard = severity == Severity::Hard;
+        grid.hold = !hazards::stands_at_a_bridge(feature);
+        grid.hold_edges = hazards::is_danger_spot(feature);
+        if hazards::is_lock_gate(feature) {
+            let mut pts: Vec<[f64; 2]> = Vec::new();
+            if let Some(geom) = &feature.area_geometry {
+                geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |tri| pts.extend(tri));
+            }
+            if let Some(geom) = &feature.line_geometry {
+                for ring in geom.resolve(&data.edge_table) {
+                    pts.extend(ring.iter().map(|p| [ref_mx + p[0] as f64, ref_my + p[1] as f64]));
+                }
+            }
+            openings.locks.extend(locks::gate(&pts).map(|g| (g, info.native_scale as i64)));
+        }
         if hazards::is_gate(feature, safety) {
             if let Some(geom) = &feature.area_geometry {
                 let mut span = Vec::new();
                 geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |tri| span.push(tri));
-                gates.push(span);
+                openings.spans.push(span);
+            }
+            if let Some(geom) = &feature.line_geometry {
+                for ring in geom.resolve(&data.edge_table) {
+                    openings.lines.extend(ring.windows(2).map(|w| {
+                        [w[0], w[1]].map(|p| [ref_mx + p[0] as f64, ref_my + p[1] as f64])
+                    }));
+                }
             }
         }
         if let Some(geom) = &feature.area_geometry {
@@ -814,6 +1153,21 @@ mod tests {
         /// Coverage this chart vouches for (M_COVR, CATCOV 1).
         fn covered(self, r: [f64; 4]) -> Self {
             self.area("M_COVR", &[("CATCOV", AttributeValue::Integer(1))], r)
+        }
+
+        /// A rock awash.
+        fn rock(mut self, p: [f64; 2]) -> Self {
+            let (x, y) = Projection::to_wgs84(p[0], p[1]);
+            let mut f = feature("UWTROC", &[("VALSOU", AttributeValue::Float(0.0))]);
+            f.feature_type = FeatureType::Point;
+            f.point_geometry = Some(crate::senc::PointGeometry { x, y });
+            self.features.push(f);
+            self
+        }
+
+        fn sounding(mut self, p: [f64; 2], depth: f32) -> Self {
+            self.features.push(soundings(&[(p, depth)]));
+            self
         }
 
         fn land(self, r: [f64; 4]) -> Self {
@@ -1024,6 +1378,7 @@ mod tests {
             PlanError::Uncharted { which: "finish" },
             PlanError::Disconnected,
             PlanError::Unreachable,
+            PlanError::DateLine,
             PlanError::Cancelled,
         ];
         let texts: Vec<String> = all.iter().map(|e| e.to_string()).collect();
@@ -1034,6 +1389,136 @@ mod tests {
         assert!(texts[3].contains("finish"), "{}", texts[3]);
         let distinct: BTreeSet<&String> = texts.iter().collect();
         assert_eq!(distinct.len(), texts.len(), "each failure reads differently");
+    }
+
+    /// A sea 60 km wide and split by land, with one 1 km passage through it
+    /// under a cable; `round` leaves open water past the land's north end.
+    fn cable_sound(attrs: &[(&str, AttributeValue)], round: bool) -> TestChart {
+        let top = if round { 20_000.0 } else { 40_000.0 };
+        let sea = [-10_000.0, -40_000.0, 30_000.0, 40_000.0];
+        let r = |x0, y0, x1, y1| rect(at(x0, y0), at(x1, y1));
+        Sea::new()
+            .covered(r(sea[0], sea[1], sea[2], sea[3]))
+            .area("DEPARE", &[("DRVAL1", AttributeValue::Float(20.0))], r(sea[0], sea[1], sea[2], sea[3]))
+            .land(r(9_000.0, -40_000.0, 11_000.0, -500.0))
+            .land(r(9_000.0, 500.0, 11_000.0, top))
+            .line("CBLOHD", attrs, &[at(10_000.0, -600.0), at(10_000.0, 600.0)])
+            .chart(r(sea[0], sea[1], sea[2], sea[3]))
+    }
+
+    /// The Cape Cod Canal: a cable of unknown height hangs over the short
+    /// way. It is never taken unasked, but the skipper is told of it, how
+    /// long it is and where; asked for, it is taken, and says what it does.
+    #[test]
+    fn a_way_under_a_cable_of_unknown_height_is_offered_never_taken() {
+        let (a, _) = end(at(0.0, 0.0));
+        let (b, _) = end(at(20_000.0, 0.0));
+        let cable = at(10_000.0, 0.0);
+        let s = safety();
+        let asked = SafetyConfig { allow_unknown_overhead: true, ..s };
+
+        let chart = cable_sound(&[], true);
+        let src = [chart.source()];
+        let found = corridor(&src, a, b, &s, 2.5).expect("the way round");
+        assert!(crossings(&unknown_cables(&src), &found.points, CABLES_APART_M).is_empty());
+        assert!(found.nm() > 12.0, "{} NM", found.nm());
+
+        let straight = crate::geo::distance_m(a, b) / METRES_PER_NM;
+        let way = way_under_cables(&src, a, b, &s, 2.5, Some(found.nm())).expect("offered");
+        assert!((way.nm - straight).abs() < 0.03 * straight, "{} NM", way.nm);
+        assert!(crate::geo::distance_m(way.at, latlon(cable)) < 700.0);
+
+        let taken = corridor(&src, a, b, &asked, 2.5).unwrap();
+        let said = route_from_corridor(&taken, a, b).warnings;
+        assert!(said[0].contains("UNKNOWN HEIGHT"), "{said:?}");
+        // The ordinary route has nothing to say about it.
+        assert!(!route_from_corridor(&found, a, b).warnings.iter().any(|w| w.contains("CABLE")));
+
+        // The only way there is: offered with no route to compare it with.
+        let shut = cable_sound(&[], false);
+        let src = [shut.source()];
+        assert!(corridor(&src, a, b, &s, 1.0).is_err());
+        assert!(way_under_cables(&src, a, b, &s, 1.0, None).is_some());
+
+        // A cable known to be too low is not offered at all.
+        let low = cable_sound(&[("VERCLR", AttributeValue::Float(10.0))], true);
+        assert_eq!(way_under_cables(&[low.source()], a, b, &s, 2.5, Some(found.nm())), None);
+    }
+
+    /// A sea shut by a mile of land from edge to edge, with one lock through
+    /// it the size of Brunsbüttel's large ones: a chamber 310 m by 42 m of
+    /// ground, so 540 by 73 of plane at 55°N.
+    fn locked_sea(gates: &[(f64, i32)], extra: impl Fn(Sea) -> Sea) -> TestChart {
+        let r = |x0, y0, x1, y1| rect(at(x0, y0), at(x1, y1));
+        let sea = r(-10_000.0, -30_000.0, 30_000.0, 30_000.0);
+        let mut s = Sea::new()
+            .covered(sea)
+            .area("DEPARE", &[("DRVAL1", AttributeValue::Float(11.0))], sea)
+            .land(r(9_500.0, -30_000.0, 10_500.0, -36.5))
+            .land(r(9_500.0, 36.5, 10_500.0, 30_000.0));
+        for &(x, cat) in gates {
+            s = s.line("GATCON", &[("CATGAT", AttributeValue::Integer(cat))], &[at(x, -36.5), at(x, 36.5)]);
+        }
+        extra(s).chart(sea)
+    }
+
+    #[test]
+    fn a_lock_is_gone_through_and_named_and_nothing_else_shut_is() {
+        let (a, _) = end(at(0.0, 0.0));
+        let (b, _) = end(at(20_000.0, 0.0));
+        let s = safety();
+        let lock = [(9_730.0, 4), (10_270.0, 4)];
+        let same = |s: Sea| s;
+        let across = |x: f64| [at(x, -36.5), at(x, 36.5)];
+        let box_of = |x0: f64, x1: f64| rect(at(x0, -36.5), at(x1, 36.5));
+
+        let chart = locked_sea(&lock, same);
+        let c = corridor(&[chart.source()], a, b, &s, 0.35).expect("through the lock");
+        let straight = crate::geo::distance_m(a, b) / METRES_PER_NM;
+        assert!((c.nm() - straight).abs() < 0.01 * straight, "{} NM", c.nm());
+        let notes = route_from_corridor(&c, a, b).warnings;
+        assert_eq!(notes.iter().filter(|w| w.starts_with("goes through a lock near")).count(), 1, "{notes:?}");
+        assert!(c.in_canal(at(10_000.0, 0.0)) && !c.in_canal(at(5_000.0, 0.0)));
+
+        // The keeper knows the depth where the chart does not say.
+        let unsaid = locked_sea(&lock, |s| s.area("DEPARE", &[], box_of(9_730.0, 10_270.0)));
+        assert!(corridor(&[unsaid.source()], a, b, &s, 0.35).is_ok());
+
+        let shut = |what: &str, chart: TestChart, s: &SafetyConfig| {
+            assert!(corridor(&[chart.source()], a, b, s, 0.35).is_err(), "{what}");
+        };
+        shut("canals off", locked_sea(&lock, same), &SafetyConfig { use_canals: false, ..s });
+        shut("one gate", locked_sea(&[(10_000.0, 4)], same), &s);
+        shut("a sluice", locked_sea(&[(9_730.0, 6), (10_270.0, 6)], same), &s);
+        shut("a wall in the chamber", locked_sea(&lock, |s| s.line("SLCONS", &[], &across(10_000.0))), &s);
+        shut("a rock in the chamber", locked_sea(&lock, |s| s.rock(at(10_000.0, 0.0))), &s);
+        shut("a shallow sounding in the chamber", locked_sea(&lock, |s| s.sounding(at(10_000.0, 0.0), 1.0)), &s);
+        let deep = locked_sea(&lock, |s| s.sounding(at(10_000.0, 0.0), 9.0));
+        assert!(corridor(&[deep.source()], a, b, &s, 0.35).is_ok(), "a deep sounding");
+        // The longest sea locks are 500 m; two gates further apart than 600
+        // are not one chamber.
+        let gates = |first: f64| {
+            let r = |x0, y0, x1, y1| rect(at(x0, y0), at(x1, y1));
+            locked_sea(&[(first, 4), lock[1]], |s| {
+                s.land(r(8_950.0, -30_000.0, 9_500.0, -36.5)).land(r(8_950.0, 36.5, 9_500.0, 30_000.0))
+            })
+        };
+        assert!(corridor(&[gates(9_300.0).source()], a, b, &s, 0.35).is_ok(), "556 m apart");
+        shut("gates 728 m apart", gates(9_000.0), &s);
+        shut("a barrage before it", locked_sea(&[lock[0], lock[1], (9_600.0, 2)], same), &s);
+        let shallow = [("DRVAL1", AttributeValue::Float(1.0))];
+        shut("a shallow chamber", locked_sea(&lock, |s| s.area("DEPARE", &shallow, box_of(9_730.0, 10_270.0))), &s);
+        let low = [("CATBRG", AttributeValue::Integer(1)), ("VERCLR", AttributeValue::Float(10.0))];
+        shut("a low bridge over it", locked_sea(&lock, |s| s.area("BRIDGE", &low, box_of(9_990.0, 10_010.0))), &s);
+    }
+
+    /// Fiji lies on both sides of 180°: Taveuni to Suva is a hundred miles,
+    /// not once round the world.
+    #[test]
+    fn a_passage_over_the_date_line_is_refused_by_name() {
+        let (east, west) = (LatLon::new(-16.8, -179.9), LatLon::new(-18.1, 178.4));
+        assert!(crosses_date_line(east, west) && crosses_date_line(west, east));
+        assert!(!crosses_date_line(LatLon::new(50.9, 1.4), LatLon::new(50.9, -1.4)), "Greenwich");
     }
 
     /// The box is the passage's bounding box grown on every side by
@@ -1069,6 +1554,9 @@ mod tests {
             start: latlon(points[0]),
             finish: latlon(points[3]),
             warnings: vec!["a note".into()],
+            cables: Vec::new(),
+            canals: Vec::new(),
+            lanes: Vec::new(),
         };
         let planned = route_from_corridor(&corridor, latlon(points[0]), latlon(points[3]));
         let names: Vec<&str> = planned.waypoints.iter().map(|w| w.name.as_str()).collect();
@@ -1257,7 +1745,7 @@ mod tests {
         assert!(close(c.params.offing_min_m, 0.2 * nm), "{}", c.params.offing_min_m);
         assert!(close(c.params.offing_soft_m, 0.5 * nm), "{}", c.params.offing_soft_m);
         assert!(close(c.params.taper_m, nm), "the offing fades over a mile: {}", c.params.taper_m);
-        assert!(close(c.params.gate_taper_m, 0.2 * nm), "{}", c.params.gate_taper_m);
+        assert!(close(c.params.gates.taper_m(), 0.2 * nm), "{}", c.params.gates.taper_m());
         assert_eq!(c.params.ends, vec![a, b]);
         assert!(!c.params.loose);
         assert!(close(c.grid.res, 50.0 * k), "{}", c.grid.res);
@@ -1802,6 +2290,165 @@ mod tests {
         let (start, _) = end(at(0.0, 0.0));
         let (finish, _) = end(at(x1 + 5_000.0, 0.0));
         Choice { chart: sea.chart(cover), start, finish, land, half_width: h, island_top }
+    }
+
+    /// A small-scale chart shows an opening bridge between two shores; the
+    /// harbour chart over it shows the same bridge fixed. The harbour chart
+    /// is right, and there is no way through. Where it shows the bridge
+    /// opening as well, there is.
+    #[test]
+    fn a_finer_charts_fixed_bridge_is_not_opened_by_a_coarser_chart() {
+        let cover = rect(at(-6_000.0, -4_000.0), at(6_000.0, 4_000.0));
+        let bridged = |catbrg: i32| {
+            Sea::new()
+                .covered(cover)
+                .land(rect(at(-20.0, 100.0), at(20.0, 4_000.0)))
+                .land(rect(at(-20.0, -4_000.0), at(20.0, -100.0)))
+                .area(
+                    "BRIDGE",
+                    &[("CATBRG", AttributeValue::Integer(catbrg))],
+                    rect(at(-20.0, -100.0), at(20.0, 100.0)),
+                )
+        };
+        // CATBRG 1 is a fixed bridge, 5 a bascule.
+        let coarse = bridged(5).scale(90_000).chart(cover);
+        let (start, _) = end(at(-3_000.0, 0.0));
+        let (finish, _) = end(at(3_000.0, 0.0));
+        let through = |catbrg: i32| {
+            let fine = bridged(catbrg).scale(10_000).chart(cover);
+            // Shut in, the router moves an end to water that connects: it is
+            // crossing the bridge's line that tells.
+            corridor(&[fine.source(), coarse.source()], start, finish, &safety(), MARGIN_FACTORS[0])
+                .is_ok_and(|c| c.points[0][0] < at(-20.0, 0.0)[0] && c.points.last().unwrap()[0] > at(20.0, 0.0)[0])
+        };
+        assert!(through(5));
+        assert!(!through(1));
+    }
+
+    /// Two charts side by side, a danger on one of them close to the edge
+    /// they share: it is still there when the other is laid down. With a
+    /// coarser chart of the whole under both, its shoal does not come back
+    /// along that edge where they show deep water.
+    #[test]
+    fn a_neighbouring_chart_does_not_erase_what_stands_at_the_shared_edge() {
+        let r = |x0, y0, x1, y1| rect(at(x0, y0), at(x1, y1));
+        // The edge runs down the middle of a column of cells.
+        let x = -6_000.0 + 100.5 * safety().grid_res_m;
+        let west = r(-6_000.0, -4_000.0, x, 4_000.0);
+        let east = r(x, -4_000.0, 6_000.0, 4_000.0);
+        let whole = r(-6_000.0, -4_000.0, 6_000.0, 4_000.0);
+        let rock = at(x - 4.0, 0.0);
+        let shoal = [("DRVAL1", AttributeValue::Float(1.0))];
+        for (west_scale, east_scale) in [(50_000, 50_000), (50_000, 12_000), (12_000, 50_000)] {
+            // Its coverage stated twice, as some charts do.
+            let a = Sea::new()
+                .covered(west)
+                .covered(west)
+                .area("OBSTRN", &[], rect([rock[0] - 1.0, rock[1] - 1.0], [rock[0] + 1.0, rock[1] + 1.0]))
+                .scale(west_scale)
+                .chart(west);
+            let b = Sea::new().covered(east).scale(east_scale).chart(east);
+            let c = Sea::new().covered(whole).area("DEPARE", &shoal, whole).scale(350_000).chart(whole);
+            for sources in [vec![a.source(), b.source()], vec![b.source(), c.source(), a.source()]] {
+                let g = build_hazard_grid(&sources, whole_min(whole), whole_max(whole), &safety(), 1.0);
+                let blocked = |p| g.cell_of(p).is_none_or(|(x, y)| g.is_blocked(x, y));
+                assert!(blocked(rock), "the rock, scales {west_scale} and {east_scale}");
+                for d in [-200.0, -30.0, 0.0, 30.0, 200.0] {
+                    assert!(!blocked(at(x + d, 1_500.0)), "deep water {d} m from the edge, scales {west_scale} and {east_scale}");
+                }
+            }
+        }
+    }
+
+    /// Two harbour charts whose edges were rounded a metre apart, over an
+    /// overview with a shoal there: the slit is no wall, wherever the cells
+    /// fall.
+    #[test]
+    fn a_slit_between_two_charts_is_no_wall() {
+        let whole = rect(at(-6_000.0, -4_000.0), at(6_000.0, 4_000.0));
+        let shoal = [("DRVAL1", AttributeValue::Float(1.0))];
+        let under = Sea::new().covered(whole).area("DEPARE", &shoal, whole).scale(350_000).chart(whole);
+        for i in 0..40 {
+            let x = i as f64 * safety().grid_res_m / 40.0;
+            let (west, east) = (rect(at(-6_000.0, -4_000.0), at(x, 4_000.0)), rect(at(x + 1.0, -4_000.0), at(6_000.0, 4_000.0)));
+            let a = Sea::new().covered(west).scale(12_000).chart(west);
+            let b = Sea::new().covered(east).scale(12_000).chart(east);
+            let g = build_hazard_grid(&[under.source(), a.source(), b.source()], whole_min(whole), whole_max(whole), &safety(), 1.0);
+            for d in -3..=3 {
+                let (cx, cy) = g.cell_of(at(x + d as f64 * safety().grid_res_m, 1_500.0)).unwrap();
+                assert!(!g.is_blocked(cx, cy), "edge at {x} m, {d} cells from it");
+            }
+        }
+    }
+
+    fn whole_min(r: [f64; 4]) -> [f64; 2] {
+        [r[0], r[1]]
+    }
+    fn whole_max(r: [f64; 4]) -> [f64; 2] {
+        [r[2], r[3]]
+    }
+
+    /// COLREG 10(b)(i): with the traffic is right, against it is said, and
+    /// crossing at a right angle (10(c)) is neither.
+    #[test]
+    fn a_route_against_the_traffic_in_a_lane_says_so() {
+        let r = rect(at(-3_000.0, -500.0), at(3_000.0, 500.0));
+        // 090°: ships go east here.
+        let chart = Sea::new()
+            .covered(rect(at(-6_000.0, -4_000.0), at(6_000.0, 4_000.0)))
+            .area("TSSLPT", &[("ORIENT", AttributeValue::Float(90.0))], r)
+            .chart(r);
+        let lanes = traffic_lanes(&[chart.source()]);
+        let along = [at(-5_000.0, 0.0), at(5_000.0, 0.0)];
+        let across = [at(0.0, -3_000.0), at(0.0, 3_000.0)];
+        assert_eq!(against_the_traffic(&lanes, &along), None);
+        assert_eq!(against_the_traffic(&lanes, &across), None);
+        assert!(against_the_traffic(&lanes, &[along[1], along[0]]).is_some());
+    }
+
+    /// A bridge that opens is a way through, and the route says it must. A
+    /// rock in the opening, a shoal or a low cable over it are not opened
+    /// with the bridge; its own piers do not shut it.
+    #[test]
+    fn an_opening_bridge_is_named_and_opens_nothing_but_itself() {
+        let r = |x0, y0, x1, y1| rect(at(x0, y0), at(x1, y1));
+        let cover = r(-6_000.0, -4_000.0, 6_000.0, 4_000.0);
+        let (a, _) = end(at(-3_000.0, 0.0));
+        let (b, _) = end(at(3_000.0, 0.0));
+        // An opening 100 m of plane wide between fixed spans.
+        let through = |extra: &dyn Fn(Sea) -> Sea| {
+            let sea = Sea::new()
+                .covered(cover)
+                .area("BRIDGE", &[], r(-20.0, 50.0, 20.0, 4_000.0))
+                .area("BRIDGE", &[], r(-20.0, -4_000.0, 20.0, -50.0))
+                .area("BRIDGE", &[("CATBRG", AttributeValue::Integer(5))], r(-20.0, -50.0, 20.0, 50.0));
+            let chart = extra(sea).chart(cover);
+            let c = corridor(&[chart.source()], a, b, &safety(), MARGIN_FACTORS[0]).ok()?;
+            let crossed = c.points[0][0] < at(-20.0, 0.0)[0] && c.points.last().unwrap()[0] > at(20.0, 0.0)[0];
+            crossed.then(|| route_from_corridor(&c, a, b).warnings)
+        };
+        let said = through(&|s| s).expect("through the opening");
+        assert_eq!(said.iter().filter(|w| w.contains("must open for you")).count(), 1, "{said:?}");
+        // The same bridge drawn as a line shuts nothing, but must open too.
+        let line = Sea::new().covered(cover).line("BRIDGE", &[("CATBRG", AttributeValue::Integer(5))], &[at(0.0, -3_900.0), at(0.0, 3_900.0)]).chart(cover);
+        let c = corridor(&[line.source()], a, b, &safety(), MARGIN_FACTORS[0]).expect("a way");
+        assert!(route_from_corridor(&c, a, b).warnings.iter().any(|w| w.contains("a bridge must open for you")));
+        assert!(through(&|s| s.area("PYLONS", &[], r(-20.0, 45.0, 20.0, 60.0))).is_some());
+
+        let shoal = [("DRVAL1", AttributeValue::Float(1.0))];
+        assert!(through(&|s| s.area("DEPARE", &shoal, r(-80.0, -60.0, 80.0, 60.0))).is_none(), "a shoal");
+        let awash = [("VALSOU", AttributeValue::Float(0.5))];
+        // Smaller than a grid cell, and across the whole opening.
+        assert!(
+            through(&|s| (0..25).fold(s, |s, i| {
+                let y = -50.0 + 4.0 * i as f64;
+                s.area("OBSTRN", &awash, r(-2.0, y, 1.0, y + 3.0))
+            }))
+            .is_none(),
+            "obstructions"
+        );
+        let low = [("VERCLR", AttributeValue::Float(10.0))];
+        assert!(through(&|s| s.line("CBLOHD", &low, &[at(40.0, -4_000.0), at(40.0, 4_000.0)])).is_none(), "a cable");
     }
 
     #[test]

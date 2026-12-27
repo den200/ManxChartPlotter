@@ -111,6 +111,8 @@ struct PatternEntry {
     origin: [i32; 2],
     /// "S" for staggered (brick), "L" for linear (grid)
     fill_type: String,
+    /// The colour token it is painted in, "CHGRD" for one.
+    colour: String,
     #[allow(dead_code)]
     min_dist: u32,
     #[allow(dead_code)]
@@ -138,6 +140,8 @@ pub struct PatternRenderer {
     atlas_texture: wgpu::Texture,
     atlas_size: [u32; 2],
     day_rgba: Vec<u8>,
+    /// Where each pattern stands in the atlas and its colour token.
+    colours: Vec<([u32; 4], String)>,
     /// Each pattern's cell size in pixels at a 2x display (`tile_info.xy`),
     /// kept on the CPU to compute the grid phase every frame.
     cell_px: Vec<[f32; 2]>,
@@ -162,49 +166,24 @@ pub fn pattern_grid_phase(anchor: [f64; 2], pixels_per_meter: f64, cell: [f64; 2
     [gx.rem_euclid(1.0) as f32, gy.rem_euclid(2.0) as f32]
 }
 
-/// The colours `tools/render_patterns.py` paints with, by token. The atlas
-/// holds these exact day values (plus anti-aliased blends of them), so each
-/// pixel can be traced back to its token and repainted in another palette.
-const PATTERN_DAY_COLOURS: &[(&str, [u8; 3])] = &[
-    ("LANDF", [201, 185, 122]),
-    ("CHGRD", [156, 142, 106]),
-    ("DEPVS", [129, 194, 236]),
-    ("DEPDW", [255, 255, 255]),
-    ("DEPMD", [201, 226, 245]),
-    ("DEPMS", [164, 210, 241]),
-    ("CHMGD", [136, 96, 81]),
-    ("CHMGF", [214, 163, 185]),
-    ("DNGHL", [255, 0, 0]),
-    ("RESBL", [200, 200, 255]),
-    ("RADHI", [0, 255, 0]),
-    ("NODTA", [178, 178, 178]),
-    ("CHBLK", [0, 0, 0]),
-    ("CHYLW", [255, 255, 0]),
-    ("CHGRN", [0, 200, 0]),
-    ("DEFAULT", [128, 128, 128]),
-];
-
-/// Repaint a day-palette atlas: each opaque pixel takes the colour its
-/// nearest day token has in the target palette. Alpha is kept, so the
-/// anti-aliased edges stay soft. `colour_of` returns `None` for a token the
-/// target palette lacks, which leaves that pixel as it was.
-fn recolour_atlas(day: &[u8], colour_of: impl Fn(&str) -> Option<[u8; 3]>) -> Vec<u8> {
-    let targets: Vec<([u8; 3], Option<[u8; 3]>)> = PATTERN_DAY_COLOURS
-        .iter()
-        .map(|(token, rgb)| (*rgb, colour_of(token)))
-        .collect();
+/// Repaint the atlas: every pixel inside a pattern's rectangle takes that
+/// pattern's colour. Alpha is kept, so shapes and soft edges stay.
+/// `colour_of` returns `None` for a token the palette lacks, which leaves the
+/// pattern as it was.
+fn recolour_atlas(
+    day: &[u8],
+    atlas_width: u32,
+    patterns: &[([u32; 4], String)],
+    colour_of: impl Fn(&str) -> Option<[u8; 3]>,
+) -> Vec<u8> {
     let mut out = day.to_vec();
-    for px in out.chunks_exact_mut(4) {
-        if px[3] == 0 {
-            continue;
-        }
-        let nearest = targets.iter().min_by_key(|(rgb, _)| {
-            (0..3)
-                .map(|i| (rgb[i] as i32 - px[i] as i32).pow(2))
-                .sum::<i32>()
-        });
-        if let Some((_, Some(to))) = nearest {
-            px[..3].copy_from_slice(to);
+    for ([x, y, w, h], token) in patterns {
+        let Some(to) = colour_of(token) else { continue };
+        for row in *y..y + h {
+            let start = ((row * atlas_width + x) * 4) as usize;
+            for px in out[start..start + (w * 4) as usize].chunks_exact_mut(4) {
+                px[..3].copy_from_slice(&to);
+            }
         }
     }
     out
@@ -552,6 +531,7 @@ impl PatternRenderer {
             atlas_texture: texture,
             atlas_size: [width, height],
             day_rgba: rgba.into_raw(),
+            colours: atlas_data.patterns.into_values().map(|e| (e.rect, e.colour)).collect(),
             cell_px,
             phase_buffer,
         })
@@ -584,17 +564,14 @@ impl PatternRenderer {
     }
 
     /// Repaint the atlas for a palette. `colour_of` gives a token's colour in
-    /// that palette; `None` for the day palette restores the atlas as drawn.
+    /// that palette.
     pub fn switch_palette(
         &self,
         queue: &wgpu::Queue,
-        colour_of: Option<&dyn Fn(&str) -> Option<[u8; 3]>>,
+        colour_of: impl Fn(&str) -> Option<[u8; 3]>,
     ) {
-        let rgba = match colour_of {
-            Some(f) => recolour_atlas(&self.day_rgba, f),
-            None => self.day_rgba.clone(),
-        };
         let [width, height] = self.atlas_size;
+        let rgba = recolour_atlas(&self.day_rgba, width, &self.colours, colour_of);
         queue.write_texture(
             wgpu::ImageCopyTexture {
                 texture: &self.atlas_texture,
@@ -777,23 +754,49 @@ mod tests {
         }
     }
 
-    /// A day pixel takes its token's night colour; transparency and alpha
+    /// Each pattern takes its own token's colour; transparency and alpha
     /// survive, so the pattern keeps its shape and its soft edges.
     #[test]
-    fn recolouring_maps_each_pixel_through_its_token() {
-        let day = [
-            156, 142, 106, 255, // CHGRD
-            150, 140, 100, 128, // an anti-aliased CHGRD edge
-            0, 0, 0, 0, // transparent
-        ];
+    fn recolouring_paints_each_pattern_in_its_own_colour() {
+        // Two patterns side by side in a 3 px wide atlas, one pixel spare.
+        let day = [1, 2, 3, 255, 1, 2, 3, 0, 9, 9, 9, 128];
+        let patterns = [([0, 0, 1, 1], "CHGRD".into()), ([2, 0, 1, 1], "CHMGD".into())];
         let night = |token: &str| (token == "CHGRD").then_some([40, 30, 20]);
-        let out = recolour_atlas(&day, night);
-        assert_eq!(&out[0..4], &[40, 30, 20, 255]);
-        assert_eq!(&out[4..8], &[40, 30, 20, 128]);
-        assert_eq!(&out[8..12], &[0, 0, 0, 0]);
+        let out = recolour_atlas(&day, 3, &patterns, night);
+        assert_eq!(out, [40, 30, 20, 255, 1, 2, 3, 0, 9, 9, 9, 128]);
+    }
 
-        // A pixel nearest a token the target palette lacks keeps its colour.
-        let landf = [201, 185, 122, 255];
-        assert_eq!(recolour_atlas(&landf, night), landf.to_vec());
+    /// Every pattern in the library has a picture, in the colour the library
+    /// gives it. FOULAR01 (foul ground) and CROSSX01 were missing, so those
+    /// areas were drawn without their pattern, and every colour was a guess.
+    #[test]
+    fn the_atlas_holds_every_pattern_in_its_own_colour() {
+        let atlas: PatternAtlasJson =
+            serde_json::from_str(include_str!("../../assets/patterns/atlas.json")).unwrap();
+        let img = image::load_from_memory(include_bytes!("../../assets/patterns/atlas.png"))
+            .unwrap()
+            .to_rgba8();
+        let engine = crate::s52::S52Engine::load("assets/s52/chartsymbols.xml").unwrap();
+        for def in crate::s52::patterns::PATTERNS {
+            // PRTSUR01 is drawn as strokes by tiles::builder, and no chart
+            // object asks for OVERSC01: it is for the display's own use.
+            if matches!(def.name, "PRTSUR01" | "OVERSC01") {
+                continue;
+            }
+            let entry = atlas.patterns.get(def.name).unwrap_or_else(|| panic!("no {}", def.name));
+            assert!(def.color_ref.ends_with(&entry.colour), "{}: {}", def.name, entry.colour);
+            let want = engine.tables.get_color_f32(&entry.colour).expect("a known colour");
+            let want = [0, 1, 2].map(|i| (want[i] * 255.0).round() as u8);
+            let [x, y, w, h] = entry.rect;
+            let mut ink = 0;
+            for (px, py) in (y..y + h).flat_map(|py| (x..x + w).map(move |px| (px, py))) {
+                let p = img.get_pixel(px, py).0;
+                if p[3] > 0 {
+                    ink += 1;
+                    assert_eq!(p[..3], want, "{}", def.name);
+                }
+            }
+            assert!(ink > 0, "{} is empty", def.name);
+        }
     }
 }

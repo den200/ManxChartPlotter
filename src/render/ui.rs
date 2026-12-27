@@ -65,13 +65,29 @@ pub enum UiAction {
     RouteShow { route_id: uuid::Uuid },
     /// Plan a passage from the boat (or the planner's start, if one is
     /// set) to this position — "go here", from a tap on the chart.
-    PlanTo { lat: f64, lon: f64, sail: bool },
+    /// `name`: the place was looked up by it.
+    PlanTo { lat: f64, lon: f64, sail: bool, name: Option<String> },
+    /// Read the names off the charts, for the search to look in.
+    PlacesRead,
+    /// What is typed in the search changed.
+    PlaceSearch,
+    /// Show one of the places found on the chart.
+    PlaceShow { index: usize },
     /// Add this position to the route being drawn, starting one if none is.
     RouteAddPoint { lat: f64, lon: f64 },
     /// Take the forecast for this position.
     WeatherAt { lat: f64, lon: f64 },
     /// Put away the card about the last plan.
     PlanDismiss,
+    /// Plan the way under a cable of unknown height that the card offers.
+    PlanUnderCable,
+    /// Take the plan for another departure instead.
+    PlanDeparture { index: usize },
+    /// Hold the route being followed against the newest forecast now.
+    ReplanNow,
+    /// Change over to the better route that was found, or stay.
+    RerouteTake,
+    RerouteKeep,
     /// Sign in to the chart shop and list what the account owns.
     ShopSignIn {
         email: String,
@@ -156,16 +172,10 @@ pub enum UiAction {
     },
     /// Sail the route the other way round.
     RouteReverse { route_id: uuid::Uuid },
-    /// Plan a passage between two typed positions, straight from the menu
-    /// bar. `from` empty means "the boat, wherever she is"; `sail` picks the
-    /// weather router, otherwise the shortest safe (motor) route.
-    PlanRoute {
-        from: String,
-        to: String,
-        sail: bool,
-    },
     /// Load this folder of charts, replacing whatever is showing.
     ChartFolderOpen { path: String },
+    /// Read the same folder again, the view left where it is.
+    ChartFolderReload,
     /// Show or hide the weather sheet along the bottom of the chart.
     WeatherSheetToggle,
     /// Take the whole forecast for what is on screen now: the point forecast
@@ -261,6 +271,10 @@ pub struct ChartFolderView {
     pub cells_partial: bool,
     #[serde(skip)]
     pub status: String,
+    /// Charts that should be there and are not, for the notice over the
+    /// chart. Empty once it has been read.
+    #[serde(skip)]
+    pub trouble: String,
     /// A folder is being loaded in the background.
     #[serde(skip)]
     pub loading: bool,
@@ -389,6 +403,8 @@ pub struct WeatherView {
     /// Fetch surface currents (Open-Meteo/SMOC) and let the water carry the
     /// boat.
     pub use_currents: bool,
+    /// Let routes, sailed or motored, go through canals and locks.
+    pub use_canals: bool,
     // Live state below.
     #[serde(skip)]
     pub busy: bool,
@@ -398,16 +414,86 @@ pub struct WeatherView {
     /// it: follow it, look at it, or throw it away.
     #[serde(skip)]
     pub planned: Option<PlannedView>,
+    /// A way under a cable of unknown height, offered beside the answer.
+    #[serde(skip)]
+    pub cable_way: Option<CableWayOffer>,
+    /// The hours the plan was tried for, and which of them it shows.
+    #[serde(skip)]
+    pub departures: Vec<DepartureView>,
+    #[serde(skip)]
+    pub departure: usize,
+    /// What the newest forecast says of the route being followed, when the
+    /// crew should know.
+    #[serde(skip)]
+    pub reroute: Option<RerouteView>,
+}
+
+/// One departure on the plan's card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DepartureView {
+    /// "Now: 7 h 30 min", "17:00: 6 h 10 min", "20:00: no".
+    pub label: String,
+    /// The arrival, the wind and the engine; or why it cannot be sailed.
+    pub hint: String,
+    pub possible: bool,
+    /// Worth waiting for.
+    pub best: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RerouteView {
+    pub text: String,
+    /// The better route, drawn beside the one being followed; none if there
+    /// is no other way.
+    pub route_id: Option<uuid::Uuid>,
+}
+
+/// The passage to plan again, this time under cables of unknown height.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CableWayOffer {
+    pub text: String,
+    pub from: crate::geo::LatLon,
+    pub to: crate::geo::LatLon,
+    pub name: String,
+    pub sail: bool,
 }
 
 /// A finished passage plan, as the card under the chart shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedView {
     pub route_id: uuid::Uuid,
-    /// When she gets there and how long it takes, where the plan says —
-    /// "Arrive Tue 16:40 · 4 h 50 min". Weather-routed plans do; the
-    /// shortest safe route is a distance and no more.
-    pub arrival: Option<String>,
+    /// The answer: "Arrive Tue 16:40 · 4 h 50 min" for a plan on the
+    /// weather, "12.3 NM" for the shortest safe route.
+    pub headline: String,
+    /// What to know before following it, the gravest first.
+    pub warnings: Vec<String>,
+    /// How long it is and how the weather models agree on it.
+    pub about: String,
+    /// The card shows everything there is to say and do.
+    pub details: bool,
+    /// The name in the card's field, to save the route under.
+    pub name: String,
+    /// The name it was planned under, which the field starts with.
+    pub suggested: String,
+}
+
+impl PlannedView {
+    /// How many of the warnings the card shows before its details are asked
+    /// for: two, but every one written in capitals.
+    pub fn first_warnings(&self) -> usize {
+        self.warnings.iter().filter(|w| is_grave(w)).count().max(2).min(self.warnings.len())
+    }
+
+    /// The name the crew gave it, if they gave it one.
+    pub fn given_name(&self) -> Option<String> {
+        let name = self.name.trim();
+        (!name.is_empty() && name != self.suggested).then(|| name.to_string())
+    }
+}
+
+/// The planner writes in capitals what can sink the boat.
+pub(crate) fn is_grave(warning: &str) -> bool {
+    warning.chars().filter(|c| c.is_alphabetic()).take(4).all(char::is_uppercase)
 }
 
 /// "50 min", "4 h 50 min", "2 d 3 h": a passage's length as a crew says it.
@@ -430,9 +516,14 @@ impl Default for WeatherView {
             polar_path: String::new(),
             use_waves: true,
             use_currents: true,
+            use_canals: true,
             busy: false,
             status: String::new(),
             planned: None,
+            cable_way: None,
+            departures: Vec::new(),
+            departure: 0,
+            reroute: None,
         }
     }
 }
@@ -450,9 +541,19 @@ pub struct BoatView {
     pub beam_m: f64,
     pub draft_m: f64,
     pub air_draft_m: f64,
-    /// Engine cruising speed, knots. Zero: a sailing boat that does not
-    /// motor, and the planner never offers it.
+    /// Engine cruising speed, knots. Zero: not entered — open water is
+    /// planned under sail only, and 4 kn is assumed in a calm or in narrow
+    /// water with no room to tack.
     pub motor_kt: f64,
+    /// The weather she is taken out in: the sail planner's limits.
+    pub comfort: crate::nav::Comfort,
+    /// How much of the polar's speed the crew sails, percent, by day and by
+    /// night.
+    pub polar_day_pct: f64,
+    pub polar_night_pct: f64,
+    /// What the last certificate filled in, to tell it from what was typed:
+    /// class, length, beam and draft.
+    pub certificate: (String, f64, f64, f64),
     // Live state below.
     #[serde(skip)]
     pub open: bool,
@@ -478,6 +579,10 @@ impl Default for BoatView {
             draft_m: 0.0,
             air_draft_m: 0.0,
             motor_kt: 0.0,
+            comfort: Default::default(),
+            polar_day_pct: crate::nav::CREW_POLAR.0 * 100.0,
+            polar_night_pct: crate::nav::CREW_POLAR.1 * 100.0,
+            certificate: Default::default(),
             open: false,
             search: String::new(),
             country: "DEN".into(),
@@ -485,6 +590,43 @@ impl Default for BoatView {
             busy: false,
             status: String::new(),
         }
+    }
+}
+
+impl BoatView {
+    /// Take the boat's class and sizes from an ORC certificate, wherever
+    /// nothing was typed. What an earlier certificate filled in was not
+    /// typed, and belongs to another boat.
+    pub fn fill_from_certificate(&mut self, class: &str, loa_m: f64, beam_m: f64, draft_m: f64) {
+        let last = std::mem::replace(&mut self.certificate, (class.into(), loa_m, beam_m, draft_m));
+        if self.boat_type.trim().is_empty() || self.boat_type == last.0 {
+            self.boat_type = class.into();
+        }
+        for (own, was, new) in [
+            (&mut self.loa_m, last.1, loa_m),
+            (&mut self.beam_m, last.2, beam_m),
+            (&mut self.draft_m, last.3, draft_m),
+        ] {
+            if *own == 0.0 || *own == was {
+                *own = new;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod boat_tests {
+    use super::BoatView;
+
+    /// One boat's certificate and then another's: the second replaces what
+    /// the first filled in, the draft above all, and never what was typed.
+    #[test]
+    fn a_certificate_replaces_the_one_before_and_nothing_typed() {
+        let mut b = BoatView { beam_m: 3.3, ..Default::default() };
+        b.fill_from_certificate("First 31.7", 9.6, 3.2, 1.9);
+        assert_eq!((b.boat_type.as_str(), b.loa_m, b.beam_m, b.draft_m), ("First 31.7", 9.6, 3.3, 1.9));
+        b.fill_from_certificate("Swan 45", 13.8, 3.9, 2.8);
+        assert_eq!((b.boat_type.as_str(), b.loa_m, b.beam_m, b.draft_m), ("Swan 45", 13.8, 3.3, 2.8));
     }
 }
 
@@ -507,6 +649,8 @@ pub struct WindView {
     pub steps: Vec<i64>,
     pub source: String,
     pub busy: bool,
+    /// The last fetch failed, and `status` says why.
+    pub failed: bool,
     pub status: String,
 }
 
@@ -517,8 +661,8 @@ pub enum PlanPickTarget {
     To,
 }
 
-/// The passage-planning fields in the menu bar. Runtime only: half-typed
-/// coordinates are not worth persisting.
+/// The passage being planned. Runtime only: half-typed coordinates are not
+/// worth persisting.
 #[derive(Default)]
 pub struct PlanView {
     /// Departure, "lat, lon". Empty means the boat's own position.
@@ -528,16 +672,61 @@ pub struct PlanView {
     /// Armed pin: the next chart tap fills this field instead of running
     /// the object query. One tap, then it disarms itself.
     pub picking: Option<PlanPickTarget>,
-    /// The Go to window is open.
-    pub open: bool,
+    /// When to leave, if not now.
+    pub leave: Option<chrono::DateTime<chrono::Local>>,
 }
 
-/// A planner endpoint, projected for drawing: the pin that shows where the
-/// typed (or tapped) position actually is.
-pub struct PlanPin {
-    /// Logical points, same space as the route overlay.
-    pub screen: [f32; 2],
-    pub is_start: bool,
+impl PlanView {
+    /// The hour to leave, if that is not now. One gone by is forgotten.
+    pub fn leaving(&mut self, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.leave = self.leave.filter(|t| *t > now);
+        self.leave.map(|t| t.to_utc())
+    }
+}
+
+/// Eight in the morning of a day to come, or the next whole hour of today.
+pub fn hour_to_leave<Tz: chrono::TimeZone>(now: chrono::DateTime<Tz>, days_on: u64) -> Option<chrono::DateTime<Tz>> {
+    use chrono::{DurationRound, TimeDelta};
+    if days_on == 0 {
+        return (now + TimeDelta::hours(1)).duration_trunc(TimeDelta::hours(1)).ok();
+    }
+    let morning = (now.date_naive() + chrono::Days::new(days_on)).and_hms_opt(8, 0, 0)?;
+    now.timezone().from_local_datetime(&morning).earliest()
+}
+
+/// A place the search found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaceRow {
+    pub name: String,
+    /// What it is and how far: "Built-up area · 12.3 NM from the boat".
+    pub about: String,
+    pub at: crate::geo::LatLon,
+}
+
+/// The Where to? window: a place by its name on the charts, or its position.
+#[derive(Default)]
+pub struct SearchView {
+    pub open: bool,
+    /// The keys go to its field, once.
+    pub focus: bool,
+    pub query: String,
+    /// The charts' names have been read, or are being.
+    pub started: bool,
+    /// How many charts have been read of how many, until all are.
+    pub reading: Option<(usize, usize)>,
+    /// Why the charts could not be read.
+    pub status: String,
+    pub results: Vec<PlaceRow>,
+}
+
+impl SearchView {
+    /// Its button in the bar: a new question each time.
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+        self.focus = self.open;
+        self.query.clear();
+        self.results.clear();
+    }
 }
 
 /// The routes window and the state of following.
@@ -554,6 +743,9 @@ pub struct RoutesView {
     /// Why a route being followed has no guidance right now. The strip says
     /// so rather than vanishing, which read as "following is off".
     pub guidance_waiting: Option<String>,
+    /// The route followed came from a forecast, and can be held against a
+    /// newer one.
+    pub weather_routed: bool,
     pub status: String,
     /// The route open in the editor. While one is open its waypoints are
     /// listed and a chart tap appends to it.
@@ -646,6 +838,9 @@ pub enum ChartDetail {
 pub struct DisplayView {
     #[serde(skip)]
     pub open: bool,
+    /// A phone's "More" list is showing.
+    #[serde(skip)]
+    pub more_open: bool,
     pub palette: Palette,
     pub detail: ChartDetail,
     /// Safety depth = the boat's draft + `clearance_m`, and the safety
@@ -657,6 +852,10 @@ pub struct DisplayView {
     pub shallow_contour_m: f32,
     pub deep_contour_m: f32,
     pub show_text: bool,
+    /// The names of buoys and beacons beside them. Off to start with, as on
+    /// OpenCPN's chart: in a buoyed channel they bury the chart, and a tap
+    /// on a buoy tells its name.
+    pub show_buoy_names: bool,
     pub show_soundings: bool,
     /// Which way up the chart is drawn.
     pub chart_up: ChartUp,
@@ -720,6 +919,32 @@ pub fn stepper(
     decimals: usize,
     suffix: &str,
 ) -> bool {
+    number(ui, value, step, range, decimals, suffix, None)
+}
+
+/// As [`stepper`], for a number that may not have been given: zero reads
+/// "not set", and the first press goes to `first` rather than up from zero.
+pub fn stepper_unset(
+    ui: &mut egui::Ui,
+    value: &mut f64,
+    step: f64,
+    range: std::ops::RangeInclusive<f64>,
+    decimals: usize,
+    suffix: &str,
+    first: f64,
+) -> bool {
+    number(ui, value, step, range, decimals, suffix, Some(first))
+}
+
+fn number(
+    ui: &mut egui::Ui,
+    value: &mut f64,
+    step: f64,
+    range: std::ops::RangeInclusive<f64>,
+    decimals: usize,
+    suffix: &str,
+    first: Option<f64>,
+) -> bool {
     let before = *value;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
@@ -728,15 +953,14 @@ pub fn stepper(
         if ui.add_sized([side, side], egui::Button::new("−")).clicked() {
             *value = step_value(*value, -step, lo, hi);
         }
-        ui.add(
-            egui::DragValue::new(value)
-                .speed(0.0)
-                .range(lo..=hi)
-                .fixed_decimals(decimals)
-                .suffix(suffix),
-        );
+        let unset = first.filter(|_| *value == 0.0);
+        let field = egui::DragValue::new(value).speed(0.0).range(lo..=hi);
+        ui.add(match unset {
+            Some(_) => field.custom_formatter(|_, _| "not set".into()),
+            None => field.fixed_decimals(decimals).suffix(suffix),
+        });
         if ui.add_sized([side, side], egui::Button::new("+")).clicked() {
-            *value = step_value(*value, step, lo, hi);
+            *value = unset.unwrap_or_else(|| step_value(*value, step, lo, hi));
         }
     });
     *value != before
@@ -808,6 +1032,7 @@ impl Default for DisplayView {
         let m = crate::s52::MarinerSettings::default();
         Self {
             open: false,
+            more_open: false,
             palette: Palette::Day,
             detail: ChartDetail::All,
             depth_from_draft: true,
@@ -819,6 +1044,7 @@ impl Default for DisplayView {
             shallow_contour_m: m.shallow_contour,
             deep_contour_m: m.deep_contour,
             show_text: m.show_text,
+            show_buoy_names: false,
             show_soundings: m.show_soundings,
             chart_up: ChartUp::North,
             weather_opacity: DEFAULT_WEATHER_OPACITY,
@@ -885,6 +1111,7 @@ impl DisplayView {
         s.shallow_contour = s.shallow_contour.min(s.safety_contour);
         s.deep_contour = s.deep_contour.max(s.safety_contour);
         s.show_text = self.show_text;
+        s.show_buoy_names = self.show_buoy_names;
         s.show_soundings = self.show_soundings;
         s
     }
@@ -1099,64 +1326,82 @@ pub struct UiState<'a> {
     /// No chart is loaded: the chart area says so and offers the way to
     /// get some.
     pub no_charts: bool,
-    /// Where the picked position currently is on screen, in *logical* points.
-    pub pick_anchor: Option<[f32; 2]>,
+    /// How the chart is being looked at.
+    pub view: super::chart_view::ChartView,
     /// The picked position itself: latitude, longitude.
     pub pick_geo: Option<[f64; 2]>,
     /// From the boat to the picked position — metres and degrees true —
     /// while the boat has a fresh fix.
     pub pick_from_boat: Option<(f64, f64)>,
+    /// Its name, when it was looked up by name.
+    pub pick_name: Option<&'a str>,
     /// Which query the bubble answers. Each one gets its own window, so a
     /// new tap opens beside itself rather than where the first one did.
     pub pick_id: u64,
-    /// The boat, already projected — the renderer owns the camera, not the UI.
+    /// The boat.
     pub own_ship: Option<super::ui_ownship::OwnShip>,
     /// The AIS traffic, likewise, with its closest approaches already worked
     /// out on the ellipsoid.
     pub ais: Vec<super::ui_ais::AisTarget>,
-    /// Metres per logical point, so a course vector is a real distance.
-    pub mpp: f32,
-    /// The bearing at the top of the screen, radians; 0 when north-up.
-    pub chart_rotation: f32,
-    /// Visible routes, projected for the overlay.
+    /// Visible routes.
     pub routes: Vec<super::ui_routes::RouteDisplay>,
-    /// The planner's endpoints, projected, for the pins.
-    pub plan_pins: Vec<PlanPin>,
     /// The wind field, projected onto the screen grid.
     pub wind: Vec<super::ui_wind::WindBarb>,
     /// The wind as a colour wash, under everything.
     pub wind_fill: super::ui_wind::WindFill,
     /// The surface current, likewise.
     pub current: Vec<super::ui_weather::CurrentArrow>,
-    /// Where the sheet's point forecast was taken, projected. `None` when
-    /// there is none, or when it has panned off the screen.
-    pub weather_anchor: Option<[f32; 2]>,
     /// Raised alarms, man overboard first.
     pub alarms: Vec<super::ui_safety::AlarmLine>,
     pub mob: Option<super::ui_safety::MobView>,
     pub anchor: Option<super::ui_safety::AnchorView>,
     /// Today's track, as the logbook records it.
-    pub track: super::ui_safety::TrackView,
+    pub track: Vec<crate::geo::LatLon>,
     /// The logbook day open in its window, when it is shown on the chart,
     /// and its notes that have a position.
-    pub log_track: super::ui_safety::TrackView,
-    pub log_notes: Vec<([f32; 2], String)>,
+    pub log_track: Vec<crate::geo::LatLon>,
+    pub log_notes: Vec<(crate::geo::LatLon, String)>,
     /// Depth under the boat now, if the sounder is heard.
     pub depth_m: Option<f64>,
     /// The logbook window's rows, when it is open.
     pub logbook: super::ui_logbook::LogbookState,
 }
 
-pub struct Ui {
-    ctx: egui::Context,
-    state: egui_winit::State,
-    renderer: egui_wgpu::Renderer,
-    /// Collected during a frame, drained by the caller.
-    actions: Vec<UiAction>,
-    /// egui asked to be drawn again, and how soon.
-    repaint_after: Option<std::time::Duration>,
-    /// What the panels left for the chart, last frame.
-    chart_area: Option<egui::Rect>,
+#[cfg(test)]
+impl UiState<'_> {
+    /// A chart with nothing on it.
+    pub fn empty(view: super::chart_view::ChartView) -> Self {
+        Self {
+            picked: None,
+            no_charts: false,
+            view,
+            pick_geo: None,
+            pick_from_boat: None,
+            pick_name: None,
+            pick_id: 0,
+            own_ship: None,
+            ais: Vec::new(),
+            routes: Vec::new(),
+            wind: Vec::new(),
+            wind_fill: Default::default(),
+            current: Vec::new(),
+            alarms: Vec::new(),
+            mob: None,
+            anchor: None,
+            track: Vec::new(),
+            log_track: Vec::new(),
+            log_notes: Vec::new(),
+            depth_m: None,
+            logbook: Default::default(),
+        }
+    }
+}
+
+/// Everything the windows show that is not drawn on the chart, and what the
+/// user has set or typed in them. Plain data: the application fills it in,
+/// the windows change it.
+#[derive(Default)]
+pub struct Views {
     /// The chart shop panel's own state.
     pub shop: ShopView,
     /// Which folder the charts came from, and the browser for changing it.
@@ -1169,6 +1414,7 @@ pub struct Ui {
     pub weather: WeatherView,
     /// The menu bar's passage planner.
     pub plan: PlanView,
+    pub search: SearchView,
     /// The boat's specs and polar.
     pub boat: BoatView,
     /// The wind field over the chart.
@@ -1181,6 +1427,18 @@ pub struct Ui {
     /// The notice, alarms, man overboard and anchor watch.
     pub safety: super::ui_safety::SafetyView,
     pub logbook: super::ui_logbook::LogView,
+}
+
+pub struct Ui {
+    ctx: egui::Context,
+    state: egui_winit::State,
+    renderer: egui_wgpu::Renderer,
+    /// Collected during a frame, drained by the caller.
+    actions: Vec<UiAction>,
+    /// egui asked to be drawn again, and how soon.
+    repaint_after: Option<std::time::Duration>,
+    /// What the panels left for the chart, last frame.
+    chart_area: Option<egui::Rect>,
 }
 
 impl Ui {
@@ -1209,21 +1467,6 @@ impl Ui {
             actions: Vec::new(),
             repaint_after: None,
             chart_area: None,
-            // Whatever was arranged last time, or the four readings a plotter
-            // is expected to answer without being asked.
-            instruments: crate::render::state::RenderState::load_settings().unwrap_or_default(),
-            shop: ShopView::default(),
-            charts: ChartFolderView::default(),
-            routes: RoutesView::default(),
-            weather: crate::render::state::RenderState::load_weather_settings(),
-            plan: PlanView::default(),
-            boat: crate::render::state::RenderState::load_boat_settings(),
-            wind: WindView::default(),
-            sheet: Default::default(),
-            display: crate::render::state::RenderState::load_display_settings(),
-            free: FreeChartsView::default(),
-            safety: crate::render::state::RenderState::load_safety_settings(),
-            logbook: crate::render::state::RenderState::load_logbook_settings(),
         }
     }
 
@@ -1244,7 +1487,7 @@ impl Ui {
     /// *press* is essentially never consumed, because egui decides consumption
     /// from `wants_pointer_input`, which is false the moment a button goes
     /// down and only becomes true once a frame has run with that press. Use
-    /// [`pointer_over_ui`](Self::pointer_over_ui) to gate a press, and
+    /// [`covers`](Self::covers) to gate a press, and
     /// `repaint` to keep the state that answer depends on current.
     pub fn on_window_event(
         &mut self,
@@ -1274,20 +1517,6 @@ impl Ui {
     pub fn set_palette(&mut self, palette: super::theme::Palette) {
         super::theme::set(palette);
         style(&self.ctx);
-    }
-
-    /// Is the pointer over any part of the interface — a panel, a window, a
-    /// widget?
-    ///
-    /// This, not `wants_pointer_input`, is the gate for "should the chart get
-    /// this click". `wants_pointer_input` is false whenever a button is down,
-    /// so that a drag begun on the chart keeps working as it passes over a
-    /// panel — useful, and exactly wrong for deciding whether a *press* was
-    /// meant for the interface. It is why clicking the menu bar also dropped a
-    /// pin on the chart behind it: the bar's background is not a widget, egui
-    /// did not claim the click, and it fell through.
-    pub fn pointer_over_ui(&self) -> bool {
-        self.ctx.pointer_interact_pos().is_some_and(|pos| self.covers_point(pos))
     }
 
     fn covers_point(&self, pos: egui::Pos2) -> bool {
@@ -1328,33 +1557,27 @@ impl Ui {
         view: &wgpu::TextureView,
         size: [u32; 2],
         state: UiState<'_>,
+        views: &mut Views,
         fleet: &crate::signalk::Fleet,
     ) -> Vec<UiAction> {
         self.actions.clear();
-        let input = self.state.take_egui_input(window);
+        let mut input = self.state.take_egui_input(window);
+        // The whole surface, which on iOS is more than egui-winit reports.
+        self.ctx.set_zoom_factor(views.display.size.factor());
+        let ppp = egui_winit::pixels_per_point(&self.ctx, window).max(0.01);
+        input.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(size[0] as f32, size[1] as f32) / ppp,
+        ));
+        let edges = Edges::of(window, ppp);
         let actions = &mut self.actions;
-        let shop = &mut self.shop;
-        let charts = &mut self.charts;
-        let instruments = &mut self.instruments;
-        let routes = &mut self.routes;
-        let weather = &mut self.weather;
-        let plan = &mut self.plan;
-        let boat = &mut self.boat;
-        let wind = &mut self.wind;
-        let sheet = &mut self.sheet;
-        let display = &mut self.display;
-        let free = &mut self.free;
-        let safety = &mut self.safety;
-        let logbook = &mut self.logbook;
-        // The interface size, kept current: cheap, and it means a change in
-        // the Display window takes hold on the next frame.
-        self.ctx.set_zoom_factor(display.size.factor());
         let mut chart_area = egui::Rect::NOTHING;
         let output = self.ctx.run(input, |ctx| {
+            edges.reserve(ctx);
             super::ui_panels::build(
-                ctx, &state, shop, charts, instruments, routes, weather, plan, boat, wind, sheet,
-                display, free, safety, logbook, fleet, actions,
+                ctx, &state, views, fleet, actions,
             );
+            edges.paint(ctx);
             // Read inside the pass: afterwards egui no longer knows it.
             chart_area = ctx.available_rect();
         });
@@ -1418,6 +1641,96 @@ impl Ui {
     }
 }
 
+/// What a phone or tablet takes of the screen's edges, in points: the notch,
+/// the clock, the bar at the bottom. The chart goes under them, the
+/// interface does not.
+#[derive(Default, Clone, Copy)]
+struct Edges {
+    top: f32,
+    right: f32,
+    bottom: f32,
+    left: f32,
+}
+
+impl Edges {
+    #[cfg(target_os = "ios")]
+    fn of(window: &winit::window::Window, ppp: f32) -> Self {
+        let (all, clear) = (window.outer_size(), window.inner_size());
+        let (Ok(at), Ok(from)) = (window.inner_position(), window.outer_position()) else {
+            return Self::default();
+        };
+        let left = (at.x - from.x) as f32;
+        let top = (at.y - from.y) as f32;
+        Self {
+            top: top / ppp,
+            left: left / ppp,
+            right: (all.width as f32 - clear.width as f32 - left) / ppp,
+            bottom: (all.height as f32 - clear.height as f32 - top) / ppp,
+        }
+    }
+
+    /// `MANX_EDGES="top,right,bottom,left"`, to see an iPhone's on a desktop.
+    #[cfg(not(target_os = "ios"))]
+    fn of(_: &winit::window::Window, ppp: f32) -> Self {
+        static PIXELS: std::sync::OnceLock<Option<[f32; 4]>> = std::sync::OnceLock::new();
+        let pixels = PIXELS.get_or_init(|| {
+            let text = std::env::var("MANX_EDGES").ok()?;
+            let each: Vec<f32> = text.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            each.try_into().ok()
+        });
+        match pixels {
+            Some([top, right, bottom, left]) => {
+                Self { top: top / ppp, right: right / ppp, bottom: bottom / ppp, left: left / ppp }
+            }
+            None => Self::default(),
+        }
+    }
+
+    /// Keep every panel and window clear of them.
+    fn reserve(self, ctx: &egui::Context) {
+        let bare = || egui::Frame::none();
+        if self.top > 0.5 {
+            egui::TopBottomPanel::top("edge-top")
+                .exact_height(self.top)
+                .show_separator_line(false)
+                .frame(bare())
+                .show(ctx, |_| {});
+        }
+        if self.bottom > 0.5 {
+            egui::TopBottomPanel::bottom("edge-bottom")
+                .exact_height(self.bottom)
+                .show_separator_line(false)
+                .frame(bare())
+                .show(ctx, |_| {});
+        }
+        if self.left > 0.5 {
+            egui::SidePanel::left("edge-left")
+                .exact_width(self.left)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(bare())
+                .show(ctx, |_| {});
+        }
+        if self.right > 0.5 {
+            egui::SidePanel::right("edge-right")
+                .exact_width(self.right)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(bare())
+                .show(ctx, |_| {});
+        }
+    }
+
+    /// The top, painted like the menu bar under it, or the clock would stand
+    /// on the chart. After the boats, which share its layer.
+    fn paint(self, ctx: &egui::Context) {
+        let mut strip = ctx.screen_rect();
+        strip.set_height(self.top);
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(strip, 0.0, super::theme::current().panel);
+    }
+}
+
 /// Manx's look: bigger than egui's default, because this is read at arm's
 /// length on a boat, often through spray and often through reading glasses.
 /// Whether a press on `layer` is a press on the interface and not on the
@@ -1438,6 +1751,17 @@ fn layer_is_interface(layer: egui::LayerId, in_chart: bool) -> bool {
 /// The height of a window's title bar, and the size of its close button.
 const TITLE_BAR: f32 = 44.0;
 const CLOSE_BUTTON: f32 = 24.0;
+
+/// Whether the interface is laid out for a phone: its shorter side is under
+/// 460 points. The widest iPhone is 440; the Pi's 7-inch panel, 480 high, and
+/// every tablet get the ordinary layout.
+///
+/// On a phone the chart comes first: one row of buttons at the bottom, under
+/// the thumb, with everything else behind "More", and windows that rise from
+/// that row, one at a time.
+pub(crate) fn phone(ctx: &egui::Context) -> bool {
+    ctx.screen_rect().size().min_elem() < 460.0
+}
 
 /// `Window::show`, with a title bar that fits its title.
 ///
@@ -1486,29 +1810,74 @@ impl ShowWindow for egui::Window<'_> {
         // the whole window, and its title bar and close button went under
         // the menu bar, out of reach.
         let room = ctx.available_rect();
-        let body = (room.height() - TITLE_BAR - 2.0 * margin).max(120.0);
-        let fitted = self.constrain_to(room).max_height(body).vscroll(true);
+        let mut body = (room.height() - TITLE_BAR - 2.0 * margin).max(120.0);
+        // Nor wider: on a phone its close button was past the right edge.
+        let width = (room.width() - 24.0).max(200.0);
+        // As high as what is in it, up to that.
+        let mut fitted = self.constrain_to(room).resizable(false).collapsible(false);
+        let mut least = 0.0;
+        if phone(ctx) {
+            // A sheet along the bottom, the chart still in sight above it
+            // when the phone is upright.
+            fitted = fitted.anchor(egui::Align2::CENTER_BOTTOM, egui::Vec2::ZERO);
+            body -= 10.0;
+            if room.height() > room.width() {
+                body *= 0.7;
+            }
+            least = width.min(480.0);
+        }
+        let fitted = fitted.max_height(body);
         let shown = fitted.show(ctx, |ui| {
             ui.spacing_mut().interact_size = interact;
             ui.spacing_mut().icon_width = icon;
-            add_contents(ui)
+            ui.set_max_width(ui.available_width().max(least).min(width));
+            ui.set_min_width(least);
+            egui::ScrollArea::vertical().max_height(body).auto_shrink([false, true]).show(ui, add_contents).inner
         });
         ctx.style_mut(|s| s.spacing = usual);
         shown
     }
 }
 
-fn style(ctx: &egui::Context) {
+/// The one button a window is about, filled: "Follow", "Anchor here". One to
+/// a window, or it says nothing.
+pub(crate) fn main_button(text: &str) -> egui::Button<'static> {
+    let theme = super::theme::current();
+    egui::Button::new(egui::RichText::new(text).strong().color(theme.on_signal_for(theme.accent)))
+        .fill(theme.accent)
+        .min_size(egui::vec2(120.0, 48.0))
+}
+
+/// A line to type in, as high as a button.
+pub(crate) fn text_field(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).margin(egui::Margin::symmetric(8.0, 10.0)).vertical_align(egui::Align::Center)
+}
+
+/// A row of a list, tapped anywhere along it: a name, and under it what
+/// there is to say of it.
+pub(crate) fn list_row(ui: &mut egui::Ui, name: &str, about: &str) -> egui::Response {
+    let theme = super::theme::current();
+    let font = |style: egui::TextStyle| style.resolve(ui.style());
+    let mut text = egui::text::LayoutJob::default();
+    text.append(name, 0.0, egui::TextFormat::simple(font(egui::TextStyle::Button), theme.ink));
+    if !about.is_empty() {
+        text.append(&format!("\n{about}"), 0.0, egui::TextFormat::simple(font(egui::TextStyle::Small), theme.ink_dim));
+    }
+    let size = egui::vec2(ui.available_width(), 44.0);
+    ui.add(egui::Button::new(text).wrap().min_size(size))
+}
+
+pub(crate) fn style(ctx: &egui::Context) {
     use egui::{FontFamily, FontId, TextStyle};
     ctx.set_visuals(super::theme::current().visuals());
     let mut style = (*ctx.style()).clone();
     // Points, so these track the display's scale factor.
     style.text_styles = [
-        (TextStyle::Heading, FontId::new(15.0, FontFamily::Proportional)),
-        (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-        (TextStyle::Monospace, FontId::new(12.0, FontFamily::Monospace)),
-        (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
-        (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+        (TextStyle::Heading, FontId::new(18.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(15.0, FontFamily::Proportional)),
+        (TextStyle::Monospace, FontId::new(14.0, FontFamily::Monospace)),
+        (TextStyle::Button, FontId::new(16.0, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new(13.0, FontFamily::Proportional)),
     ]
     .into();
     // Touch first: a finger is about 9 mm, so controls get room. These are the
@@ -1548,6 +1917,38 @@ mod display_tests {
         assert_eq!(UiSize::Medium.factor(), 1.0);
         let f: Vec<f32> = UiSize::ALL.iter().map(|s| s.factor()).collect();
         assert!(f.windows(2).all(|w| w[0] < w[1]), "{f:?}");
+    }
+
+    #[test]
+    fn the_hour_to_leave_is_the_next_one_today_and_eight_on_other_days() {
+        use chrono::TimeZone;
+        let cet = chrono::FixedOffset::east_opt(3600).unwrap();
+        let at = |d, h, m| cet.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap();
+        assert_eq!(hour_to_leave(at(23, 14, 20), 0), Some(at(23, 15, 0)));
+        assert_eq!(hour_to_leave(at(23, 23, 20), 0), Some(at(24, 0, 0)));
+        assert_eq!(hour_to_leave(at(23, 14, 20), 2), Some(at(25, 8, 0)));
+
+        let leave = at(24, 8, 0).with_timezone(&chrono::Local);
+        let mut plan = PlanView { leave: Some(leave), ..Default::default() };
+        assert_eq!(plan.leaving(at(24, 7, 59).to_utc()), Some(leave.to_utc()));
+        assert_eq!(plan.leaving(at(24, 8, 0).to_utc()), None, "an hour gone by is now");
+        assert_eq!(plan.leave, None);
+    }
+
+    #[test]
+    fn a_plan_is_renamed_only_when_the_crew_typed_a_name() {
+        let named = |name: &str| PlannedView {
+            route_id: uuid::Uuid::nil(),
+            headline: String::new(),
+            warnings: Vec::new(),
+            about: String::new(),
+            details: false,
+            name: name.into(),
+            suggested: "Sail 42.34N to 42.03N".into(),
+        };
+        assert_eq!(named("Sail 42.34N to 42.03N").given_name(), None);
+        assert_eq!(named("  ").given_name(), None, "an emptied field keeps the name it had");
+        assert_eq!(named(" Boat show ").given_name().as_deref(), Some("Boat show"));
     }
 
     #[test]
@@ -1613,6 +2014,7 @@ mod display_tests {
             deep_contour_m: 1.0,
             detail: ChartDetail::Standard,
             show_text: false,
+            show_buoy_names: true,
             ..DisplayView::default()
         };
         let s = d.apply_unless_pinned(&base, 2.1, |_| false);

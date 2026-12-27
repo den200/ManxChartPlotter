@@ -67,3 +67,6 @@ __pycache__/
 
 # Golden images of the licensed DK charts: local only (tools/golden.sh).
 /tests/golden/local/
+
+# Xcode, per user
+xcuserdata/

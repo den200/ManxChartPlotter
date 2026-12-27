@@ -103,13 +103,34 @@ impl TileGpuBuffers {
     }
 }
 
-/// LRU cache for GPU tile buffers with byte budget
+/// What a GPU buffer costs besides its contents: wgpu's and the driver's
+/// records of it. Measured with heaptrack, 2026-12-23: about 1 KB each.
+const BUFFER_OVERHEAD: usize = 1024;
+
+/// What keeping a tile costs in memory. Its geometry alone is not it: a tile
+/// of a few triangles is mostly bookkeeping, and with only the geometry
+/// counted thousands of those grew the cache far past its budget.
+fn cost(packet: &TilePacket) -> usize {
+    let buffers = 1
+        + 2 * packet.line_batches.iter().filter(|b| !b.vertices.is_empty()).count()
+        + packet.lc_batches.iter().filter(|b| !b.segments.is_empty()).count()
+        + usize::from(!packet.symbol_instances.is_empty())
+        + usize::from(!packet.pattern_vertices.is_empty())
+        + usize::from(!packet.bg_area_vertices.is_empty())
+        + usize::from(!packet.bg_pattern_vertices.is_empty())
+        + usize::from(!packet.sector_instances.is_empty());
+    let texts: usize = packet.label_candidates.iter().map(|l| l.text.len()).sum();
+    // Twice the entry: a hash map that has just grown is half empty.
+    packet.byte_size + texts + buffers * BUFFER_OVERHEAD + 2 * std::mem::size_of::<TileGpuBuffers>()
+}
+
 /// How many known-empty tiles to remember before starting over.
 const MAX_EMPTY_TILES: usize = 100_000;
 
 /// How long a tile that failed is left before it is asked for again.
 pub const RETRY_FAILED_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// LRU cache for GPU tile buffers with byte budget
 pub struct TileGpuCache {
     tiles: HashMap<TileCacheKey, TileGpuBuffers>,
     lru_order: VecDeque<TileCacheKey>,
@@ -166,12 +187,18 @@ impl TileGpuCache {
     /// Auto-detect platform and return appropriate cache size
     #[cfg(target_os = "macos")]
     pub fn default_auto() -> Self {
-        Self::default_desktop()
+        Self::from_env().unwrap_or_else(Self::default_desktop)
     }
 
     #[cfg(not(target_os = "macos"))]
     pub fn default_auto() -> Self {
-        Self::default_rpi4()
+        Self::from_env().unwrap_or_else(Self::default_rpi4)
+    }
+
+    /// `MANX_TILE_CACHE_MB`, for a small machine or a memory test.
+    fn from_env() -> Option<Self> {
+        let mb: usize = std::env::var("MANX_TILE_CACHE_MB").ok()?.trim().parse().ok()?;
+        Some(Self::new(mb * 1024 * 1024))
     }
 
     /// Check if a tile is cached
@@ -237,10 +264,11 @@ impl TileGpuCache {
 
         // If a single tile exceeds the cache budget, don't cache it at all.
         // Otherwise it would immediately evict everything and still be evicted.
-        if packet.byte_size > self.max_bytes {
+        let byte_size = cost(&packet);
+        if byte_size > self.max_bytes {
             log::warn!(
                 "Warning: Tile {:?} is {} bytes (> cache budget {}), skipping upload",
-                packet.tile_id, packet.byte_size, self.max_bytes
+                packet.tile_id, byte_size, self.max_bytes
             );
             self.mark_failed(&key, std::time::Instant::now());
             return;
@@ -358,8 +386,6 @@ impl TileGpuCache {
             })
         });
 
-        let byte_size = packet.byte_size;
-
         let buffers = TileGpuBuffers {
             area_buffer,
             area_vertex_count: packet.area_vertices.len() as u32,
@@ -470,6 +496,24 @@ impl TileGpuCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nearly empty tiles count for what they hold: 200 MB of them is some
+    /// tens of thousands, not millions.
+    #[test]
+    fn a_tile_of_almost_nothing_still_costs_its_bookkeeping() {
+        let mut packet = TilePacket::new(TileId::new(10, 1, 1));
+        let bare = cost(&packet);
+        assert!((2048..8192).contains(&bare), "{bare}");
+        // One more buffer is one more record.
+        packet.bg_area_vertices.push(crate::tiles::builder::AreaVertex {
+            position: [0.0; 2],
+            color_index: 0,
+            disp_prio: 0,
+            shade: 0.0,
+        });
+        packet.compute_byte_size();
+        assert_eq!(cost(&packet), bare + BUFFER_OVERHEAD + packet.byte_size);
+    }
 
     /// A tile that failed is not asked for again at once, is asked for
     /// again after the wait (the trouble may have passed), and is forgotten

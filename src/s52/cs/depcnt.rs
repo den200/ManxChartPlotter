@@ -58,10 +58,6 @@ impl DepthContourStyle {
         }
     }
 
-    /// Get the line width multiplier for this style (legacy compatibility)
-    pub fn width_multiplier(&self) -> f32 {
-        self.width() as f32
-    }
 }
 
 /// DEPCNT02 - Depth contour styling per S-52
@@ -240,7 +236,6 @@ mod tests {
         let settings = test_contours();
         let style = depcnt02(&feature, &settings);
         assert_eq!(style, DepthContourStyle::SafetyContour);
-        assert_eq!(style.width_multiplier(), 2.0);
         assert_eq!(style.color_token(), "DEPSC");
     }
 
@@ -251,7 +246,6 @@ mod tests {
         let settings = test_contours();
         let style = depcnt02(&feature, &settings);
         assert_eq!(style, DepthContourStyle::ShallowContour);
-        assert_eq!(style.width_multiplier(), 1.0);
     }
 
     #[test]
@@ -261,7 +255,6 @@ mod tests {
         let settings = test_contours();
         let style = depcnt02(&feature, &settings);
         assert_eq!(style, DepthContourStyle::DeepContour);
-        assert_eq!(style.width_multiplier(), 1.0);
     }
 
     #[test]

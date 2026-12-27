@@ -3,9 +3,11 @@
 //!
 //! Everything here is drawn over the chart or in its own window; the
 //! renderer, which owns the camera and the boat, hands over positions already
-//! projected and alarms already decided (see `RenderState::update_watch`).
+//! projected and alarms already decided (see `Core::update_watch`).
 
 use crate::render::ui::ShowWindow as _;
+use crate::geo::LatLon;
+use crate::render::chart_view::ChartView;
 use egui::{Align2, Color32, Context, FontId, Pos2, RichText, Stroke, Vec2};
 
 use super::ui::UiAction;
@@ -74,30 +76,26 @@ pub struct AlarmLine {
     pub acknowledged: bool,
 }
 
-/// The man overboard mark, projected.
+/// The man overboard mark.
 #[derive(Debug, Clone)]
 pub struct MobView {
-    /// On screen, logical points; `None` when marked without a fix.
-    pub screen: Option<[f32; 2]>,
+    /// `None` when marked without a fix.
+    pub at: Option<LatLon>,
     pub bearing_deg: Option<f64>,
     pub distance_m: Option<f64>,
-    pub elapsed_s: u64,
-    pub own_screen: Option<[f32; 2]>,
+    /// Nothing when the clock cannot say: after a restart, still set earlier
+    /// than the mark.
+    pub elapsed_s: Option<u64>,
+    /// The boat, while its fix is live.
+    pub own: Option<LatLon>,
 }
 
-/// The anchor watch, projected.
+/// The anchor watch.
 #[derive(Debug, Clone)]
 pub struct AnchorView {
-    pub screen: [f32; 2],
-    pub radius_px: f32,
+    pub at: LatLon,
     pub radius_m: f32,
     pub distance_m: Option<f64>,
-}
-
-/// A track on the screen, logical points.
-#[derive(Debug, Clone, Default)]
-pub struct TrackView {
-    pub screen: Vec<[f32; 2]>,
 }
 
 /// The one-time notice. Nothing else can be used until it is accepted.
@@ -122,6 +120,9 @@ pub fn notice(ctx: &Context, safety: &mut SafetyView, actions: &mut Vec<UiAction
             });
     }
     let mut open = true;
+    // The words scroll where there is no room for them; the button is under
+    // them and always in sight.
+    let words_room = (ctx.available_rect().height() - if first { 150.0 } else { 90.0 }).max(60.0);
     let mut window = egui::Window::new("Manx beta — not for navigation")
         .collapsible(false)
         .resizable(false)
@@ -131,51 +132,64 @@ pub fn notice(ctx: &Context, safety: &mut SafetyView, actions: &mut Vec<UiAction
     if !first {
         window = window.open(&mut open);
     }
-    window.show_fitted(ctx, |ui| {
-        ui.label(
-            "Manx is beta software. It is not a certified navigation system (it is not \
-             an ECDIS) and must not be your only means of navigation.",
-        );
-        ui.add_space(6.0);
-        for line in [
-            "Charts can be out of date or wrong. Positions, depths, AIS targets and alarms \
-             can be missing, late or wrong.",
-            "Automatic routes are suggestions. Check every leg against the chart, the \
-             pilot book and what you can see.",
-            "Keep a proper lookout at all times, and carry the charts and publications \
-             your boat is required to carry.",
-        ] {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("•");
-                ui.label(line);
-            });
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("•");
-            ui.label(crate::shop::eula::NOT_OFFICIAL);
-        });
-        ui.add_space(6.0);
-        ui.label(RichText::new("You use Manx at your own risk.").strong());
-        if !first {
-            // o-charts' conditions: the agreement can be had at any moment.
+    let shown = window.show_fitted(ctx, |ui| {
+        egui::ScrollArea::vertical().max_height(words_room).show(ui, |ui| {
+            ui.label(
+                "Manx is beta software. It is not a certified navigation system (it is not \
+                 an ECDIS) and must not be your only means of navigation.",
+            );
             ui.add_space(6.0);
-            if ui.button("o-charts licence agreement (EULA)").clicked() {
-                actions.push(UiAction::EulaRead);
+            for line in [
+                "Charts can be out of date or wrong. Positions, depths, AIS targets and alarms \
+                 can be missing, late or wrong.",
+                "Automatic routes are suggestions. Check every leg against the chart, the \
+                 pilot book and what you can see.",
+                "Keep a proper lookout at all times, and carry the charts and publications \
+                 your boat is required to carry.",
+                crate::shop::eula::NOT_OFFICIAL,
+            ] {
+                point(ui, "•", line);
             }
-        }
+            ui.add_space(6.0);
+            ui.label(RichText::new("You use Manx at your own risk.").strong());
+            if !first {
+                // o-charts' conditions: the agreement can be had at any moment.
+                ui.add_space(6.0);
+                if ui.button("o-charts licence agreement (EULA)").clicked() {
+                    actions.push(UiAction::EulaRead);
+                }
+            }
+        });
         if first {
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             ui.vertical_centered(|ui| {
-                if ui.button(RichText::new("  I understand  ").strong()).clicked() {
+                if ui.add(crate::render::ui::main_button("I understand")).clicked() {
                     safety.notice_accepted = NOTICE_VERSION;
                     actions.push(UiAction::SafetyChanged);
                 }
             });
         }
     });
+    // A tap on the shade brings the shade to the front: the notice goes
+    // back over it, or its button would be out of reach for good.
+    if let (true, Some(shown)) = (first, shown) {
+        ctx.move_to_top(shown.response.layer_id);
+    }
     if !open {
         safety.notice_open = false;
     }
+}
+
+/// The alarms the banner has room for, and how many it leaves out: a man
+/// overboard always, then what is ringing, then what was silenced.
+fn banner_rows(alarms: &[AlarmLine]) -> (Vec<&AlarmLine>, usize) {
+    const ROOM: usize = 4;
+    let mob = crate::nav::alarms::AlarmKey::ManOverboard.title();
+    let mut rows: Vec<_> = alarms.iter().collect();
+    rows.sort_by_key(|a| (a.title != mob, a.acknowledged));
+    let more = rows.len().saturating_sub(ROOM);
+    rows.truncate(ROOM);
+    (rows, more)
 }
 
 /// The alarm banner, top centre of the chart: everything raised, the
@@ -186,6 +200,7 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) 
     }
     let area = ctx.available_rect();
     let ringing = alarms.iter().any(|a| !a.acknowledged);
+    let (shown, more) = banner_rows(alarms);
     egui::Area::new(egui::Id::new("alarm-banner"))
         .fixed_pos(egui::pos2(area.center().x, area.top() + 8.0))
         .pivot(Align2::CENTER_TOP)
@@ -195,14 +210,9 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) 
             let fill = if ringing { theme.red } else { theme.amber };
             egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
                 ui.set_max_width(area.width().min(560.0) - 24.0);
-                for a in alarms {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(a.title).strong().color(theme.on_signal));
-                        ui.label(RichText::new(&a.message).color(theme.on_signal));
-                    });
-                }
+                // The button first, so that no number of alarms can push it
+                // off the bottom of the screen.
                 if ringing {
-                    ui.add_space(4.0);
                     if ui
                         .button(RichText::new("  Silence  ").strong())
                         .on_hover_text("Stop the sound. The alarm stays here until it clears.")
@@ -210,6 +220,16 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) 
                     {
                         actions.push(UiAction::AlarmsSilence);
                     }
+                    ui.add_space(4.0);
+                }
+                for a in shown {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(a.title).strong().color(theme.on_signal));
+                        ui.label(RichText::new(&a.message).color(theme.on_signal));
+                    });
+                }
+                if more > 0 {
+                    ui.label(RichText::new(format!("+{more} more")).color(theme.on_signal));
                 }
             });
         });
@@ -231,27 +251,31 @@ pub fn mob_button(ctx: &Context, floor: egui::Rect, active: bool, actions: &mut 
         // anything at background order, and the sheet would hide it.
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
-            let size = Vec2::new(64.0, 44.0);
-            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-            let theme = crate::render::theme::current();
-            let fill = if response.hovered() { theme.red.gamma_multiply(0.85) } else { theme.red };
-            ui.painter().rect(rect, 8.0, fill, Stroke::new(2.0_f32, theme.on_signal));
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "MOB",
-                FontId::proportional(20.0),
-                theme.on_signal,
-            );
-            let response = response.on_hover_text(if active {
-                "Man overboard is marked — tap to mark again at the boat's position now"
-            } else {
-                "Man overboard: mark this position, sound the alarm, and show the way back"
-            });
-            if response.clicked() {
-                actions.push(UiAction::MobMark);
-            }
+            mob_face(ui, Vec2::new(72.0, 56.0), active, actions);
         });
+}
+
+/// The button itself: on the chart, or in a phone's bottom row.
+pub fn mob_face(ui: &mut egui::Ui, size: Vec2, active: bool, actions: &mut Vec<UiAction>) {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let theme = crate::render::theme::current();
+    let fill = if response.hovered() { theme.red.gamma_multiply(0.85) } else { theme.red };
+    ui.painter().rect(rect, 8.0, fill, Stroke::new(2.0_f32, theme.on_signal));
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "MOB",
+        FontId::proportional(20.0),
+        theme.on_signal,
+    );
+    let response = response.on_hover_text(if active {
+        "Man overboard is marked — tap to mark again at the boat's position now"
+    } else {
+        "Man overboard: mark this position, sound the alarm, and show the way back"
+    });
+    if response.clicked() {
+        actions.push(UiAction::MobMark);
+    }
 }
 
 /// The man overboard panel: time since, the way back, and the guide.
@@ -263,16 +287,16 @@ pub fn mob_panel(
     actions: &mut Vec<UiAction>,
 ) {
     egui::Area::new(egui::Id::new("mob-panel"))
-        .fixed_pos(egui::pos2(area.left() + 10.0, area.bottom() - 64.0))
+        .fixed_pos(egui::pos2(area.left() + 10.0, area.bottom() - if crate::render::ui::phone(ctx) { 10.0 } else { 76.0 }))
         .pivot(Align2::LEFT_BOTTOM)
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
             egui::Frame::popup(ui.style()).stroke(Stroke::new(2.0_f32, mob_red())).show(ui, |ui| {
-                let (m, s) = (mob.elapsed_s / 60, mob.elapsed_s % 60);
+                let since = mob.elapsed_s.map_or(String::new(), |t| format!("  {:02}:{:02}", t / 60, t % 60));
                 ui.label(
-                    RichText::new(format!("MAN OVERBOARD  {m:02}:{s:02}"))
+                    RichText::new(format!("MAN OVERBOARD{since}"))
                         .strong()
-                        .size(18.0)
+                        .size(22.0)
                         .color(mob_red()),
                 );
                 match (mob.bearing_deg, mob.distance_m) {
@@ -288,10 +312,10 @@ pub fn mob_panel(
                                 crate::geo::format_bearing(b)
                             ))
                             .strong()
-                            .size(18.0),
+                            .size(22.0),
                         );
                     }
-                    _ if mob.screen.is_none() => {
+                    _ if mob.at.is_none() => {
                         ui.label("Marked without a position fix — steer by the spotter.");
                     }
                     _ => {
@@ -321,49 +345,47 @@ pub fn mob_panel(
 /// interface, over the chart.
 pub fn draw_on_chart(
     ctx: &Context,
-    track: &TrackView,
-    log_track: &TrackView,
-    log_notes: &[([f32; 2], String)],
+    chart: &ChartView,
+    track: &[LatLon],
+    log_track: &[LatLon],
+    log_notes: &[(LatLon, String)],
     anchor: Option<&AnchorView>,
     mob: Option<&MobView>,
 ) {
     let painter = ctx.layer_painter(egui::LayerId::background());
     let theme = crate::render::theme::current();
     let log_colour = theme.magenta;
-    if log_track.screen.len() >= 2 {
-        let pts: Vec<Pos2> = log_track.screen.iter().map(|p| Pos2::new(p[0], p[1])).collect();
+    if log_track.len() >= 2 {
+        let pts: Vec<Pos2> = log_track.iter().map(|p| chart.at(*p)).collect();
         painter.add(egui::Shape::line(pts, Stroke::new(2.5_f32, log_colour)));
     }
     for (p, text) in log_notes {
-        let at = Pos2::new(p[0], p[1]);
+        let at = chart.at(*p);
         painter.circle(at, 5.0, log_colour, Stroke::new(1.5_f32, theme.on_signal));
         let short: String = text.chars().take(28).collect();
         let short = if short.len() < text.len() { format!("{short}…") } else { short };
         painter.text(at + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, short, FontId::proportional(12.0), log_colour);
     }
-    if track.screen.len() >= 2 {
-        let pts: Vec<Pos2> = track.screen.iter().map(|p| Pos2::new(p[0], p[1])).collect();
+    if track.len() >= 2 {
+        let pts: Vec<Pos2> = track.iter().map(|p| chart.at(*p)).collect();
         painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, theme.dim(Color32::from_rgb(200, 70, 0)))));
     }
     if let Some(a) = anchor {
-        let c = Pos2::new(a.screen[0], a.screen[1]);
+        let c = chart.at(a.at);
         let outside = a.distance_m.is_some_and(|d| d > a.radius_m as f64);
         let colour = if outside { mob_red() } else { theme.blue };
-        painter.circle_stroke(c, a.radius_px.max(6.0), Stroke::new(2.0_f32, colour));
+        painter.circle_stroke(c, chart.points(a.radius_m as f64, a.at.lat).max(6.0), Stroke::new(2.0_f32, colour));
         painter.circle_filled(c, 4.0, colour);
         painter.text(c + Vec2::new(0.0, 7.0), Align2::CENTER_TOP, "anchor", FontId::proportional(11.0), colour);
     }
     if let Some(m) = mob {
-        if let Some(s) = m.screen {
-            let at = Pos2::new(s[0], s[1]);
-            if let Some(o) = m.own_screen {
-                let from = Pos2::new(o[0], o[1]);
-                painter.add(egui::Shape::dashed_line(
-                    &[from, at],
-                    Stroke::new(2.5_f32, mob_red()),
-                    10.0,
-                    6.0,
-                ));
+        if let Some(at) = m.at.map(|p| chart.at(p)) {
+            if let Some(from) = m.own.map(|p| chart.at(p)) {
+                let screen = ctx.screen_rect();
+                if let Some(part) = super::ui_routes::dashes_on_screen(screen, from, at, 16.0) {
+                    let stroke = Stroke::new(2.5_f32, mob_red());
+                    painter.add(egui::Shape::dashed_line(&part, stroke, 10.0, 6.0));
+                }
             }
             painter.circle(at, 11.0, mob_red(), Stroke::new(2.0_f32, theme.on_signal));
             let r = 6.0;
@@ -413,6 +435,7 @@ pub fn window(
 
             ui.label(RichText::new("Alarms").strong());
             ui.checkbox(&mut safety.sound, "Alarms make a sound");
+            background_note(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Collision: closer than");
                 crate::render::ui::stepper_f32(ui, &mut instruments.cpa_alarm_nm, 0.05, 0.05..=5.0, 2, " NM");
@@ -439,6 +462,13 @@ pub fn window(
     safety.open = open;
     if *safety != before || (instruments.cpa_alarm_nm, instruments.tcpa_alarm_min) != cpa_before {
         actions.push(UiAction::SafetyChanged);
+    }
+}
+
+/// Android closes what is not on its screen when it likes, without a word.
+fn background_note(ui: &mut egui::Ui) {
+    if cfg!(target_os = "android") {
+        ui.label("Keep Manx on the screen: Android may stop it in the background, and its alarms with it.");
     }
 }
 
@@ -472,6 +502,7 @@ pub fn anchor_window(
                 if ui.button("Anchor is up — stop watching").clicked() {
                     actions.push(UiAction::AnchorUp);
                 }
+                background_note(ui);
             }
             None => {
                 ui.label("Watch a circle round where the boat is now, and ring if she leaves it.");
@@ -485,13 +516,15 @@ pub fn anchor_window(
                         let _ = ui.selectable_label(true, format!("{:.0} m", safety.anchor_radius_m));
                     }
                 });
-                let drop = ui.add_enabled(watch.has_fix, egui::Button::new("Anchor here"));
+                // In a row, or its words stand at the left of it.
+                let drop = ui.horizontal(|ui| ui.add_enabled(watch.has_fix, crate::render::ui::main_button("Anchor here"))).inner;
                 if drop.clicked() {
                     actions.push(UiAction::AnchorDrop);
                 }
                 if !watch.has_fix {
                     ui.label(RichText::new("Needs a position fix from the boat.").weak());
                 }
+                background_note(ui);
             }
         });
     safety.anchor_open = open;
@@ -586,11 +619,19 @@ fn heading(ui: &mut egui::Ui, text: &str) {
 
 fn steps(ui: &mut egui::Ui, lines: &[&str]) {
     for (i, line) in lines.iter().enumerate() {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{}.", i + 1)).strong());
-            ui.label(*line);
-        });
+        point(ui, &format!("{}.", i + 1), line);
     }
+}
+
+/// A line of a list: its mark, and the words beside it however many rows
+/// they take.
+fn point(ui: &mut egui::Ui, mark: &str, line: &str) {
+    ui.horizontal_top(|ui| {
+        // A row of words is as high as the words, not as a button.
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.label(RichText::new(mark).strong());
+        ui.add(egui::Label::new(line).wrap());
+    });
 }
 
 /// Steps beside their course diagram; the diagram goes above on a narrow
@@ -694,5 +735,23 @@ fn draw_diagram(ui: &mut egui::Ui, diagram: Diagram, size: Vec2) {
     painter.circle(at(person[0], person[1]), 5.0, mob_red(), Stroke::new(1.0_f32, crate::render::theme::current().on_signal));
     for (text, p) in labels {
         painter.text(at(p[0], p[1]), Align2::CENTER_CENTER, text, FontId::proportional(11.0), ink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A crowded strait raises a dozen collision alarms. The man overboard
+    /// and the ships still ringing are the ones that must be on screen.
+    #[test]
+    fn a_crowded_banner_keeps_what_matters() {
+        let line = |title, acknowledged| AlarmLine { title, message: String::new(), acknowledged };
+        let mut alarms = vec![line("COLLISION RISK", true); 6];
+        alarms.push(line("MAN OVERBOARD", true));
+        alarms.push(line("SHALLOW", false));
+        let (rows, more) = banner_rows(&alarms);
+        assert_eq!((rows[0].title, rows[1].title), ("MAN OVERBOARD", "SHALLOW"));
+        assert_eq!((rows.len(), more), (4, 4));
     }
 }

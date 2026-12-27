@@ -116,9 +116,26 @@ fn first_run_folder() -> ChartSource {
     match manx::paths::data_dir().map(|d| d.join("charts")) {
         Some(dir) if std::fs::create_dir_all(&dir).is_ok() => {
             println!("No charts yet; opening {}", dir.display());
+            #[cfg(target_os = "ios")]
+            unpack_demo(&dir);
             ChartSource::Directory(dir)
         }
         _ => ChartSource::TestTriangle,
+    }
+}
+
+/// The chart the iOS test build brings along (ios/README.md).
+#[cfg(target_os = "ios")]
+fn unpack_demo(charts: &std::path::Path) {
+    let to = charts.join("demo");
+    let Ok(files) = std::fs::read_dir("demo") else { return };
+    if to.exists() || std::fs::create_dir_all(&to).is_err() {
+        return;
+    }
+    for file in files.flatten() {
+        if let Err(e) = std::fs::copy(file.path(), to.join(file.file_name())) {
+            log::error!("demo chart {}: {e}", file.path().display());
+        }
     }
 }
 
@@ -159,7 +176,7 @@ fn main() {
     }
 
     // M3 auto-routing: a safe route between two points, from the charts.
-    // manx --auto-route <chart_dir> lat1,lon1 lat2,lon2 [draft_m]
+    // manx --auto-route <chart_dir> lat1,lon1 lat2,lon2 [draft_m] [nocanals]
     // `--noaa-install <chart folder> <STATE>`: what the Free charts tab's
     // Download button does, from the command line.
     if args.len() >= 4 && args[1] == "--noaa-install" {
@@ -200,7 +217,8 @@ fn main() {
             return;
         };
         let draft = args.get(5).and_then(|v| v.parse::<f64>().ok());
-        auto_route_mode(&args[2], a, b, draft);
+        let canals = args.get(6).is_none_or(|v| v != "nocanals");
+        auto_route_mode(&args[2], a, b, draft, canals);
         return;
     }
 
@@ -302,13 +320,16 @@ fn main() {
     let source = match args.get(1) {
         Some(p) => {
             let path = PathBuf::from(p);
-            if path.is_dir() {
-                ChartSource::Directory(path)
-            } else {
+            if path.is_file() {
                 ChartSource::SingleFile(path)
+            } else {
+                ChartSource::Directory(path)
             }
         }
-        None => match RenderState::remembered_chart_folder() {
+        // iOS moves an app's folders with every install, so a remembered
+        // path is worth nothing there.
+        None if cfg!(target_os = "ios") => first_run_folder(),
+        None => match manx::core::Core::remembered_chart_folder() {
             Some(dir) => {
                 println!("Opening the remembered chart folder: {}", dir.display());
                 ChartSource::Directory(dir)
@@ -393,7 +414,7 @@ pub fn android_start(android: winit::platform::android::activity::AndroidApp) {
         env::set_var("OEXSERVERD_BIN", dir.join("liboexserverd.so"));
     }
 
-    let source = match RenderState::remembered_chart_folder() {
+    let source = match manx::core::Core::remembered_chart_folder() {
         Some(dir) => ChartSource::Directory(dir),
         None => first_run_folder(),
     };
@@ -814,7 +835,7 @@ fn dump_ir_mode(chart_path: &str, out_prefix: &str, limit: Option<usize>) {
                         .use_super_scamin
                         .then_some(chart.header.native_scale),
                 ) > 0.0;
-                let category_ok = engine.resolve_feature(feature, geom).is_some();
+                let category_ok = engine.resolve_feature_ctx(feature, geom, &ctx).is_some();
                 (scale_ok && category_ok, scale_ok, category_ok)
             });
 
@@ -842,7 +863,7 @@ fn dump_ir_mode(chart_path: &str, out_prefix: &str, limit: Option<usize>) {
 
             // Manx's resolution of the same feature
             let (entry, expanded) = engine.resolve_ir(feature, geom, &ctx);
-            let irec = match entry {
+            let mut irec = match entry {
                 Some(e) => {
                     let rules: Vec<String> = e
                         .instruction
@@ -875,6 +896,17 @@ fn dump_ir_mode(chart_path: &str, out_prefix: &str, limit: Option<usize>) {
                     })
                 }
             };
+            // What the tile builder draws beside a light's symbol, which OpenCPN
+            // puts in its instructions: the description and the sector arc.
+            if let Some(depth) = feature.attribute_float("VALSOU") {
+                irec["sounding"] = manx::s52::cs::sndfrm02(depth, feature, &engine.settings).symbols().into();
+            }
+            if acronym == "LIGHTS" {
+                irec["light_text"] = manx::s52::litdsn01(feature).into();
+                irec["light_arc"] = manx::s52::light_sector_info(feature)
+                    .map(|s| serde_json::json!([s.arc_color_token, s.sectr1, s.sectr2, s.arc_radius_mm, s.faint]))
+                    .into();
+            }
             writeln!(ir_out, "{}", irec).ok();
             total += 1;
         }
@@ -1380,32 +1412,65 @@ fn weather_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), hours: u32) 
     let cache = manx::paths::config_dir()
         .map(|d| d.join("grib"))
         .unwrap_or_else(|| PathBuf::from("grib-cache"));
-    let depart = chrono::Utc::now();
     // The same function the app's Sail button runs, so the command line
     // reproduces exactly what a user saw.
-    let planned = match wxroute::plan_from_chart_dir(
-        std::path::Path::new(dir_path),
-        start,
-        finish,
-        hours,
-        &cache,
-        wxroute::DEFAULT_POLAR,
-        "built-in cruiser",
-        &manx::nav::RoutingConfig::default(),
-        &SafetyConfig::default(),
-        true,
-        true,
-        &format!("Wx {:.2},{:.2} to {:.2},{:.2}", a.0, a.1, b.0, b.1),
+    let mut under_cables = None;
+    let departures = match wxroute::plan_from_chart_dir(
+        &wxroute::PlanRequest {
+            chart_dir: std::path::Path::new(dir_path),
+            start,
+            finish,
+            leave: None,
+            hours,
+            cache_dir: &cache,
+            polar_text: wxroute::DEFAULT_POLAR,
+            polar_name: "built-in cruiser",
+            config: &manx::nav::RoutingConfig {
+                polar_day: manx::nav::CREW_POLAR.0,
+                polar_night: manx::nav::CREW_POLAR.1,
+                ..Default::default()
+            },
+            safety: &SafetyConfig::default(),
+            use_waves: true,
+            use_currents: true,
+            name: &format!("Wx {:.2},{:.2} to {:.2},{:.2}", a.0, a.1, b.0, b.1),
+        },
         |msg| println!("  {msg}"),
+        &mut under_cables,
     ) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("No route: {e}");
+            if let Some(w) = &under_cables {
+                eprintln!("{}", manx::nav::wxroute::cable_way_text(w));
+            }
             std::process::exit(1);
         }
     };
+    let best = wxroute::best_to_leave(&departures);
+    for (i, d) in departures.iter().enumerate() {
+        let when = d.at.format("%a %H:%M UTC");
+        match &d.plan {
+            Ok(p) => {
+                let (wind, engine) = d.wind_and_engine();
+                println!(
+                    "  leave {when}: {:.1} h, wind up to {wind:.0} kn, {engine:.1} h under engine{}",
+                    (p.arrival - d.at).num_minutes() as f64 / 60.0,
+                    if best == Some(i) { "  <- quickest" } else { "" }
+                );
+            }
+            Err(e) => println!("  leave {when}: no: {e}"),
+        }
+    }
+    let Some((depart, planned)) = departures.into_iter().find_map(|d| Some((d.at, d.plan.ok()?))) else { return };
+    if let Some(w) = &under_cables {
+        println!("  note: {}", manx::nav::wxroute::cable_way_text(w));
+    }
     for w in &planned.warnings {
         println!("  note: {w}");
+    }
+    if let Some(a) = &planned.agreement {
+        println!("  {a}");
     }
     println!(
         "\nArrival {} ({:.1} h under way)",
@@ -1433,11 +1498,11 @@ fn weather_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), hours: u32) 
     save_cli_route(&planned.route, &planned.waypoints);
 }
 
-fn auto_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), draft: Option<f64>) {
+fn auto_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), draft: Option<f64>, canals: bool) {
     use manx::geo::LatLon;
     use manx::nav::autoroute::SafetyConfig;
 
-    let mut safety = SafetyConfig::default();
+    let mut safety = SafetyConfig { use_canals: canals, ..SafetyConfig::default() };
     if let Some(d) = draft {
         safety.draft_m = d;
     }
@@ -1448,19 +1513,29 @@ fn auto_route_mode(dir_path: &str, a: (f64, f64), b: (f64, f64), draft: Option<f
         safety.draft_m
     );
     // The same function the app's Motor button runs.
+    let mut under_cables = None;
     let planned = match manx::nav::wxroute::motor_plan_from_chart_dir(
         std::path::Path::new(dir_path),
         start,
         finish,
+        None,
+        &manx::paths::config_dir().map_or_else(|| PathBuf::from("grib-cache"), |d| d.join("grib")),
         &safety,
         |msg| println!("  {msg}"),
+        &mut under_cables,
     ) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("No route: {e}");
+            if let Some(w) = &under_cables {
+                eprintln!("{}", manx::nav::wxroute::cable_way_text(w));
+            }
             std::process::exit(1);
         }
     };
+    if let Some(w) = &under_cables {
+        println!("  note: {}", manx::nav::wxroute::cable_way_text(w));
+    }
     for w in &planned.warnings {
         println!("  note: {w}");
     }
@@ -1924,6 +1999,9 @@ fn scan_charts_mode(dir_path: &str) {
 struct App {
     source: ChartSource,
     state: Option<RenderState>,
+    /// The window of a start that found no graphics to use, kept open to
+    /// say so in its title.
+    dead_window: Option<Arc<Window>>,
     // For single file mode
     chart_data: Option<ChartData>,
     // For directory mode (Arc for sharing with RenderState)
@@ -1998,7 +2076,7 @@ fn finger_angle([a, b]: [PhysicalPosition<f64>; 2]) -> f32 {
 /// on the boat while the chart is following her — zooming anywhere else
 /// would be undone by the next position report.
 fn zoom_anchor(state: &RenderState, pointer: PhysicalPosition<f64>) -> (f32, f32) {
-    if state.follow_on() {
+    if state.core.follow_on() {
         (state.camera.viewport_width * 0.5, state.camera.viewport_height * 0.5)
     } else {
         (pointer.x as f32, pointer.y as f32)
@@ -2010,6 +2088,7 @@ impl App {
         Self {
             source,
             state: None,
+            dead_window: None,
             chart_data: None,
             keys: Arc::new(KeyStore::new()),
             last_mouse_pos: PhysicalPosition::new(0.0, 0.0),
@@ -2065,7 +2144,7 @@ impl App {
                     Arc::clone(&self.keys),
                     CachedDecryptor::open("license"),
                 );
-                state.start_chart_folder_load(dir, false);
+                state.core.start_chart_folder_load(dir, false);
             }
             return;
         }
@@ -2083,6 +2162,7 @@ impl App {
         let mut decryptor = CachedDecryptor::open("license");
 
         // Build catalog (needs mutable decryptor for header parsing)
+        let mut failed = None;
         let catalog = match ChartCatalog::from_chart_folder(&dir, &self.keys, &mut decryptor) {
             Ok(c) => {
                 println!("{}", c.summary());
@@ -2099,6 +2179,7 @@ impl App {
             // read. Still a working plotter, on the world map.
             Err(e) => {
                 eprintln!("Failed to build catalog: {}", e);
+                failed = Some(e.to_string());
                 ChartCatalog::new()
             }
         };
@@ -2107,13 +2188,25 @@ impl App {
         if let Some(ref mut state) = self.state {
             // A downloaded set is unpacked beside the ones already here, so
             // the catalogue picks it up the same way.
-            state.set_chart_root(dir.clone());
+            state.core.set_chart_root(dir.clone());
             state.load_catalog(catalog, Arc::clone(&self.keys), decryptor);
+            if let Some(why) = failed {
+                state.core.chart_folder_failed(&dir, &why);
+            }
         }
     }
 
     fn load_single_chart(&mut self, path: PathBuf) {
         println!("Loading chart: {}", path.display());
+
+        // A free S-57 cell needs no key and no decryption.
+        if path.extension().is_some_and(|e| e == "000") {
+            match CachedDecryptor::open("license").s57_senc(&path) {
+                Ok(senc) => self.show_single_chart(senc),
+                Err(e) => eprintln!("Failed to read {}: {e}", path.display()),
+            }
+            return;
+        }
 
         // Find keys directory
         let chart_dir = path.parent().unwrap_or(&path);
@@ -2162,7 +2255,11 @@ impl App {
             }
         };
 
-        // Parse SENC
+        self.show_single_chart(senc_bytes);
+    }
+
+    /// Parse a chart and put it on screen.
+    fn show_single_chart(&mut self, senc_bytes: Vec<u8>) {
         let chart = match ChartData::parse(senc_bytes) {
             Ok(c) => {
                 println!("{}", c.summary());
@@ -2226,10 +2323,10 @@ impl ApplicationHandler for App {
                     if self.frame_count >= warmup
                         && size_ready
                         && state.pending_tiles_empty()
-                        && !state.routing_busy()
+                        && !state.core.routing_busy()
                     {
                         // No picture of o-charts is written to disk.
-                        if state.licensed_charts_loaded() {
+                        if state.core.licensed_charts_loaded() {
                             eprintln!("MANX_SHOT: {}", manx::shop::eula::NO_COPIES);
                             std::process::exit(2);
                         }
@@ -2289,6 +2386,17 @@ impl ApplicationHandler for App {
             }
         }
 
+        if self.suspended {
+            if let Some(state) = self.state.as_mut().filter(|s| s.core.watch_active() || s.core.signalk_live()) {
+                state.keep_watch();
+                let next = std::time::Instant::now() + std::time::Duration::from_millis(500);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(next));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            return;
+        }
+
         if let Some(ref state) = self.state {
             if state.needs_redraw() {
                 // Immediate redraw for user interaction
@@ -2302,17 +2410,17 @@ impl ApplicationHandler for App {
                     std::time::Instant::now() + std::time::Duration::from_millis(16),
                 ));
                 state.window().request_redraw();
-            } else if let Some(period_ms) = if state.routing_busy() {
+            } else if let Some(period_ms) = if state.core.routing_busy() {
                 // A worker's answer is drained during a frame, and nothing
                 // else would ask for one: a fetched route or a finished plan
                 // would otherwise sit in its channel until the user happened
                 // to touch the screen. Slow poll — these take seconds.
                 Some(150)
-            } else if state.watch_active() {
+            } else if state.core.watch_active() {
                 // An alarm, a man overboard or an anchor watch keeps time
                 // on its own: twice a second, data or no data.
                 Some(500)
-            } else if state.signalk_live() {
+            } else if state.core.signalk_live() {
                 // Live data arrives on its own schedule, not the user's.
                 // Four frames a second is enough for a plotter and cheap.
                 Some(250)
@@ -2349,7 +2457,7 @@ impl ApplicationHandler for App {
                 state.recreate_surface();
             }
         }
-        if self.state.is_none() {
+        if self.state.is_none() && self.dead_window.is_none() {
             let title = match &self.source {
                 ChartSource::TestTriangle => "Manx - Test Triangle (pass chart path to render)",
                 ChartSource::SingleFile(_) => "Manx - Chart Viewer",
@@ -2367,11 +2475,27 @@ impl ApplicationHandler for App {
                 None => attrs.with_inner_size(winit::dpi::LogicalSize::new(1024, 768)),
             };
 
-            let window = Arc::new(
-                event_loop.create_window(attrs).expect("Failed to create window"),
-            );
+            let window = match event_loop.create_window(attrs) {
+                Ok(w) => Arc::new(w),
+                Err(e) => {
+                    eprintln!("Manx cannot open a window: {e}");
+                    log::error!("cannot open a window: {e}");
+                    event_loop.exit();
+                    return;
+                }
+            };
 
-            let mut state = pollster::block_on(RenderState::new(window));
+            let mut state = match pollster::block_on(RenderState::new(window.clone())) {
+                Ok(s) => s,
+                Err(e) => {
+                    // Nothing can be drawn, so the title bar has to say it.
+                    eprintln!("Manx cannot start: {e}");
+                    log::error!("cannot start: {e}");
+                    window.set_title(&format!("Manx cannot start: {e}"));
+                    self.dead_window = Some(window);
+                    return;
+                }
+            };
             state.init_ui();
             self.state = Some(state);
 
@@ -2381,6 +2505,9 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.dead_window.is_some() && matches!(event, WindowEvent::CloseRequested) {
+            event_loop.exit();
+        }
         let Some(state) = &mut self.state else { return };
 
         // The UI sees every event first. When it takes one — a click on a
@@ -2408,7 +2535,7 @@ impl ApplicationHandler for App {
                 self.panning = false;
                 self.gesture_on_ui = false;
                 if std::mem::take(&mut self.waypoint_in_hand) {
-                    state.route_drag_end();
+                    state.core.route_drag_end();
                 }
             }
             WindowEvent::Touch(Touch { id, phase: TouchPhase::Ended | TouchPhase::Cancelled, .. })
@@ -2458,7 +2585,9 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 match state.render() {
                     Ok(_) => {}
-                    Err(wgpu::SurfaceError::Lost) => state.resize(state.size),
+                    // Outdated is what a rotated or resized screen gives, and it
+                    // stays so until the surface is configured again.
+                    Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => state.resize(state.size),
                     Err(wgpu::SurfaceError::OutOfMemory) => event_loop.exit(),
                     Err(e) => eprintln!("Render error: {:?}", e),
                 }
@@ -2527,7 +2656,7 @@ impl ApplicationHandler for App {
                         true
                     }
                     Key::Character("h" | "H") => {
-                        state.set_chart_up(state.chart_up().next());
+                        state.set_chart_up(state.core.chart_up().next());
                         true
                     }
                     Key::Named(NamedKey::Escape) => state.escape(),
@@ -2542,7 +2671,12 @@ impl ApplicationHandler for App {
                 if button == MouseButton::Left {
                     let pressed = btn_state == ElementState::Pressed;
                     if pressed {
-                        self.gesture_on_ui = state.ui_pointer_over();
+                        // At the press itself: egui's own pointer is still
+                        // where it was a frame ago.
+                        self.gesture_on_ui = state.ui_covers(
+                            self.last_mouse_pos.x as f32,
+                            self.last_mouse_pos.y as f32,
+                        );
                         self.drag_start = Some(self.last_mouse_pos);
                         self.panning = false;
                         self.waypoint_in_hand = !self.gesture_on_ui
@@ -2560,7 +2694,7 @@ impl ApplicationHandler for App {
                         // never moved, the press was a tap on it, and falls
                         // through to be one.
                         if std::mem::take(&mut self.waypoint_in_hand) {
-                            state.route_drag_end();
+                            state.core.route_drag_end();
                             state.mark_dirty();
                         }
                         // A click identifies what is under it; a drag pans. The
@@ -2675,7 +2809,7 @@ impl ApplicationHandler for App {
                             // A second finger makes it a pinch: whatever
                             // waypoint was in hand is put down where it is.
                             if std::mem::take(&mut self.waypoint_in_hand) {
-                                state.route_drag_end();
+                                state.core.route_drag_end();
                             }
                         }
                         if self.touches.len() == 2 {
@@ -2704,7 +2838,7 @@ impl ApplicationHandler for App {
                             if let Some(sd) = self.pinch_start_distance {
                                 if sd > 10.0 {
                                     let factor = new_distance / sd;
-                                    if state.follow_on() {
+                                    if state.core.follow_on() {
                                         // Following: zoom about the boat,
                                         // which is where the chart keeps her.
                                         let (w, h) = (
@@ -2775,7 +2909,7 @@ impl ApplicationHandler for App {
                         // pans. Ten pixels of slop, because a finger on glass
                         // never lifts from exactly where it landed.
                         if std::mem::take(&mut self.waypoint_in_hand) {
-                            state.route_drag_end();
+                            state.core.route_drag_end();
                             state.mark_dirty();
                         }
                         if phase == TouchPhase::Ended {

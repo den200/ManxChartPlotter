@@ -49,6 +49,9 @@ pub struct MarinerSettings {
     pub deep_contour: f32,
     /// Show text labels
     pub show_text: bool,
+    /// Show the names of buoys and beacons (OpenCPN `m_bShowAtonText`,
+    /// compiled default true). Lights keep their descriptions either way.
+    pub show_buoy_names: bool,
     /// Show soundings
     pub show_soundings: bool,
     /// Depth unit for display (meters, feet, or fathoms)
@@ -119,6 +122,7 @@ impl Default for MarinerSettings {
             shallow_contour: 2.0,    // S52_MAR_SHALLOW_CONTOUR
             deep_contour: 6.0,       // S52_MAR_DEEP_CONTOUR
             show_text: true,
+            show_buoy_names: true,
             show_soundings: true,
             depth_unit: DepthUnit::default(), // Meters
             depth_shade_mode: DepthShadeMode::default(), // FourShades per spec
@@ -145,6 +149,13 @@ impl Default for MarinerSettings {
             depth_relief: false,
         }
     }
+}
+
+/// A depth setting as the chart writes depths, to the centimetre. The f32 of
+/// 5.4 m is a hair above 5.4, and compared as it is would call an area of
+/// exactly that depth too shallow.
+pub(crate) fn metres(setting: f32) -> f64 {
+    (setting as f64 * 100.0).round() / 100.0
 }
 
 impl MarinerSettings {

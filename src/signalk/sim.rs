@@ -52,7 +52,7 @@ impl Simulator {
         Self {
             course,
             lat: course.lat,
-            lon: course.lon,
+            lon: around(course.lon),
             heading: course.heading_deg.to_radians(),
             elapsed: 0.0,
         }
@@ -83,7 +83,7 @@ impl Simulator {
         // longitude scale shrinks with latitude.
         const M_PER_DEG_LAT: f64 = 111_320.0;
         self.lat += north / M_PER_DEG_LAT;
-        self.lon += east / (M_PER_DEG_LAT * self.lat.to_radians().cos());
+        self.lon = around(self.lon + east / (M_PER_DEG_LAT * self.lat.to_radians().cos()));
 
         // Course over ground is the direction actually travelled, which is
         // heading plus whatever the current did.
@@ -131,6 +131,7 @@ impl Simulator {
                     path: path.to_string(),
                     value,
                     sent: None,
+                    source: None,
                 })
                 .collect(),
         }
@@ -173,16 +174,19 @@ impl Traffic {
                         path: "navigation.position".into(),
                         value: Value::Position { lat, lon },
                         sent: None,
+                    source: None,
                     },
                     Update {
                         path: "navigation.speedOverGround".into(),
                         value: Value::Number(0.0),
                         sent: None,
+                    source: None,
                     },
                     Update {
                         path: "navigation.headingTrue".into(),
                         value: Value::Number(self.sim.heading()),
                         sent: None,
+                    source: None,
                     },
                 ],
             }
@@ -194,20 +198,28 @@ impl Traffic {
             path: "name".into(),
             value: Value::Text(self.name.to_string()),
             sent: None,
+                    source: None,
         });
         delta.updates.push(Update {
             path: "navigation.state".into(),
             value: Value::Text(self.state.to_string()),
             sent: None,
+                    source: None,
         });
         delta.updates.push(Update {
             path: "design.aisShipType".into(),
             value: Value::Number(self.ship_type as f64),
             sent: None,
+                    source: None,
         });
         delta.context = Some(self.context.clone());
         delta
     }
+}
+
+/// A longitude as a GPS gives it: past 180° east it is west.
+fn around(lon: f64) -> f64 {
+    (lon + 180.0).rem_euclid(360.0) - 180.0
 }
 
 /// A plausible sea's worth of traffic around a point.

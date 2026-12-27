@@ -91,31 +91,6 @@ impl Camera {
         self.zoom * lat_deg.to_radians().cos() as f32
     }
 
-    /// Create camera centered on bounds
-    pub fn from_bounds(bounds: &MercatorBounds, viewport_width: f32, viewport_height: f32) -> Self {
-        let (cx, cy) = bounds.center();
-        let width = bounds.width() as f32;
-        let height = bounds.height() as f32;
-
-        // Calculate zoom to fit bounds with some padding
-        let padding = 1.1; // 10% padding
-        let zoom_x = (width * padding) / viewport_width;
-        let zoom_y = (height * padding) / viewport_height;
-        let zoom = zoom_x.max(zoom_y);
-
-        Self {
-            position: DVec2::new(cx, cy),
-            zoom,
-            viewport_width,
-            viewport_height,
-            // Allow zooming in 1000x, but no closer than the floor.
-            min_zoom: (zoom * 0.001).max(MIN_METRES_PER_PIXEL),
-            max_zoom: zoom * 10.0,  // Allow zooming out 10x
-            tilt: 0.0,
-            rotation: 0.0,
-        }
-    }
-
     /// Create camera at specific location
     pub fn new(center_x: f64, center_y: f64, zoom: f32, width: f32, height: f32) -> Self {
         Self {
@@ -229,6 +204,7 @@ impl Camera {
 
     /// Convert world coordinates to screen coordinates
     pub fn world_to_screen(&self, world_x: f64, world_y: f64) -> Vec2 {
+        let world_x = crate::render::projection::Projection::nearest_x(world_x, self.position.x);
         if self.tilt <= 0.0 {
             let half_w = self.viewport_width as f64 / 2.0;
             let half_h = self.viewport_height as f64 / 2.0;
@@ -441,6 +417,18 @@ impl Camera {
 mod tests {
     use super::*;
 
+    /// Fiji side by side: from 179.9 E, a mark at 179.9 W is 0.2° to the
+    /// right, and one at 179.7 E as far to the left.
+    #[test]
+    fn a_mark_across_the_date_line_is_beside_it() {
+        use crate::render::projection::Projection;
+        let cam = Camera::new(Projection::lon_to_x(179.9), 0.0, 100.0, 800.0, 600.0);
+        let at = |lon| cam.world_to_screen(Projection::lon_to_x(lon), 0.0).x as f64 - 400.0;
+        let expected = Projection::lon_to_x(0.2) / 100.0;
+        assert!((at(-179.9) - expected).abs() < 0.1, "{}", at(-179.9));
+        assert!((at(179.7) + expected).abs() < 0.1, "{}", at(179.7));
+    }
+
     /// Mercator stretches the ground by 1/cos(latitude). At 10 Mercator
     /// metres a pixel: 10 m of ground at the equator, 5 m at 60°N. So six
     /// minutes at 6 kn (1111.2 m) is 111 px long at the equator and 222 px
@@ -544,16 +532,6 @@ mod tests {
         // Untilted it is the zoom everywhere.
         cam.tilt = 0.0;
         assert_eq!(cam.ground_mpp_at(1e5, -3e4), cam.zoom);
-    }
-
-    /// Fitting a chart puts all of it on screen, centred.
-    #[test]
-    fn from_bounds_shows_the_whole_extent() {
-        let b = MercatorBounds { min_x: 1.40e6, max_x: 1.46e6, min_y: 7.48e6, max_y: 7.50e6 };
-        let cam = Camera::from_bounds(&b, 1200.0, 800.0);
-        let v = cam.visible_bounds();
-        assert!(v.min_x <= b.min_x && v.max_x >= b.max_x && v.min_y <= b.min_y && v.max_y >= b.max_y, "{v:?}");
-        assert_eq!(cam.position, DVec2::new(1.43e6, 7.49e6));
     }
 
     #[test]

@@ -131,6 +131,8 @@ pub struct SencHeader {
     pub version: u16,
     /// Cell/chart name (e.g., "DK5HRBOL")
     pub cell_name: String,
+    /// Edition, and the last update applied to it.
+    pub edition: (u16, u16),
     /// Native scale (e.g., 22000 for 1:22000)
     pub native_scale: u32,
     /// Bounding box (WGS84)
@@ -146,6 +148,7 @@ impl Default for SencHeader {
         Self {
             version: 0,
             cell_name: String::new(),
+            edition: (0, 0),
             native_scale: 0,
             extent: None,
             ref_lat: 0.0,
@@ -288,7 +291,7 @@ impl ObjectClass {
     pub fn from_code(code: u16) -> Self {
         match code {
             // Point features (symbols)
-            2 => ObjectClass::AnchorBerth,           // ACHBRT
+            3 => ObjectClass::AnchorBerth,           // ACHBRT
             5 => ObjectClass::BeaconCardinal,        // BCNCAR
             6 => ObjectClass::BeaconIsolatedDanger,  // BCNISD
             7 => ObjectClass::BeaconLateral,         // BCNLAT
@@ -313,7 +316,7 @@ impl ObjectClass {
             22 => ObjectClass::CableSubmarine,       // CBLSUB
             30 => ObjectClass::Coastline,            // COALNE
             43 => ObjectClass::DepthContour,         // DEPCNT
-            52 => ObjectClass::FerryRoute,           // FERYRT
+            53 => ObjectClass::FerryRoute,           // FERYRT
             94 => ObjectClass::Pipeline,             // PIPSOL
             108 => ObjectClass::RecommendedRoute,    // RCRTCL
             115 => ObjectClass::RiverBank,           // RIVBNK
@@ -322,7 +325,7 @@ impl ObjectClass {
             145 => ObjectClass::TrafficSeparationLine, // TSELNE
 
             // Area features
-            3 => ObjectClass::AnchorageArea,         // ACHARE
+            4 => ObjectClass::AnchorageArea,         // ACHARE
             12 => ObjectClass::Building,             // BUISGL
             13 => ObjectClass::BuiltUpArea,          // BUAARE
             42 => ObjectClass::DepthArea,            // DEPARE
@@ -333,11 +336,11 @@ impl ObjectClass {
             86 => ObjectClass::Obstruction,          // OBSTRN
             112 => ObjectClass::RestrictedArea,      // RESARE
             119 => ObjectClass::SeaArea,             // SEAARE
-            147 => ObjectClass::TrafficSeparationZone, // TSEZNE
+            150 => ObjectClass::TrafficSeparationZone, // TSEZNE
 
             // Meta features
             302 => ObjectClass::Coverage,            // M_COVR
-            305 => ObjectClass::CompilationScale,    // M_CSCL
+            301 => ObjectClass::CompilationScale,    // M_CSCL
             308 => ObjectClass::QualityOfData,       // M_QUAL
 
             _ => ObjectClass::Other,

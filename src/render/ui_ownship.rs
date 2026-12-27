@@ -1,10 +1,9 @@
-//! What goes with own ship that S-52 has no symbol for.
+//! Own ship.
 //!
-//! The boat itself is `OWNSHP01`, drawn by the chart pipeline in
-//! [`super::mariner`] — same atlas, same palette, same shader as every buoy.
-//! The presentation library has no symbol for a line of arbitrary length, so
-//! the heading line and the course vector are drawn here, and so are the words
-//! that go with a fix that has stopped arriving.
+//! The boat is drawn here too, not with `OWNSHP01`: S-52's two thin rings
+//! are lost among the buoys of a harbour, and where you are is the first
+//! thing anyone looks for. A filled hull with a pale edge, bow to the
+//! heading; a disc when neither heading nor course is known.
 //!
 //! - **The heading line** extends the hull's aim, so it can be read against a
 //!   chart feature further off than the symbol itself.
@@ -12,25 +11,23 @@
 //!   will travel in six minutes, ticked each minute. Heading and course differ
 //!   whenever there is tide or leeway, and that difference is the single most
 //!   useful thing on the display when closing a hazard.
-//! - **A dead fix** greys the line and says NO FIX. The symbol is suppressed
-//!   entirely upstream: a boat sitting confidently on a chart while the GPS is
+//! - **A dead fix** greys the line and says NO FIX, and the hull goes: a boat sitting confidently on a chart while the GPS is
 //!   dead is the worst thing a plotter can draw.
 
-use egui::{Context, FontId, Pos2, Stroke, Vec2};
+use crate::geo::LatLon;
+use crate::render::chart_view::ChartView;
+use egui::{Context, FontId, Stroke, Vec2};
 
-/// Everything the overlay needs, resolved by the renderer which owns the camera.
+/// Everything the overlay needs to know of the boat.
 #[derive(Debug, Clone, Copy)]
 pub struct OwnShip {
-    /// Where the boat is on screen, in logical points.
-    pub screen: [f32; 2],
-    /// Heading, radians clockwise from screen-up (north, when north-up).
-    pub heading: Option<f32>,
-    /// Course over ground, same convention.
-    pub cog: Option<f32>,
+    pub at: LatLon,
+    /// Heading, radians true.
+    pub heading: Option<f64>,
+    /// Course over ground, radians true.
+    pub cog: Option<f64>,
     /// Speed over ground in m/s, for the length of the course vector.
     pub sog: Option<f32>,
-    /// Metres per logical point, to scale the vector in real distance.
-    pub mpp: f32,
     /// The fix has not been refreshed lately.
     pub stale: bool,
 }
@@ -38,10 +35,17 @@ pub struct OwnShip {
 /// How far ahead the course vector reaches, in minutes of travel.
 const VECTOR_MINUTES: f32 = 6.0;
 /// The marker's half-length in points.
-const HULL: f32 = 13.0;
+const HULL: f32 = 18.0;
+/// A hull seen from above, in half-lengths forward and to starboard.
+const HULL_SHAPE: [(f32, f32); 7] =
+    [(1.0, 0.0), (0.45, 0.36), (-0.2, 0.46), (-1.0, 0.34), (-1.0, -0.34), (-0.2, -0.46), (0.45, -0.36)];
 
-pub fn draw(ctx: &Context, ship: &OwnShip) {
-    let pos = Pos2::new(ship.screen[0], ship.screen[1]);
+pub fn draw(ctx: &Context, chart: &ChartView, ship: &OwnShip) {
+    let pos = chart.at(ship.at);
+    // On the ground at the boat, so the course vector is a real distance
+    // whatever the latitude and pixel density.
+    let mpp = chart.metres_per_point(ship.at.lat);
+    let (heading, cog) = (ship.heading.map(|h| chart.bearing(h)), ship.cog.map(|c| chart.bearing(c)));
     // Off-screen by more than its own size: nothing to draw, and the vector
     // would otherwise be painted across the whole display from a phantom.
     let screen = ctx.screen_rect().expand(HULL * 4.0);
@@ -57,10 +61,10 @@ pub fn draw(ctx: &Context, ship: &OwnShip) {
     let line = if ship.stale { theme.ink_dim } else { theme.ink };
 
     // Course vector first, so the hull sits on top of it.
-    if let (Some(cog), Some(sog)) = (ship.cog, ship.sog) {
-        if sog > 0.2 && ship.mpp > 0.0 {
+    if let (Some(cog), Some(sog)) = (cog, ship.sog) {
+        if sog > 0.2 && mpp > 0.0 {
             let metres = sog * VECTOR_MINUTES * 60.0;
-            let length = metres / ship.mpp;
+            let length = metres / mpp;
             if length > HULL {
                 let end = pos + unit(cog) * length;
                 painter.line_segment(
@@ -85,15 +89,25 @@ pub fn draw(ctx: &Context, ship: &OwnShip) {
         }
     }
 
-    // The hull itself is an S-52 symbol (OWNSHP01), drawn by the chart
-    // pipeline. What is left here is the heading line — a line of arbitrary
-    // length, which the presentation library has no symbol for — and the
-    // words that go with a dead fix.
-    if let Some(b) = ship.heading.or(ship.cog) {
+    if let Some(b) = heading.or(cog) {
         painter.line_segment(
             [pos + unit(b) * HULL, pos + unit(b) * (HULL * 3.5)],
-            Stroke::new(1.5_f32, line),
+            Stroke::new(2.0_f32, line),
         );
+    }
+
+    if !ship.stale {
+        let edge = Stroke::new(2.5_f32, theme.dim(egui::Color32::WHITE));
+        match heading.or(cog) {
+            Some(b) => {
+                let (ahead, right) = (unit(b), unit(b + std::f32::consts::FRAC_PI_2));
+                let hull = HULL_SHAPE.map(|(y, x)| pos + ahead * (HULL * y) + right * (HULL * x)).to_vec();
+                painter.add(egui::Shape::convex_polygon(hull, theme.accent, edge));
+            }
+            None => {
+                painter.circle(pos, HULL * 0.6, theme.accent, edge);
+            }
+        }
     }
 
     if ship.stale {
@@ -134,5 +148,39 @@ mod tests {
             let got = unit(bearing);
             assert!((got - want).length() < 1e-6, "{bearing} rad: {got:?}, wanted {want:?}");
         }
+    }
+
+    /// Her hull is drawn with a heading, a disc without one, and with a dead
+    /// fix no boat at all.
+    #[test]
+    fn a_dead_fix_draws_no_boat() {
+        let at = LatLon::new(42.3, -70.9);
+        let (x, y) = crate::render::Projection::to_mercator(at.lat, at.lon);
+        let size = egui::vec2(800.0, 480.0);
+        let camera = crate::render::camera::Camera::new(x, y, 10.0, size.x, size.y);
+        let chart = ChartView { camera, ppp: 1.0 };
+        let boats = |heading: Option<f64>, stale: bool| {
+            let ctx = Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let ship = OwnShip { at, heading, cog: None, sog: None, stale };
+            let out = ctx.run(input, |ctx| draw(ctx, &chart, &ship));
+            let count = |hull: bool| {
+                out.shapes
+                    .iter()
+                    .filter(|s| match &s.shape {
+                        egui::Shape::Path(p) => hull && p.closed,
+                        egui::Shape::Circle(_) => !hull,
+                        _ => false,
+                    })
+                    .count()
+            };
+            (count(true), count(false))
+        };
+        assert_eq!(boats(Some(1.0), false), (1, 0));
+        assert_eq!(boats(None, false), (0, 1));
+        assert_eq!(boats(Some(1.0), true), (0, 0));
     }
 }

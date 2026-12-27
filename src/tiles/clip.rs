@@ -329,12 +329,6 @@ pub fn outcode(p: [f64; 2], bounds: &TileBounds) -> u8 {
     code
 }
 
-/// Check if a point is inside tile bounds
-pub fn point_in_bounds(p: [f64; 2], bounds: &TileBounds) -> bool {
-    p[0] >= bounds.min_x && p[0] <= bounds.max_x &&
-    p[1] >= bounds.min_y && p[1] <= bounds.max_y
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,15 +524,6 @@ mod tests {
         let p = &pieces[0];
         assert!((p[0][0] - 30.0).abs() < 1e-9 && (p[0][1] - 0.0).abs() < 1e-9, "{p:?}");
         assert!((p[1][0] - 50.0).abs() < 1e-9 && (p[1][1] - 100.0).abs() < 1e-9, "{p:?}");
-    }
-
-    #[test]
-    fn point_in_bounds_works() {
-        let bounds = TileBounds::new(0.0, 100.0, 0.0, 100.0);
-        assert!(point_in_bounds([50.0, 50.0], &bounds));
-        assert!(!point_in_bounds([150.0, 50.0], &bounds));
-        assert!(point_in_bounds([0.0, 0.0], &bounds)); // Edge is inside
-        assert!(point_in_bounds([100.0, 100.0], &bounds)); // Corner is inside
     }
 
     #[test]

@@ -160,10 +160,17 @@ impl<R: Read> SencReader<R> {
                 RecordType::CellExtent => {
                     header.extent = parse_extent(&record.payload);
                 }
+                RecordType::CellEdition | RecordType::CellUpdate => {
+                    if let [a, b, ..] = record.payload[..] {
+                        let n = u16::from_le_bytes([a, b]);
+                        match record.record_type {
+                            RecordType::CellEdition => header.edition.0 = n,
+                            _ => header.edition.1 = n,
+                        }
+                    }
+                }
                 RecordType::CellPublishDate
-                | RecordType::CellEdition
                 | RecordType::CellUpdateDate
-                | RecordType::CellUpdate
                 | RecordType::CellSencCreateDate
                 | RecordType::CellSoundingDatum => {
                     // Skip these header records - we don't need them for rendering

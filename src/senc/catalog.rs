@@ -21,6 +21,8 @@ pub enum CatalogError {
     Parse(SencError),
     NoKey(String),
     EmptyDirectory,
+    /// There are charts, and not one of them can be used.
+    NoneReadable(Vec<String>),
 }
 
 impl std::fmt::Display for CatalogError {
@@ -31,6 +33,12 @@ impl std::fmt::Display for CatalogError {
             CatalogError::Parse(e) => write!(f, "Parse error: {:?}", e),
             CatalogError::NoKey(name) => write!(f, "No key found for chart: {}", name),
             CatalogError::EmptyDirectory => write!(f, "No charts found in directory"),
+            CatalogError::NoneReadable(names) => write!(
+                f,
+                "None of the {} charts in the folder can be read. Charts from o-charts need their key \
+                 file (.XML) beside them.",
+                names.len()
+            ),
         }
     }
 }
@@ -94,7 +102,7 @@ impl ChartInfo {
         Some(Self::new(path, header.cell_name.clone(), header.native_scale, extent, header.ref_lat, header.ref_lon))
     }
 
-    fn new(path: PathBuf, name: String, native_scale: u32, extent: CellExtent, ref_lat: f64, ref_lon: f64) -> Self {
+    pub(crate) fn new(path: PathBuf, name: String, native_scale: u32, extent: CellExtent, ref_lat: f64, ref_lon: f64) -> Self {
         let id = Self::id_from_path(&path);
 
         // Convert WGS84 extent to Mercator bounds
@@ -174,10 +182,7 @@ impl CellIndex {
         if let Some(parent) = file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-        if std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, file)).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        let _ = crate::paths::write_whole(file, &json);
     }
 
     /// The size and date of a cell file, as the index records them.
@@ -228,12 +233,23 @@ impl CellIndex {
     }
 }
 
+fn read_header(senc: &[u8]) -> Result<crate::senc::SencHeader, String> {
+    crate::guard::caught("reading the chart", || SencReader::parse_header_only(senc))?
+        .map_err(|e| format!("{e:?}"))
+}
+
 /// Collection of chart metadata with spatial query support
 pub struct ChartCatalog {
     /// All charts in the catalog
     pub charts: Vec<ChartInfo>,
     /// Combined extent of all charts
     pub combined_extent: TileBounds,
+    /// Cells that are in the folder and could not be read: damaged, without
+    /// their key, or refused by the decryption helper.
+    pub unreadable: Vec<String>,
+    /// Cells their producer has cancelled. Not to be used, and no gap in
+    /// the charts: what took their place is a cell of its own.
+    pub withdrawn: Vec<String>,
 }
 
 impl ChartCatalog {
@@ -242,6 +258,8 @@ impl ChartCatalog {
         Self {
             charts: Vec::new(),
             combined_extent: TileBounds::default(),
+            unreadable: Vec::new(),
+            withdrawn: Vec::new(),
         }
     }
 
@@ -269,6 +287,7 @@ impl ChartCatalog {
     ) -> Result<Self, CatalogError> {
         let library = crate::shop::noaa::library();
         if let Some(ref library) = library {
+            crate::shop::noaa::recover(library);
             crate::shop::noaa::adopt(dir, library);
         }
         let free = library.map(|l| l.join("noaa"));
@@ -311,33 +330,65 @@ impl ChartCatalog {
 
         // Converting a cell is the slow step the first time (it is cached
         // after), and each cell is independent: do them side by side.
-        let s57_infos: Vec<ChartInfo> = {
+        let s57_infos: Vec<Result<(ChartInfo, (u16, u16)), (String, bool)>> = {
             use rayon::prelude::*;
             let shared: &CachedDecryptor = decryptor;
             s57_cells
                 .par_iter()
-                .filter_map(|path| {
-                    let bytes = match shared.s57_senc(path) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            log::warn!("S-57 {}: {e}", path.display());
-                            return None;
-                        }
+                .map(|path| {
+                    let failed = |why: String| {
+                        log::warn!("S-57 {}: {why}", path.display());
+                        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                        (name, why == crate::s57::cell::CellError::Cancelled.to_string())
                     };
-                    let header = SencReader::parse_header_only(&bytes)
-                        .map_err(|e| log::warn!("S-57 {}: {e:?}", path.display()))
-                        .ok()?;
+                    let bytes = shared.s57_senc(path).map_err(|e| failed(e.to_string()))?;
+                    let header =
+                        read_header(&bytes).map_err(&failed)?;
+                    let edition = header.edition;
                     ChartInfo::from_header(header, path.clone())
+                        .map(|info| (info, edition))
+                        .ok_or_else(|| failed("no extent".into()))
                 })
                 .collect()
         };
+        let stem = |p: &Path| p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let mut unreadable = Vec::new();
+        let mut withdrawn: Vec<String> = Vec::new();
+        // A cell may be there twice — two states' packages share their
+        // boundary cells — and in different editions: the newest is used.
+        let mut newest = std::collections::HashMap::<String, (usize, (u16, u16))>::new();
         for info in s57_infos {
-            combined = Some(match combined {
-                Some(c) => c.union(&info.extent_mercator),
-                None => info.extent_mercator,
-            });
+            let info = match info {
+                Ok((info, edition)) => {
+                    // By file, which S-57 names after the cell; the name
+                    // inside may be missing.
+                    let cell = stem(&info.path);
+                    match newest.get(&cell) {
+                        Some(&(_, known)) if known >= edition => continue,
+                        Some(&(i, _)) => {
+                            newest.insert(cell, (i, edition));
+                            charts[i] = info;
+                            continue;
+                        }
+                        None => newest.insert(cell, (charts.len(), edition)),
+                    };
+                    info
+                }
+                Err((name, true)) => {
+                    withdrawn.push(name);
+                    continue;
+                }
+                Err((name, false)) => {
+                    unreadable.push(name);
+                    continue;
+                }
+            };
             charts.push(info);
         }
+        // Cancelled in one package is cancelled, whatever an older package
+        // beside it still holds.
+        charts.retain(|c| !withdrawn.contains(&stem(&c.path)));
+        combined = charts.iter().map(|c| c.extent_mercator).chain(combined).reduce(|a, b| a.union(&b));
 
         for entry in entries {
             let path = entry.path();
@@ -354,6 +405,7 @@ impl ChartCatalog {
                 Some(k) => k.to_string(),
                 None => {
                     log::warn!("No key for {}, skipping", chart_name);
+                    unreadable.push(chart_name);
                     continue;
                 }
             };
@@ -374,15 +426,17 @@ impl ChartCatalog {
                 Ok(b) => b,
                 Err(e) => {
                     log::warn!("Failed to decrypt {}: {}", chart_name, e);
+                    unreadable.push(chart_name);
                     continue;
                 }
             };
 
             // Parse header only (fast)
-            let header = match SencReader::parse_header_only(&senc_bytes) {
+            let header = match read_header(&senc_bytes) {
                 Ok(h) => h,
                 Err(e) => {
-                    log::warn!("Failed to parse header for {}: {:?}", chart_name, e);
+                    log::warn!("Failed to parse header for {}: {}", chart_name, e);
+                    unreadable.push(chart_name);
                     continue;
                 }
             };
@@ -391,6 +445,7 @@ impl ChartCatalog {
                 Some(i) => i,
                 None => {
                     log::warn!("Chart {} has no extent, skipping", chart_name);
+                    unreadable.push(chart_name);
                     continue;
                 }
             };
@@ -415,7 +470,10 @@ impl ChartCatalog {
         }
 
         if charts.is_empty() {
-            return Err(CatalogError::EmptyDirectory);
+            return Err(match unreadable.is_empty() {
+                true => CatalogError::EmptyDirectory,
+                false => CatalogError::NoneReadable(unreadable),
+            });
         }
 
         // Sort by scale (larger scale value = less detail = render first as background)
@@ -460,6 +518,8 @@ impl ChartCatalog {
         Ok(Self {
             charts,
             combined_extent,
+            unreadable,
+            withdrawn,
         })
     }
 
@@ -572,14 +632,27 @@ impl ChartCatalog {
             .copied()
             .filter(|c| (c.native_scale as f64) >= min_native && has_data(c))
             .collect();
-        if candidates.is_empty() {
-            // All intersecting charts are finer than the view warrants (zoomed
-            // out past the coarsest chart). Keep the coarsest with data so it
-            // still draws.
-            let mut coarsest_first = intersecting.clone();
-            coarsest_first.sort_by(|a, b| b.native_scale.cmp(&a.native_scale));
-            if let Some(coarsest) = coarsest_first.into_iter().find(|c| has_data(c)) {
-                candidates.push(coarsest);
+        // All the real charts here are finer than the view warrants, as when a
+        // folder of harbour charts alone is opened: draw the coarsest of them,
+        // or the screen is blank where there are charts. Not zoomed out so far
+        // that the world basemap draws its own land.
+        let is_world = |c: &&ChartInfo| crate::s57::basemap::is_basemap(&c.path);
+        if candidates.iter().all(is_world)
+            && (candidates.is_empty() || tile_scale_denom < crate::tiles::builder::NO_DATA_FINER_THAN)
+        {
+            let mut coarsest_first: Vec<&ChartInfo> =
+                intersecting.iter().copied().filter(|c| !is_world(c)).collect();
+            coarsest_first.sort_by_key(|c| std::cmp::Reverse(c.native_scale));
+            let mut kept: Option<u32> = None;
+            for chart in coarsest_first {
+                // Its neighbours of about the same scale with it.
+                if kept.is_some_and(|scale| chart.native_scale < scale / 2) {
+                    break;
+                }
+                if has_data(chart) {
+                    kept.get_or_insert(chart.native_scale);
+                    candidates.push(chart);
+                }
             }
         }
         if candidates.len() <= 1 {
@@ -729,6 +802,56 @@ fn subtract_rect(region: &mut Vec<TileBounds>, cut: &TileBounds, eps: f64) -> bo
 mod tests {
     use super::*;
 
+    /// Two states' packages both hold their boundary cells. The newer copy
+    /// is the one used, whichever folder it is in, and only that one.
+    #[test]
+    fn the_newest_of_two_copies_of_a_cell_is_used() {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/s57");
+        for (old, new) in [("MA", "RI"), ("RI", "MA")] {
+            let dir = tempfile::tempdir().unwrap();
+            for (state, files) in [(old, &["000"][..]), (new, &["000", "001", "002", "003"])] {
+                std::fs::create_dir_all(dir.path().join(state)).unwrap();
+                for n in files {
+                    let name = format!("US4MA1BD.{n}");
+                    std::fs::copy(from.join(&name), dir.path().join(state).join(&name)).unwrap();
+                }
+            }
+            let cache = tempfile::tempdir().unwrap();
+            let mut decryptor = CachedDecryptor::s57_only_in(cache.path().to_path_buf());
+            let catalog = ChartCatalog::from_directory(dir.path(), &KeyStore::new(), &mut decryptor).unwrap();
+            let used: Vec<_> = catalog.charts.iter().map(|c| c.path.clone()).collect();
+            assert_eq!(used, [dir.path().join(new).join("US4MA1BD.000")]);
+        }
+    }
+
+    /// A cell its producer has cancelled (S-57 Appendix B.1: an update to
+    /// edition 0) is not used, though a package from before that is there
+    /// as well.
+    #[test]
+    fn a_cancelled_cell_is_not_replaced_by_an_older_copy() {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/s57");
+        for (older, cancelled) in [("MA", "RI"), ("RI", "MA")] {
+            let dir = tempfile::tempdir().unwrap();
+            for state in [older, cancelled] {
+                std::fs::create_dir_all(dir.path().join(state)).unwrap();
+                std::fs::copy(from.join("US4MA1BD.000"), dir.path().join(state).join("US4MA1BD.000")).unwrap();
+            }
+            let mut update = std::fs::read(from.join("US4MA1BD.001")).unwrap();
+            let name = b"US4MA1BD.001\x1f";
+            let at = update.windows(name.len()).position(|w| w == name).unwrap() + name.len();
+            update[at..].iter_mut().take_while(|b| **b != 0x1f).for_each(|b| *b = b'0');
+            std::fs::write(dir.path().join(cancelled).join("US4MA1BD.001"), update).unwrap();
+            // Another cell, so that there is a catalogue to look at.
+            std::fs::copy(from.with_file_name("s57-harbour").join("US5BOSBE.000"), dir.path().join("US5BOSBE.000")).unwrap();
+            let cache = tempfile::tempdir().unwrap();
+            let mut decryptor = CachedDecryptor::s57_only_in(cache.path().to_path_buf());
+            let catalog = ChartCatalog::from_directory(dir.path(), &KeyStore::new(), &mut decryptor).unwrap();
+            let used: Vec<_> = catalog.charts.iter().map(|c| c.path.clone()).collect();
+            assert_eq!(used, [dir.path().join("US5BOSBE.000")]);
+            assert_eq!(catalog.withdrawn, ["US4MA1BD"]);
+        }
+    }
+
     /// A bounded search stops, says so, and still returns what it found —
     /// so pointing the folder picker at a home folder cannot stall the UI.
     #[test]
@@ -786,11 +909,22 @@ mod tests {
         assert_eq!(catalog.charts[0].native_scale, 22_000);
         assert_eq!(catalog.charts[0].extent_wgs84.max_lat, 56.0);
 
+        // A cell beside it that cannot be read is named, not just left out.
+        std::fs::write(cells.join("US5BAD.000"), b"not an S-57 cell").unwrap();
+        assert_eq!(scan(&index_file).unwrap().unreadable, ["US5BAD"]);
+        std::fs::remove_file(cells.join("US5BAD.000")).unwrap();
+
+        // Nor is one whose key is missing passed over in silence: a route
+        // must be able to say that it knows nothing of its dangers.
+        std::fs::write(cells.join("OC-45-NOKEY.oesu"), b"encrypted").unwrap();
+        assert_eq!(scan(&index_file).unwrap().unreadable, ["OC-45-NOKEY"]);
+        std::fs::remove_file(cells.join("OC-45-NOKEY.oesu")).unwrap();
+
         // The file changes (a new edition): the index no longer speaks for it.
         std::fs::write(&cell, b"a different, longer encrypted file").unwrap();
-        assert!(matches!(scan(&index_file), Err(CatalogError::EmptyDirectory)));
+        assert!(matches!(scan(&index_file), Err(CatalogError::NoneReadable(n)) if n == ["OC-45-TEST"]));
         // And with no index there is nothing to go on either.
-        assert!(matches!(scan(&dir.path().join("none.json")), Err(CatalogError::EmptyDirectory)));
+        assert!(matches!(scan(&dir.path().join("none.json")), Err(CatalogError::NoneReadable(_))));
     }
 
     #[test]
@@ -805,6 +939,26 @@ mod tests {
 
         assert_eq!(id1, id2, "Same path should have same ID");
         assert_ne!(id1, id3, "Different paths should have different IDs");
+    }
+
+    /// A folder of harbour charts and nothing coarser, seen from further out
+    /// than they are made for: they are all there is, so they are drawn —
+    /// both of the neighbours. Far out the world basemap has land of its own.
+    #[test]
+    fn harbour_charts_alone_are_drawn_when_zoomed_out() {
+        let tile = TileBounds::new(1_000_000.0, 1_100_000.0, 7_000_000.0, 7_100_000.0);
+        let mut catalog = ChartCatalog::new();
+        catalog.charts = vec![
+            chart_at("a", 12_000, TileBounds::new(1_010_000.0, 1_015_000.0, 7_010_000.0, 7_015_000.0)),
+            chart_at("b", 10_000, TileBounds::new(1_050_000.0, 1_055_000.0, 7_050_000.0, 7_055_000.0)),
+            chart_at("plan", 2_500, TileBounds::new(1_051_000.0, 1_052_000.0, 7_051_000.0, 7_052_000.0)),
+        ];
+        catalog.add_world_basemap();
+        let drawn = |scale: f64| -> Vec<u32> {
+            catalog.charts_for_tile_scaled(&tile, scale).iter().map(|c| c.native_scale).collect()
+        };
+        assert_eq!(drawn(1_000_000.0)[1..], [12_000, 10_000]);
+        assert_eq!(drawn(5_000_000.0).len(), 1, "the world alone");
     }
 
     fn chart_at(name: &str, scale: u32, extent: TileBounds) -> ChartInfo {

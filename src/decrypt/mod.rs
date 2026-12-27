@@ -7,17 +7,20 @@
 #[cfg(target_os = "android")]
 mod android_id;
 mod error;
-mod keys;
+pub(crate) mod keys;
 
 pub use error::{DecryptError, DecryptResult};
 pub use keys::{ChartKey, KeyStore};
 
 use log::{info, warn};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+#[cfg(target_os = "android")]
+use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
@@ -32,6 +35,14 @@ const CMD_READ_ESENC: u8 = 0;
 const CMD_EXIT: u8 = 2;
 const CMD_READ_OESU: u8 = 8;
 const RETURN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long it is waited for once it has failed to answer twice in a row.
+const HUNG_TIMEOUT: Duration = Duration::from_secs(3);
+/// Answers waited for in vain since the last one that came.
+static TIMEOUTS: AtomicUsize = AtomicUsize::new(0);
+/// How long a running helper may take to pick up a request, and how long one
+/// whose process has ended is given before it is called dead.
+const PICKUP_TIMEOUT: Duration = Duration::from_secs(5);
+const DEAD_GRACE: Duration = Duration::from_millis(500);
 const MAX_REQUESTS_BEFORE_RESTART: u32 = 25;
 
 /// High-level controller responsible for keeping `oexserverd` alive and decrypting charts.
@@ -54,13 +65,42 @@ const MAX_REQUESTS_BEFORE_RESTART: u32 = 25;
 /// )?;
 /// # Ok(()) }
 /// ```
+///
+/// Any number of these can exist (the chart display has one, a route being
+/// planned another); they share the one helper process, because the helper
+/// listens at a fixed address and two of them cut each other off.
 pub struct ChartDecryptor {
     binary: PathBuf,
     fpr_path: PathBuf,
-    process: Option<Child>,
+}
+
+/// The one running `oexserverd`, whoever asked for it.
+struct Helper {
+    binary: PathBuf,
+    fpr_path: PathBuf,
+    process: Child,
     /// Kills the helper if Manx goes without doing it ([`watch`]).
     watchdog: Option<Child>,
-    requests_since_restart: u32,
+    requests: u32,
+}
+
+/// Held for the length of a request: the helper answers one at a time.
+static HELPER: Mutex<Option<Helper>> = Mutex::new(None);
+/// How many [`ChartDecryptor`]s there are. The last to go stops the helper.
+static USERS: AtomicUsize = AtomicUsize::new(0);
+
+fn helper() -> MutexGuard<'static, Option<Helper>> {
+    // A panic elsewhere does not make the process it was using unusable.
+    HELPER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where the helper listens. Fixed in the helper; the tests have their own,
+/// so that they never touch a running Manx's.
+fn pipe_path() -> PathBuf {
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("manx_test_pipe_{}", std::process::id()));
+    #[allow(unreachable_code)]
+    PathBuf::from(PIPE_PATH)
 }
 
 impl ChartDecryptor {
@@ -85,16 +125,10 @@ impl ChartDecryptor {
         let requested_fpr = fpr_path.into();
         let fpr_path = ensure_fpr_path(&binary_path, requested_fpr)?;
 
-        Ok(Self {
-            binary: binary_path,
-            fpr_path,
-            process: None,
-            watchdog: None,
-            requests_since_restart: 0,
-        })
+        USERS.fetch_add(1, Ordering::SeqCst);
+        Ok(Self { binary: binary_path, fpr_path })
     }
 
-    /// Decrypts a single chart and returns the SENC TLV payload (starting with record type 1).
     /// The fingerprint file this decryptor resolved to.
     ///
     /// It identifies the machine to o-charts, so the chart shop sends its
@@ -103,12 +137,12 @@ impl ChartDecryptor {
         &self.fpr_path
     }
 
+    /// Decrypts a single chart and returns the SENC TLV payload (starting with record type 1).
     pub fn decrypt_chart<P: AsRef<Path>>(
         &mut self,
         chart_path: P,
         install_key: &str,
     ) -> DecryptResult<Vec<u8>> {
-        self.ensure_running()?;
         let chart_path = chart_path.as_ref();
 
         if !chart_path.exists() {
@@ -138,44 +172,87 @@ impl ChartDecryptor {
             ));
         }
 
-        self.requests_since_restart += 1;
-        if self.requests_since_restart >= MAX_REQUESTS_BEFORE_RESTART {
-            self.restart()?;
-        }
-
         Ok(senc)
     }
 
-    /// Forces a restart of the helper daemon. This is exposed because older versions of
-    /// `oexserverd` become unstable after ~25 decryptions in one session.
+    /// Forces a restart of the helper daemon.
     pub fn restart(&mut self) -> DecryptResult<()> {
-        self.stop();
-
-        if Path::new(PIPE_PATH).exists() {
-            let _ = fs::remove_file(PIPE_PATH);
+        let mut slot = helper();
+        if let Some(old) = slot.take() {
+            old.stop();
         }
-
-        self.process = None;
-        self.requests_since_restart = 0;
-        self.ensure_running()
+        *slot = Some(Helper::start(&self.binary, &self.fpr_path)?);
+        Ok(())
     }
 
-    fn ensure_running(&mut self) -> DecryptResult<()> {
-        if self.process.is_some() && daemon_ready() {
-            return Ok(());
+    /// One request to the helper, started first if it is not running. A
+    /// helper that fails to answer is stopped, so that the next request gets
+    /// a new one instead of waiting on a dead one.
+    fn request_raw(&self, chart_path: &Path, install_key: &str) -> DecryptResult<Vec<u8>> {
+        let cmd = if chart_path
+            .extension()
+            .map(|ext| ext.eq_ignore_ascii_case("oesu"))
+            .unwrap_or(false)
+        {
+            CMD_READ_OESU
+        } else {
+            CMD_READ_ESENC
+        };
+
+        let mut slot = helper();
+        // Older versions of `oexserverd` become unstable after ~25
+        // decryptions in one session: replaced before that.
+        let usable = slot.as_ref().is_some_and(|h| {
+            h.binary == self.binary
+                && h.fpr_path == self.fpr_path
+                && h.requests < MAX_REQUESTS_BEFORE_RESTART
+        });
+        let fresh = !usable || !daemon_ready();
+        if fresh {
+            if let Some(old) = slot.take() {
+                old.stop();
+            }
+            *slot = Some(Helper::start(&self.binary, &self.fpr_path)?);
         }
 
-        self.spawn_process()
+        let mut result = slot.as_mut().expect("started above").request(cmd, chart_path, install_key);
+        // It died since the last request (a crash, or killed for memory) and
+        // never took this one: a new helper can.
+        if !fresh && matches!(result, Err(DecryptError::HelperGone)) {
+            if let Some(old) = slot.take() {
+                old.stop();
+            }
+            *slot = Some(Helper::start(&self.binary, &self.fpr_path)?);
+            result = slot.as_mut().expect("started above").request(cmd, chart_path, install_key);
+        }
+        if result.is_err() {
+            if let Some(old) = slot.take() {
+                old.stop();
+            }
+        }
+        result
     }
+}
 
-    fn spawn_process(&mut self) -> DecryptResult<()> {
-        info!("Starting oexserverd from {}", self.binary.display());
+impl Drop for ChartDecryptor {
+    fn drop(&mut self) {
+        if USERS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if let Some(old) = helper().take() {
+                old.stop();
+            }
+        }
+    }
+}
 
-        if Path::new(PIPE_PATH).exists() {
-            let _ = fs::remove_file(PIPE_PATH);
+impl Helper {
+    fn start(binary: &Path, fpr_path: &Path) -> DecryptResult<Self> {
+        info!("Starting oexserverd from {}", binary.display());
+
+        if pipe_path().exists() {
+            let _ = fs::remove_file(pipe_path());
         }
 
-        let mut command = build_spawn_command(&self.binary, &self.fpr_path)?;
+        let mut command = build_spawn_command(binary, fpr_path)?;
 
         // Nothing of the helper's is piped back. Its output used to be,
         // and was never read; when Manx then went away without stopping it
@@ -198,25 +275,24 @@ impl ChartDecryptor {
         }
         // Drop stops the helper, but Drop does not run when Manx is killed,
         // crashes, or leaves through `process::exit`.
-        self.watchdog = watch(std::process::id(), child.id())
+        let watchdog = watch(std::process::id(), child.id())
             .map_err(|e| warn!("no watchdog for oexserverd: {e}"))
             .ok();
-        self.process = Some(child);
-        self.requests_since_restart = 0;
-        Ok(())
+        Ok(Self {
+            binary: binary.to_path_buf(),
+            fpr_path: fpr_path.to_path_buf(),
+            process: child,
+            watchdog,
+            requests: 0,
+        })
     }
 
-    fn request_raw(&mut self, chart_path: &Path, install_key: &str) -> DecryptResult<Vec<u8>> {
-        let cmd = if chart_path
-            .extension()
-            .map(|ext| ext.eq_ignore_ascii_case("oesu"))
-            .unwrap_or(false)
-        {
-            CMD_READ_OESU
-        } else {
-            CMD_READ_ESENC
-        };
+    fn ended(&mut self) -> bool {
+        !matches!(self.process.try_wait(), Ok(None))
+    }
 
+    fn request(&mut self, cmd: u8, chart_path: &Path, install_key: &str) -> DecryptResult<Vec<u8>> {
+        self.requests += 1;
         #[cfg(target_os = "android")]
         {
             let message = OexMessage::new(cmd, Path::new(""), chart_path, install_key)?;
@@ -224,35 +300,122 @@ impl ChartDecryptor {
         }
         #[allow(unreachable_code)]
         let return_pipe = create_return_pipe()?;
-        let message = OexMessage::new(cmd, &return_pipe, chart_path, install_key)?;
-        write_message(&message)?;
-        let data = read_return_pipe(&return_pipe)?;
+        let result = OexMessage::new(cmd, &return_pipe, chart_path, install_key)
+            .and_then(|message| self.write_message(&message))
+            .and_then(|()| self.read_return_pipe(&return_pipe));
         fs::remove_file(&return_pipe).ok();
-        Ok(data)
+        result
     }
-}
 
-impl ChartDecryptor {
+    /// Hand the helper a request, never waiting on one that is not there:
+    /// opening a FIFO for writing blocks for ever when nobody reads it, and
+    /// a helper that crashes leaves its FIFO behind.
+    fn write_message(&mut self, message: &OexMessage) -> DecryptResult<()> {
+        let start = Instant::now();
+        loop {
+            match open_for_writing(&pipe_path()).and_then(|mut pipe| pipe.write_all(&message.data)) {
+                Ok(()) => return Ok(()),
+                Err(e) if !not_listening(&e) => return Err(e.into()),
+                Err(_) => {}
+            }
+            let patience = if self.ended() { DEAD_GRACE } else { PICKUP_TIMEOUT };
+            if start.elapsed() >= patience {
+                return Err(DecryptError::HelperGone);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The helper's answer. Given up on when the helper dies before it
+    /// answers, or after [`RETURN_TIMEOUT`].
+    fn read_return_pipe(&mut self, path: &Path) -> DecryptResult<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        let reader_path = path.to_path_buf();
+        thread::spawn(move || {
+            let result = fs::read(&reader_path);
+            let _ = tx.send(result);
+        });
+
+        // A helper that hangs on every cell would cost half a minute for
+        // each of hundreds: after two in a row, a short wait has to do.
+        let patience = match TIMEOUTS.load(Ordering::Relaxed) {
+            0 | 1 => RETURN_TIMEOUT,
+            _ => HUNG_TIMEOUT,
+        };
+        let start = Instant::now();
+        let mut ended_at: Option<Instant> = None;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(res) => {
+                    let senc = res?;
+                    // The pipe also closes when the helper dies half-way
+                    // through; what it had sent must not pass for a chart.
+                    if !crate::cache::cached_decryptor::is_whole(&senc) {
+                        thread::sleep(Duration::from_millis(50));
+                        if self.ended()
+                            && matches!(open_for_writing(&pipe_path()), Err(e) if not_listening(&e))
+                        {
+                            return Err(DecryptError::Process("it ended part way through its answer".into()));
+                        }
+                    }
+                    TIMEOUTS.store(0, Ordering::Relaxed);
+                    return Ok(senc);
+                }
+                Err(_) if self.ended() => {
+                    ended_at.get_or_insert_with(Instant::now);
+                }
+                Err(_) => {}
+            }
+            let dead = ended_at.is_some_and(|t| t.elapsed() >= DEAD_GRACE)
+                && matches!(open_for_writing(&pipe_path()), Err(e) if not_listening(&e));
+            if dead || start.elapsed() >= patience {
+                // The reader is still waiting for someone to open the other
+                // end. Opening and closing it lets that thread finish.
+                let _ = open_for_writing(path);
+                return Err(if dead {
+                    DecryptError::Process("it ended before it answered".into())
+                } else {
+                    TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                    DecryptError::Timeout { operation: "oexserverd response" }
+                });
+            }
+        }
+    }
+
     /// Stop the helper and wait for it to be gone.
-    fn stop(&mut self) {
+    fn stop(mut self) {
         // The watchdog first, so it cannot outlive what it watches and
         // later kill a stranger that was given the helper's process number.
         if let Some(mut dog) = self.watchdog.take() {
             let _ = dog.kill();
             let _ = dog.wait();
         }
-        if let Some(mut child) = self.process.take() {
-            send_exit_command().ok();
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        send_exit_command();
+        let _ = self.process.kill();
+        let _ = self.process.wait();
     }
 }
 
-impl Drop for ChartDecryptor {
-    fn drop(&mut self) {
-        self.stop();
+/// Open a FIFO for writing without waiting for a reader.
+fn open_for_writing(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NONBLOCK: i32 = if cfg!(any(target_os = "macos", target_os = "ios")) { 0x4 } else { 0x800 };
+        options.custom_flags(O_NONBLOCK);
     }
+    options.open(path)
+}
+
+/// Whether an error from [`open_for_writing`] or the write after it means
+/// nobody is reading right now: no reader (ENXIO), the reader gone (EPIPE),
+/// the FIFO not there, or full.
+fn not_listening(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, NotFound, WouldBlock};
+    const ENXIO: i32 = 6;
+    e.raw_os_error() == Some(ENXIO) || matches!(e.kind(), BrokenPipe | NotFound | WouldBlock)
 }
 
 /// A watchdog for a helper process: when `parent` is gone, `child` is
@@ -542,36 +705,6 @@ fn copy_install_key(target: &mut [u8], install_key: &str) -> DecryptResult<()> {
     Ok(())
 }
 
-fn write_message(message: &OexMessage) -> DecryptResult<()> {
-    let mut pipe = OpenOptions::new().write(true).open(PIPE_PATH)?;
-    pipe.write_all(&message.data)?;
-    pipe.flush()?;
-    Ok(())
-}
-
-fn read_return_pipe(path: &Path) -> DecryptResult<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    let path = path.to_path_buf();
-    thread::spawn(move || {
-        let result = OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .and_then(|mut file| {
-                let mut buf = Vec::new();
-                file.read_to_end(&mut buf)?;
-                Ok(buf)
-            });
-        let _ = tx.send(result);
-    });
-
-    match rx.recv_timeout(RETURN_TIMEOUT) {
-        Ok(res) => res.map_err(DecryptError::from),
-        Err(_) => Err(DecryptError::Timeout {
-            operation: "oexserverd response",
-        }),
-    }
-}
-
 fn create_return_pipe() -> DecryptResult<PathBuf> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -621,7 +754,7 @@ fn daemon_ready() -> bool {
     #[cfg(target_os = "android")]
     return android_connect().is_ok();
     #[allow(unreachable_code)]
-    Path::new(PIPE_PATH).exists()
+    pipe_path().exists()
 }
 
 #[cfg(target_os = "android")]
@@ -649,26 +782,19 @@ fn android_request(message: &OexMessage) -> DecryptResult<Vec<u8>> {
     Ok(reply)
 }
 
-fn send_exit_command() -> DecryptResult<()> {
-    #[cfg(target_os = "android")]
-    {
-        let mut msg = [0u8; 1025];
-        msg[0] = CMD_EXIT;
-        if let Ok(mut stream) = android_connect() {
-            stream.write_all(&msg)?;
-        }
-        return Ok(());
-    }
-    #[allow(unreachable_code)]
-    if !Path::new(PIPE_PATH).exists() {
-        return Ok(());
-    }
-
+/// Ask the helper to end. If it is not listening there is nobody to ask.
+fn send_exit_command() {
     let mut msg = [0u8; 1025];
     msg[0] = CMD_EXIT;
-    let mut pipe = OpenOptions::new().write(true).open(PIPE_PATH)?;
-    pipe.write_all(&msg)?;
-    Ok(())
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(mut stream) = android_connect() {
+            let _ = stream.write_all(&msg);
+        }
+        return;
+    }
+    #[allow(unreachable_code)]
+    let _ = open_for_writing(&pipe_path()).and_then(|mut pipe| pipe.write_all(&msg));
 }
 
 fn check_server_status(buf: &[u8]) -> DecryptResult<()> {
@@ -884,6 +1010,105 @@ mod tests {
         parent.wait().unwrap();
     }
 
+
+    /// A stand-in for `oexserverd`: it listens on the tests' own FIFO and
+    /// answers each request with a small chart, `answers` times, then ends
+    /// as a crash would, its FIFO left behind.
+    #[cfg(unix)]
+    fn stand_in(dir: &Path, name: &str, answers: u32) -> ChartDecryptor {
+        use std::os::unix::fs::PermissionsExt;
+        // The cell-header record (type 1, 8 bytes) and one more to follow it.
+        fs::write(dir.join("reply"), [1, 0, 8, 0, 0, 0, 201, 0, 2, 0, 8, 0, 0, 0, 0, 0]).unwrap();
+        fs::write(dir.join("id.fpr"), b"x").unwrap();
+        fs::write(dir.join("cell.oesu"), b"x").unwrap();
+        let script = dir.join(name);
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nmkfifo '{pipe}'\nn=0\n\
+                 while [ $n -lt {answers} ]; do\n\
+                 to=$(head -c 1025 '{pipe}' | tail -c +2 | tr '\\0' '\\n' | head -n 1)\n\
+                 echo $$ >> '{dir}/{name}.served'\n\
+                 cat '{dir}/reply' > \"$to\"\nn=$((n+1))\ndone\n",
+                pipe = pipe_path().display(),
+                dir = dir.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        ChartDecryptor::with_binary(dir.join("id.fpr"), script).unwrap()
+    }
+
+    /// The helper is one per process, so its tests take turns.
+    #[cfg(unix)]
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// A helper that died leaves its FIFO behind, and opening that for
+    /// writing waits for ever. The next cell gets a new helper instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_dead_helper_is_replaced_not_waited_for() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = stand_in(dir.path(), "oex", 1);
+        let cell = dir.path().join("cell.oesu");
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(d.decrypt_chart(&cell, "key").unwrap().len(), 16);
+        }
+        drop(d);
+        assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
+        let served = fs::read_to_string(dir.path().join("oex.served")).unwrap();
+        let pids: std::collections::HashSet<&str> = served.lines().collect();
+        assert_eq!(pids.len(), 3, "a new helper for each");
+    }
+
+    /// A helper that dies while it is sending: the part that came is not a
+    /// chart, however well it reads up to there.
+    #[cfg(unix)]
+    #[test]
+    fn half_an_answer_from_a_helper_that_died_is_an_error() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = stand_in(dir.path(), "oex", 1);
+        // Cut inside the length of the third record.
+        let whole = fs::read(dir.path().join("reply")).unwrap();
+        fs::write(dir.path().join("reply"), [&whole[..], &[64, 0, 20, 0]].concat()).unwrap();
+        assert!(d.decrypt_chart(dir.path().join("cell.oesu"), "key").is_err());
+    }
+
+    /// A helper that starts and never answers is an error, soon, and leaves
+    /// nothing behind; not a chart display that never moves again.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_dies_without_answering_is_an_error() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = stand_in(dir.path(), "oex", 0);
+        let start = Instant::now();
+        assert!(d.decrypt_chart(dir.path().join("cell.oesu"), "key").is_err());
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+    }
+
+    /// The display and a route being planned each have a decryptor. One
+    /// finishing must not stop the helper the other is using.
+    #[cfg(unix)]
+    #[test]
+    fn decryptors_share_one_helper() {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let cell = dir.path().join("cell.oesu");
+        let mut display = stand_in(dir.path(), "oex", 9);
+        let mut planner =
+            ChartDecryptor::with_binary(dir.path().join("id.fpr"), dir.path().join("oex")).unwrap();
+        display.decrypt_chart(&cell, "key").unwrap();
+        planner.decrypt_chart(&cell, "key").unwrap();
+        drop(planner);
+        display.decrypt_chart(&cell, "key").unwrap();
+        let served = fs::read_to_string(dir.path().join("oex.served")).unwrap();
+        let pids: std::collections::HashSet<&str> = served.lines().collect();
+        assert_eq!((served.lines().count(), pids.len()), (3, 1), "one helper served all three");
+    }
 
     #[test]
     fn reads_the_android_fingerprint_line() {

@@ -170,7 +170,7 @@ fn unpack(
         }
         let mut bytes = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut bytes)?;
-        std::fs::write(&path, &bytes)?;
+        crate::paths::write_whole(&path, &bytes)?;
         if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("oesu") || e.eq_ignore_ascii_case("oernc"))
@@ -183,15 +183,18 @@ fn unpack(
     // that is not the ChartList, so the name only has to differ from that.
     let set_dir = staging.join(set_name);
     std::fs::create_dir_all(&set_dir)?;
-    std::fs::write(set_dir.join(format!("{set_name}.XML")), keys_xml)?;
+    crate::paths::write_whole(&set_dir.join(format!("{set_name}.XML")), keys_xml.as_ref())?;
     Ok(cells)
 }
 
 /// Move everything under `from` to the same place under `to`, replacing
 /// files already there and leaving the others alone.
 fn move_in(from: &Path, to: &Path) -> Result<(), InstallError> {
-    for entry in std::fs::read_dir(from)? {
-        let entry = entry?;
+    let mut entries = std::fs::read_dir(from)?.collect::<Result<Vec<_>, _>>()?;
+    // ChartList.XML names the edition installed. Last, so that a move that
+    // is interrupted leaves the old edition named and the update on offer.
+    entries.sort_by_key(|e| e.file_name().eq_ignore_ascii_case("ChartList.XML"));
+    for entry in entries {
         let dest = to.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             std::fs::create_dir_all(&dest)?;
