@@ -119,6 +119,11 @@ fn use_chart(chart: crate::senc::ChartData, info: &crate::senc::ChartInfo) {
         let _ = autoroute::plan(&[source], from, to, &autoroute::hazards::SafetyConfig::default());
     }
 
+    // By the S-101 rules too, where the IHO's files are at hand.
+    if crate::iho::available() {
+        let _ = crate::iho::draw(&chart, engine, None);
+    }
+
     let mut catalog = crate::senc::ChartCatalog::new();
     catalog.charts.push(info.clone());
     let held = Arc::new(Mutex::new(Some(CachedChart { chart: Arc::new(chart), senc_bytes: 1 })));
