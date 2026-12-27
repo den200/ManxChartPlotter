@@ -68,6 +68,10 @@ use types::{Chart, DownloadGrant, DownloadTarget, Edition};
 /// The client version the shop is told about. See [`protocol::client_version`].
 const COMPATIBLE_PLUGIN_VERSION: &str = "3.4.4";
 
+/// How long to wait before asking again for a download that stopped; longer
+/// each time.
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 2000 });
+
 /// How long any single shop call may take.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -89,6 +93,17 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl Error {
+    /// Whether a remembered sign-in is no longer good, rather than the shop
+    /// closed, this version too old or this machine unknown.
+    pub fn refuses_session(&self) -> bool {
+        match self {
+            Error::Shop(e) => !matches!(e.code.as_str(), "" | "xml" | "2" | "5" | "10") && !e.code.starts_with('8'),
+            Error::Transport(_) => false,
+        }
+    }
+}
 
 impl From<ShopError> for Error {
     fn from(e: ShopError) -> Self {
@@ -384,6 +399,7 @@ impl ShopClient {
                         last_error.unwrap_or_else(|| "the download stopped short".into()),
                     ));
                 }
+                std::thread::sleep(PAUSE * stalls as u32);
             }
         }
         let mut hasher = Sha256::new();
@@ -414,6 +430,20 @@ mod tests {
             key: "k".into(),
             system_name: Some("saloon-mac".into()),
         }
+    }
+
+    /// Only an answer about the sign-in itself ends it: not the shop being
+    /// closed or away, an old version, or a machine it does not know.
+    #[test]
+    fn a_shop_that_is_closed_does_not_sign_anyone_out() {
+        let said = |code: &str| Error::from(ShopError { code: code.into(), message: String::new() }).refuses_session();
+        for code in ["2", "5", "10", "8h", "8l", "xml", ""] {
+            assert!(!said(code), "{code:?}");
+        }
+        for code in ["3e", "3g", "4", "6"] {
+            assert!(said(code), "{code:?}");
+        }
+        assert!(!Error::Transport("timeout".into()).refuses_session());
     }
 
     /// Up to date means nothing is asked of the shop at all — no request,

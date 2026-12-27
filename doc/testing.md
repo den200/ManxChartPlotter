@@ -13,9 +13,11 @@ this have failed if the code were wrong?*
 |---|---|---|---|
 | unit tests | logic, function by function, against spec values | `cargo test` | everywhere, CI |
 | property tests | invariants over random inputs (round-trips, conservation, never-panic) | part of `cargo test` | everywhere, CI |
+| second opinion | range, bearing, closest approach, off-track and arrival times against plain sums that share nothing with Manx | part of `cargo test` (`src/second_opinion.rs`) | everywhere, CI |
 | interface bench | every window on a tablet, a 7-inch panel and a phone both ways up: nothing cut off, and what a tap does | part of `cargo test` (`src/render/ui_bench.rs`) | everywhere, CI |
 | OpenCPN oracles | S-52 symbology and S-57 reading, feature by feature | `tools/conformance.sh` | locally |
 | golden images | what actually reaches the screen | `tools/golden.sh` | locally |
+| route check | planned routes against the charts as GDAL reads them: depth, bridges, land, closed areas | `tools/route_opinion.py` | locally, when the route planner changes |
 | stress | the suite passes in any time zone, thread count and HOME | `tools/test-stress.sh` | locally |
 
 ### Unit tests

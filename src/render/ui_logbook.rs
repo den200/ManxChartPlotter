@@ -259,7 +259,7 @@ fn detail(
     actions: &mut Vec<UiAction>,
 ) {
     let s = &d.row.summary;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         if ui.button("‹ All days").clicked() {
             view.selected = None;
             view.delete_armed = false;
@@ -318,7 +318,9 @@ fn detail(
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(local(n.t).format("%H:%M").to_string()).monospace().weak());
             ui.label(&n.text);
-            if ui.button("×").on_hover_text("Delete this note").clicked() {
+            let ask = crate::render::ui::AskTwice::new(("log-note", n.t));
+            let delete = if ask.armed(ui.ctx()) { "Tap again to delete" } else { "×" };
+            if ui.button(delete).on_hover_text("Delete this note").clicked() && ask.tapped(ui.ctx()) {
                 actions.push(UiAction::LogNoteDelete(n.clone()));
             }
         });

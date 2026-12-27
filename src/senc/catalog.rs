@@ -250,6 +250,8 @@ pub struct ChartCatalog {
     /// Cells their producer has cancelled. Not to be used, and no gap in
     /// the charts: what took their place is a cell of its own.
     pub withdrawn: Vec<String>,
+    /// Charts that lack an update, with its number.
+    pub incomplete: Vec<String>,
 }
 
 impl ChartCatalog {
@@ -260,6 +262,7 @@ impl ChartCatalog {
             combined_extent: TileBounds::default(),
             unreadable: Vec::new(),
             withdrawn: Vec::new(),
+            incomplete: Vec::new(),
         }
     }
 
@@ -306,16 +309,9 @@ impl ChartCatalog {
         let mut charts = Vec::new();
         let mut combined = None::<TileBounds>;
 
-        // Find all .oesu files in directory
-        let entries: Vec<_> = std::fs::read_dir(dir)?
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.path()
-                    .extension()
-                    .map(|ext| ext.eq_ignore_ascii_case("oesu"))
-                    .unwrap_or(false)
-            })
-            .collect();
+        // The folder must be there and readable, even if it holds no cells.
+        std::fs::read_dir(dir)?;
+        let entries = crate::shop::installed::cells_in(dir);
 
         // Unencrypted S-57 cells, wherever they sit below the folder: NOAA
         // and most hydrographic offices ship `ENC_ROOT/<cell>/<cell>.000`.
@@ -388,11 +384,17 @@ impl ChartCatalog {
         // Cancelled in one package is cancelled, whatever an older package
         // beside it still holds.
         charts.retain(|c| !withdrawn.contains(&stem(&c.path)));
+        let incomplete = charts
+            .iter()
+            .filter_map(|c| {
+                let (from, to) = crate::s57::cell::missing_updates(&c.path)?;
+                let which = if from == to { format!("update {from}") } else { format!("updates {from}–{to}") };
+                Some(format!("{} ({which})", stem(&c.path)))
+            })
+            .collect();
         combined = charts.iter().map(|c| c.extent_mercator).chain(combined).reduce(|a, b| a.union(&b));
 
-        for entry in entries {
-            let path = entry.path();
-
+        for path in entries {
             // Get chart name for key lookup
             let chart_name = path
                 .file_stem()
@@ -520,6 +522,7 @@ impl ChartCatalog {
             combined_extent,
             unreadable,
             withdrawn,
+            incomplete,
         })
     }
 
@@ -821,6 +824,25 @@ mod tests {
             let catalog = ChartCatalog::from_directory(dir.path(), &KeyStore::new(), &mut decryptor).unwrap();
             let used: Vec<_> = catalog.charts.iter().map(|c| c.path.clone()).collect();
             assert_eq!(used, [dir.path().join(new).join("US4MA1BD.000")]);
+        }
+    }
+
+    /// A chart that lacks an update is used, and named as such, also at the
+    /// next start, when it comes from the cache.
+    #[test]
+    fn a_chart_that_lacks_an_update_is_named() {
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/s57");
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["000", "001", "003"] {
+            let name = format!("US4MA1BD.{n}");
+            std::fs::copy(from.join(&name), dir.path().join(&name)).unwrap();
+        }
+        let cache = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            let mut decryptor = CachedDecryptor::s57_only_in(cache.path().to_path_buf());
+            let catalog = ChartCatalog::from_directory(dir.path(), &KeyStore::new(), &mut decryptor).unwrap();
+            assert_eq!(catalog.charts.len(), 1);
+            assert_eq!(catalog.incomplete, ["US4MA1BD (update 2)"]);
         }
     }
 

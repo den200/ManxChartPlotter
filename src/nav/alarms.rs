@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::geo::LatLon;
+use crate::signalk::units::DepthUnit;
 
 /// What an alarm is about. Collision alarms are one per target, so a second
 /// ship closing in rings even after the first was silenced.
@@ -43,6 +44,9 @@ pub struct Alarm {
     pub since: Instant,
     /// Silenced: no more sound, still shown.
     pub acknowledged: bool,
+    /// The worst it has been since it was raised. Worse than that, and it
+    /// rings again: what was silenced was a smaller danger.
+    pub grade: u8,
 }
 
 /// How often a ringing alarm sounds again.
@@ -60,12 +64,21 @@ impl Alarms {
     /// silenced state — a depth that keeps changing must not ring anew with
     /// every reading.
     pub fn set(&mut self, key: AlarmKey, message: Option<String>, now: Instant) {
+        self.set_graded(key, message, 0, now);
+    }
+
+    fn set_graded(&mut self, key: AlarmKey, message: Option<String>, grade: u8, now: Instant) {
         match message {
             Some(message) => {
-                self.active
+                let alarm = self
+                    .active
                     .entry(key)
-                    .and_modify(|a| a.message.clone_from(&message))
-                    .or_insert(Alarm { message, since: now, acknowledged: false });
+                    .or_insert(Alarm { message: String::new(), since: now, acknowledged: false, grade });
+                alarm.message = message;
+                if grade > alarm.grade {
+                    alarm.grade = grade;
+                    alarm.acknowledged = false;
+                }
             }
             None => {
                 self.active.remove(&key);
@@ -77,41 +90,41 @@ impl Alarms {
     /// alarm already raised is cleared only once the reading is well clear
     /// of the limit, not the moment it is back on the right side. `held` is
     /// what to say while it is on the right side but not yet clear, and
-    /// `None` once it is.
+    /// `None` once it is. `grade`: how bad it is now.
     ///
     /// Without that, a sounder reading 2.4 / 2.6 m in a swell against a
     /// 2.5 m limit, or a boat swinging on the edge of her anchor circle,
     /// clears and re-raises the alarm with every swing — and each time it
     /// comes back un-silenced and rings again.
-    pub fn set_held(&mut self, key: AlarmKey, message: Option<String>, held: Option<String>, now: Instant) {
+    pub fn set_held(&mut self, key: AlarmKey, message: Option<String>, held: Option<String>, grade: u8, now: Instant) {
         let raised = self.active.contains_key(&key);
-        self.set(key, message.or(held.filter(|_| raised)), now);
+        self.set_graded(key, message.or(held.filter(|_| raised)), grade, now);
     }
 
     /// The collision alarms, all at once: every target in `dangerous` is
-    /// raised (id, message). A target in `held` is just outside the limits:
+    /// raised (id, message, grade). A target in `held` is just outside the limits:
     /// it raises nothing, but keeps an alarm already raised — as
     /// [`set_held`](Self::set_held), a closest approach wandering about its
     /// limit must not ring again at every pass. Every other collision alarm
     /// clears.
     pub fn set_collisions(
         &mut self,
-        dangerous: Vec<(String, String)>,
-        held: Vec<(String, String)>,
+        dangerous: Vec<(String, String, u8)>,
+        held: Vec<(String, String, u8)>,
         now: Instant,
     ) {
         let kept: Vec<_> = held
             .into_iter()
-            .filter(|(id, _)| self.active.contains_key(&AlarmKey::Collision(id.clone())))
+            .filter(|(id, ..)| self.active.contains_key(&AlarmKey::Collision(id.clone())))
             .chain(dangerous)
             .collect();
-        let ids: std::collections::HashSet<&str> = kept.iter().map(|(id, _)| id.as_str()).collect();
+        let ids: std::collections::HashSet<&str> = kept.iter().map(|(id, ..)| id.as_str()).collect();
         self.active.retain(|k, _| match k {
             AlarmKey::Collision(id) => ids.contains(id.as_str()),
             _ => true,
         });
-        for (id, message) in kept {
-            self.set(AlarmKey::Collision(id), Some(message), now);
+        for (id, message, grade) in kept {
+            self.set_graded(AlarmKey::Collision(id), Some(message), grade, now);
         }
     }
 
@@ -175,6 +188,20 @@ pub fn anchor_check(anchor: LatLon, radius_m: f64, fix: Option<(LatLon, bool)>) 
     }
 }
 
+/// How far the anchor watch has gone wrong: 1 with no position to watch, 2
+/// outside the circle, and one more for every half circle beyond it.
+pub fn anchor_grade(anchor: LatLon, radius_m: f64, fix: Option<(LatLon, bool)>) -> u8 {
+    let Some(at) = live(fix) else { return 1 };
+    let out = crate::geo::distance_m(anchor, at) - radius_m;
+    if out <= 0.0 { 0 } else { 2u8.saturating_add((out / (radius_m / 2.0).max(1.0)) as u8) }
+}
+
+/// How far below its limit a distance or a depth is: one more each time it
+/// halves.
+pub fn halvings(value: f64, limit: f64) -> u8 {
+    if value <= 0.0 { 8 } else { (limit / value).log2().clamp(0.0, 8.0) as u8 }
+}
+
 /// Inside the anchor circle, but not by enough to clear an alarm already
 /// raised: within 5 m of it (a fifth of the radius on a short scope). See
 /// [`Alarms::set_held`].
@@ -189,10 +216,10 @@ pub fn anchor_held(anchor: LatLon, radius_m: f64, fix: Option<(LatLon, bool)>) -
 /// raised: within 0.3 m of it, or a tenth of the limit if that is more.
 /// No depth at all holds nothing: a sounder switched off is not shallow
 /// water.
-pub fn depth_held(depth_m: Option<f64>, limit_m: f64) -> Option<String> {
+pub fn depth_held(depth_m: Option<f64>, limit_m: f64, unit: DepthUnit) -> Option<String> {
     let d = depth_m?;
     (d < limit_m + (limit_m * 0.1).max(0.3))
-        .then(|| format!("{d:.1} m under the boat — barely above the {limit_m:.1} m alarm"))
+        .then(|| format!("{} — barely above the {} alarm", unit.text(d), unit.text(limit_m)))
 }
 
 /// Range (metres) and true bearing (radians) from the boat back to a man
@@ -219,12 +246,20 @@ pub fn old_fix(age: Duration) -> String {
     format!(" — NO LIVE FIX: that is where the boat was {ago} before")
 }
 
+/// What the sounder says.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Depth {
+    pub metres: f64,
+    /// Under the keel; else under the sounder, and the keel may be deeper.
+    pub below_keel: bool,
+}
+
 /// Depth under the boat below the limit. `None` depth (nothing heard, or
 /// stale) raises nothing: a sounder that is switched off is not shallow
 /// water, and the chart's own safety contour still shows.
-pub fn depth_check(depth_m: Option<f64>, limit_m: f64) -> Option<String> {
+pub fn depth_check(depth_m: Option<f64>, limit_m: f64, unit: DepthUnit) -> Option<String> {
     let d = depth_m?;
-    (d < limit_m).then(|| format!("{d:.1} m under the boat — below the {limit_m:.1} m alarm"))
+    (d < limit_m).then(|| format!("{} — below the {} alarm", unit.text(d), unit.text(limit_m)))
 }
 
 #[cfg(test)]
@@ -235,7 +270,7 @@ mod tests {
     #[test]
     fn a_collision_alarm_outlives_the_position() {
         let mut alarms = Alarms::default();
-        alarms.set_collisions(vec![("a".into(), "NORDLYS — 0.10 NM in 4 min".into())], vec![], Instant::now());
+        alarms.set_collisions(vec![("a".into(), "NORDLYS — 0.10 NM in 4 min".into(), 0)], vec![], Instant::now());
         alarms.keep_collisions("own position lost");
         alarms.keep_collisions("own position lost");
         let (_, alarm) = alarms.iter().next().unwrap();
@@ -253,8 +288,9 @@ mod tests {
         let feed = |alarms: &mut Alarms, depth: f64| {
             alarms.set_held(
                 AlarmKey::Depth,
-                depth_check(Some(depth), 2.5),
-                depth_held(Some(depth), 2.5),
+                depth_check(Some(depth), 2.5, DepthUnit::Metres),
+                depth_held(Some(depth), 2.5, DepthUnit::Metres),
+                0,
                 now,
             );
         };
@@ -273,15 +309,57 @@ mod tests {
         assert!(alarms.ringing());
     }
 
+    /// A boat that swung out when the GPS was gone, or that goes on dragging,
+    /// is a worse danger than the one silenced: it rings again. Back at the
+    /// same distance it does not.
+    #[test]
+    fn a_danger_that_grows_rings_again() {
+        let now = Instant::now();
+        let anchor = LatLon::new(56.0, 11.0);
+        let north = |m: f64| Some((LatLon::new(56.0 + m / 1852.0 / 60.0, 11.0), true));
+        let mut alarms = Alarms::default();
+        let mut rings = |fix, silence: bool| {
+            let (r, grade) = (40.0, anchor_grade(anchor, 40.0, fix));
+            alarms.set_held(AlarmKey::Anchor, anchor_check(anchor, r, fix), anchor_held(anchor, r, fix), grade, now);
+            let rings = alarms.ringing();
+            if silence {
+                alarms.acknowledge();
+            }
+            rings
+        };
+        assert!(rings(None, true));
+        assert!(!rings(None, false));
+        assert!(rings(north(45.0), true), "outside is worse than not known");
+        assert!(!rings(north(50.0), false));
+        assert!(!rings(None, false), "already known to be outside");
+        assert!(rings(north(65.0), true), "half a circle further out");
+        assert!(!rings(north(45.0), false));
+        assert!(!rings(north(65.0), false));
+
+        let mut alarms = Alarms::default();
+        for (depth, rings) in [(1.9, true), (1.1, false), (0.9, true), (1.1, false), (0.9, false), (0.4, true), (-0.1, true)] {
+            alarms.set_held(AlarmKey::Depth, depth_check(Some(depth), 2.0, DepthUnit::Metres), None, halvings(depth, 2.0), now);
+            assert_eq!(alarms.ringing(), rings, "{depth} m");
+            alarms.acknowledge();
+        }
+
+        let mut alarms = Alarms::default();
+        for (cpa, rings) in [(900.0, true), (500.0, false), (400.0, true), (500.0, false)] {
+            alarms.set_collisions(vec![("ferry".into(), "m".into(), halvings(cpa, 926.0))], vec![], now);
+            assert_eq!(alarms.ringing(), rings, "{cpa} m");
+            alarms.acknowledge();
+        }
+    }
+
     /// Never raised, never held: a reading just above the limit raises
     /// nothing.
     #[test]
     fn the_margin_only_holds_an_alarm_already_raised() {
         let mut alarms = Alarms::default();
-        alarms.set_held(AlarmKey::Depth, depth_check(Some(2.6), 2.5), depth_held(Some(2.6), 2.5), Instant::now());
+        alarms.set_held(AlarmKey::Depth, depth_check(Some(2.6), 2.5, DepthUnit::Metres), depth_held(Some(2.6), 2.5, DepthUnit::Metres), 0, Instant::now());
         assert!(alarms.is_empty());
         // No depth at all holds nothing.
-        assert_eq!(depth_held(None, 2.5), None);
+        assert_eq!(depth_held(None, 2.5, DepthUnit::Metres), None);
     }
 
     /// A 40 m circle clears at 35 m; a 10 m circle at 8 m (a fifth of it).
@@ -303,7 +381,7 @@ mod tests {
         let now = Instant::now();
         let mut alarms = Alarms::default();
         let feed = |alarms: &mut Alarms, fix| {
-            alarms.set_held(AlarmKey::Anchor, anchor_check(anchor, 40.0, fix), anchor_held(anchor, 40.0, fix), now);
+            alarms.set_held(AlarmKey::Anchor, anchor_check(anchor, 40.0, fix), anchor_held(anchor, 40.0, fix), 0, now);
         };
         feed(&mut alarms, None);
         feed(&mut alarms, Some((north(37.0), true)));
@@ -363,10 +441,10 @@ mod tests {
     fn a_second_ship_rings_after_the_first_was_silenced() {
         let now = t0();
         let mut a = Alarms::default();
-        a.set_collisions(vec![("ferry".into(), "0.1 nm in 4 min".into())], vec![], now);
+        a.set_collisions(vec![("ferry".into(), "0.1 nm in 4 min".into(), 0)], vec![], now);
         a.acknowledge();
         a.set_collisions(
-            vec![("ferry".into(), "0.1 nm in 3 min".into()), ("tanker".into(), "0.2 nm".into())], vec![],
+            vec![("ferry".into(), "0.1 nm in 3 min".into(), 0), ("tanker".into(), "0.2 nm".into(), 0)], vec![],
             now,
         );
         assert!(a.ringing());
@@ -380,13 +458,13 @@ mod tests {
         assert_eq!(silenced(&a, "ferry"), Some(true));
         assert_eq!(silenced(&a, "tanker"), Some(false));
         // The ferry passes: its alarm clears, the tanker's stays.
-        a.set_collisions(vec![("tanker".into(), "0.2 nm".into())], vec![], now);
+        a.set_collisions(vec![("tanker".into(), "0.2 nm".into(), 0)], vec![], now);
         let keys: Vec<_> = a.iter().map(|(k, _)| k.clone()).collect();
         assert_eq!(keys, vec![AlarmKey::Collision("tanker".into())]);
         // A ferry that turns back towards us is a new danger, and rings.
         a.acknowledge();
         a.set_collisions(
-            vec![("tanker".into(), "0.2 nm".into()), ("ferry".into(), "0.1 nm".into())], vec![],
+            vec![("tanker".into(), "0.2 nm".into(), 0), ("ferry".into(), "0.1 nm".into(), 0)], vec![],
             now,
         );
         assert_eq!(silenced(&a, "ferry"), Some(false));
@@ -399,7 +477,7 @@ mod tests {
     fn a_cpa_hovering_at_its_limit_does_not_ring_again() {
         let now = t0();
         let mut a = Alarms::default();
-        let ferry = || vec![("ferry".to_string(), "0.5 NM".to_string())];
+        let ferry = || vec![("ferry".to_string(), "0.5 NM".to_string(), 0)];
         a.set_collisions(vec![], ferry(), now);
         assert!(a.is_empty());
         a.set_collisions(ferry(), vec![], now);
@@ -417,7 +495,7 @@ mod tests {
         let now = t0();
         let mut a = Alarms::default();
         a.set(AlarmKey::Anchor, Some("dragging".into()), now);
-        a.set_collisions(vec![("x".into(), "m".into())], vec![], now);
+        a.set_collisions(vec![("x".into(), "m".into(), 0)], vec![], now);
         a.set_collisions(Vec::new(), vec![], now);
         let keys: Vec<_> = a.iter().map(|(k, _)| k.clone()).collect();
         assert_eq!(keys, vec![AlarmKey::Anchor]);
@@ -453,11 +531,11 @@ mod tests {
 
     #[test]
     fn depth_rings_below_the_limit_only_when_there_is_a_depth() {
-        assert!(depth_check(Some(1.8), 2.5).is_some());
-        assert!(depth_check(Some(2.4), 2.5).is_some());
-        assert!(depth_check(Some(2.5), 2.5).is_none(), "at the limit is not below it");
-        assert!(depth_check(Some(3.0), 2.5).is_none());
-        assert!(depth_check(None, 2.5).is_none());
+        assert!(depth_check(Some(1.8), 2.5, DepthUnit::Metres).is_some());
+        assert!(depth_check(Some(2.4), 2.5, DepthUnit::Metres).is_some());
+        assert!(depth_check(Some(2.5), 2.5, DepthUnit::Metres).is_none(), "at the limit is not below it");
+        assert!(depth_check(Some(3.0), 2.5, DepthUnit::Metres).is_none());
+        assert!(depth_check(None, 2.5, DepthUnit::Metres).is_none());
     }
 
     /// The banner names each alarm, so each needs a name of its own — and a
@@ -527,8 +605,8 @@ mod tests {
 
         #[test]
         fn depth_rings_only_below_the_limit(depth in 0.0..50.0_f64, limit in 0.0..50.0_f64) {
-            prop_assert_eq!(depth_check(Some(depth), limit).is_some(), depth < limit);
-            prop_assert!(depth_check(None, limit).is_none());
+            prop_assert_eq!(depth_check(Some(depth), limit, DepthUnit::Metres).is_some(), depth < limit);
+            prop_assert!(depth_check(None, limit, DepthUnit::Metres).is_none());
         }
 
         /// Whatever has been raised and cleared, silencing stops the sound and
@@ -560,5 +638,13 @@ mod tests {
             prop_assert!(!a.due(now + REPEAT));
             prop_assert_eq!(a.is_empty(), expected.is_empty());
         }
+    }
+
+    /// Five feet of water with the alarm at ten: 1.524 and 3.048 m.
+    #[test]
+    fn a_depth_alarm_speaks_the_crews_unit() {
+        let said = |unit| depth_check(Some(1.524), 3.048, unit).unwrap();
+        assert_eq!(said(DepthUnit::Feet), "5.0 ft — below the 10.0 ft alarm");
+        assert_eq!(said(DepthUnit::Metres), "1.5 m — below the 3.0 m alarm");
     }
 }

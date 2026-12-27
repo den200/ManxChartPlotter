@@ -120,8 +120,8 @@ pub fn draw_overlay(ctx: &Context, chart: &crate::render::chart_view::ChartView,
         // PLRTE is (Night's table has it at 66,19,11).
         let colour = crate::render::theme::current().dim(if route.is_active { APLRT } else { PLRTE });
         let at: Vec<egui::Pos2> = route.points.iter().map(|p| chart.at(p.at)).collect();
-        for (i, w) in at.windows(2).enumerate() {
-            let (a, b) = (w[0], w[1]);
+        for i in 0..at.len().saturating_sub(1) {
+            let Some([a, b]) = chart.leg(route.points[i].at, route.points[i + 1].at) else { continue };
             if !leg_may_show(screen, a, b) {
                 continue;
             }
@@ -276,50 +276,45 @@ fn waypoint_editor(
             }
         });
     }
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("tap the chart to add a waypoint")
-                .small()
-                // APLRT itself is too pale to read as text on a white panel.
-                .color(crate::render::theme::current().amber),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            // Two taps, the second on a different word: a planned passage is
-            // an evening's work, and "Delete route" sits right beside
-            // "Reverse". The pending question lives in egui's memory, so it
-            // goes away with the editor.
-            let confirm_id = egui::Id::new(("confirm-delete-route", row.id));
-            let asking = ui.data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false);
-            if asking {
-                if ui.button("Keep").clicked() {
-                    ui.data_mut(|d| d.remove::<bool>(confirm_id));
-                }
-                if ui
-                    .button(RichText::new("Delete it").color(crate::render::theme::current().red))
-                    .clicked()
-                {
-                    ui.data_mut(|d| d.remove::<bool>(confirm_id));
-                    actions.push(UiAction::RouteDelete { route_id: row.id });
-                }
-                ui.label(RichText::new("Delete this route?").small());
-            } else if ui
-                .button("Delete route")
-                .on_hover_text("Remove this route. Its waypoints stay in the store.")
-                .clicked()
-            {
-                ui.data_mut(|d| d.insert_temp(confirm_id, true));
-            }
+    ui.label(
+        RichText::new("tap the chart to add a waypoint")
+            .small()
+            // APLRT itself is too pale to read as text on a white panel.
+            .color(crate::render::theme::current().amber),
+    );
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(row.waypoints.len() > 1, egui::Button::new("Reverse"))
+            .on_hover_text("Sail it the other way round")
+            .clicked()
+        {
+            actions.push(UiAction::RouteReverse { route_id: row.id });
+        }
+        // Two taps, the second on a different word: a planned passage is an
+        // evening's work, and "Delete route" sits right beside "Reverse".
+        // The pending question lives in egui's memory, so it goes away with
+        // the editor.
+        let confirm_id = egui::Id::new(("confirm-delete-route", row.id));
+        let asking = ui.data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false);
+        if asking {
+            ui.label(RichText::new("Delete this route?").small());
             if ui
-                .add_enabled(
-                    row.waypoints.len() > 1,
-                    egui::Button::new("Reverse"),
-                )
-                .on_hover_text("Sail it the other way round")
+                .button(RichText::new("Delete it").color(crate::render::theme::current().red))
                 .clicked()
             {
-                actions.push(UiAction::RouteReverse { route_id: row.id });
+                ui.data_mut(|d| d.remove::<bool>(confirm_id));
+                actions.push(UiAction::RouteDelete { route_id: row.id });
             }
-        });
+            if ui.button("Keep").clicked() {
+                ui.data_mut(|d| d.remove::<bool>(confirm_id));
+            }
+        } else if ui
+            .button("Delete route")
+            .on_hover_text("Remove this route. Its waypoints stay in the store.")
+            .clicked()
+        {
+            ui.data_mut(|d| d.insert_temp(confirm_id, true));
+        }
     });
     if row.waypoints.is_empty() {
         ui.label(
@@ -331,7 +326,7 @@ fn waypoint_editor(
     }
     let last = row.waypoints.len() - 1;
     for (i, wp) in row.waypoints.iter().enumerate() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(format!("{:>2}.", i + 1)).small().weak());
             if let Some(name) = name_field(ui, ("wp-name", wp.id), &wp.name, 110.0) {
                 actions.push(UiAction::RouteWaypointRename {
@@ -355,43 +350,41 @@ fn waypoint_editor(
             }
             // Words, not arrows: egui's default font has no ↑ ↓ ✕ and draws
             // them as empty boxes. The same trap as "→" in a route name.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Del")
-                    .on_hover_text("Remove this waypoint from the route")
-                    .clicked()
-                {
-                    actions.push(UiAction::RouteWaypointDelete {
-                        route_id: row.id,
-                        index: i,
-                        waypoint: wp.id,
-                    });
-                }
-                if ui
-                    .add_enabled(i < last, egui::Button::new("Dn"))
-                    .on_hover_text("Later in the route")
-                    .clicked()
-                {
-                    actions.push(UiAction::RouteWaypointMove {
-                        route_id: row.id,
-                        index: i,
-                        waypoint: wp.id,
-                        delta: 1,
-                    });
-                }
-                if ui
-                    .add_enabled(i > 0, egui::Button::new("Up"))
-                    .on_hover_text("Earlier in the route")
-                    .clicked()
-                {
-                    actions.push(UiAction::RouteWaypointMove {
-                        route_id: row.id,
-                        index: i,
-                        waypoint: wp.id,
-                        delta: -1,
-                    });
-                }
-            });
+            if ui
+                .add_enabled(i > 0, egui::Button::new("Up"))
+                .on_hover_text("Earlier in the route")
+                .clicked()
+            {
+                actions.push(UiAction::RouteWaypointMove {
+                    route_id: row.id,
+                    index: i,
+                    waypoint: wp.id,
+                    delta: -1,
+                });
+            }
+            if ui
+                .add_enabled(i < last, egui::Button::new("Dn"))
+                .on_hover_text("Later in the route")
+                .clicked()
+            {
+                actions.push(UiAction::RouteWaypointMove {
+                    route_id: row.id,
+                    index: i,
+                    waypoint: wp.id,
+                    delta: 1,
+                });
+            }
+            if ui
+                .button("Del")
+                .on_hover_text("Remove this waypoint from the route")
+                .clicked()
+            {
+                actions.push(UiAction::RouteWaypointDelete {
+                    route_id: row.id,
+                    index: i,
+                    waypoint: wp.id,
+                });
+            }
         });
     }
 }
@@ -425,9 +418,9 @@ pub fn window(
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(!view.net_busy, egui::Button::new("Fetch from Signal K"))
+                        .add_enabled(!view.net_busy, egui::Button::new("Get from boat"))
                         .on_hover_text(
-                            "Read the routes the Signal K server holds and add them here",
+                            "Add the routes kept on the boat's Signal K server",
                         )
                         .clicked()
                     {
@@ -456,8 +449,8 @@ pub fn window(
 
             if view.rows.is_empty() {
                 ui.label(
-                    "No routes yet. Press New route and tap the chart, import a GPX into the \
-                     routes folder, or fetch from Signal K.",
+                    "No routes yet. Ask \"Where to?\" for one, or press New route and tap the \
+                     chart point by point.",
                 );
             }
 
@@ -490,7 +483,7 @@ pub fn window(
                         }
                         if editing {
                             if let Some(name) =
-                                name_field(ui, ("route-name", row.id), &row.name, 300.0)
+                                name_field(ui, ("route-name", row.id), &row.name, (ui.available_width() - 12.0).min(300.0))
                             {
                                 actions.push(UiAction::RouteRename {
                                     route_id: row.id,
@@ -506,70 +499,50 @@ pub fn window(
                             ui.add(egui::Label::new(name).truncate());
                         }
                     });
-                    ui.horizontal(|ui| {
-                        // Extend, not wrap: a wrapped summary breaks into
-                        // fragments that interleave with the buttons of the
-                        // right-to-left group beside it.
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{} legs · {:.1} NM",
-                                    row.legs, row.distance_nm
-                                ))
-                                .small()
-                                .weak(),
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{} legs · {:.1} NM", row.legs, row.distance_nm)).small().weak());
+                        if row.active {
+                            if ui.button("Stop").clicked() {
+                                actions.push(UiAction::RouteDeactivate);
+                            }
+                        } else if ui.button("Activate").clicked() {
+                            actions.push(UiAction::RouteActivate { route_id: row.id });
+                        }
+                        if editing {
+                            if ui.button("Done").clicked() {
+                                actions.push(UiAction::RouteEdit { route_id: None });
+                            }
+                        } else if ui
+                            .button("Edit")
+                            .on_hover_text("Show the waypoints and add more by tapping the chart")
+                            .clicked()
+                        {
+                            actions.push(UiAction::RouteEdit { route_id: Some(row.id) });
+                        }
+                        if ui
+                            .add_enabled(!weather.busy, egui::Button::new("Re-route for weather"))
+                            .on_hover_text(
+                                "Plan a sailing passage between this route's ends, on \
+                                 the latest forecast and the boat's polar",
                             )
-                            .wrap_mode(egui::TextWrapMode::Extend),
-                        );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if editing {
-                                    if ui.button("Done").clicked() {
-                                        actions.push(UiAction::RouteEdit { route_id: None });
-                                    }
-                                } else if ui
-                                    .button("Edit")
-                                    .on_hover_text("Show the waypoints and add more by tapping the chart")
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::RouteEdit {
-                                        route_id: Some(row.id),
-                                    });
-                                }
-                                if row.active {
-                                    if ui.button("Stop").clicked() {
-                                        actions.push(UiAction::RouteDeactivate);
-                                    }
-                                } else if ui.button("Activate").clicked() {
-                                    actions.push(UiAction::RouteActivate { route_id: row.id });
-                                }
-                                if ui
-                                    .button("Export")
-                                    .on_hover_text("Save as a GPX file in Downloads, for another plotter (on Android, then share it)")
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::RouteExport { route_id: row.id });
-                                }
-                                if ui
-                                    .add_enabled(!view.net_busy, egui::Button::new("Publish"))
-                                    .on_hover_text("Publish this route to the Signal K server")
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::RoutePublish { route_id: row.id });
-                                }
-                                if ui
-                                    .add_enabled(!weather.busy, egui::Button::new("Re-route for weather"))
-                                    .on_hover_text(
-                                        "Plan a sailing passage between this route's ends, on \
-                                         the latest forecast and the boat's polar",
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::WeatherRoute { route_id: row.id });
-                                }
-                            },
-                        );
+                            .clicked()
+                        {
+                            actions.push(UiAction::WeatherRoute { route_id: row.id });
+                        }
+                        if ui
+                            .add_enabled(!view.net_busy, egui::Button::new("Publish"))
+                            .on_hover_text("Publish this route to the Signal K server")
+                            .clicked()
+                        {
+                            actions.push(UiAction::RoutePublish { route_id: row.id });
+                        }
+                        if ui
+                            .button("Export")
+                            .on_hover_text("Save as a GPX file in Downloads, for another plotter (on Android, then share it)")
+                            .clicked()
+                        {
+                            actions.push(UiAction::RouteExport { route_id: row.id });
+                        }
                     });
                     if let Some(p) = &row.provenance {
                         ui.label(RichText::new(p).small().weak());

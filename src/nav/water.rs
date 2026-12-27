@@ -72,12 +72,19 @@ pub struct Shift {
 }
 
 impl WaterLevel {
-    /// The sea level round a passage from now to `hours_ahead`. Blocking.
-    pub fn fetch(start: LatLon, finish: LatLon, hours_ahead: u32, cache_dir: &std::path::Path) -> Result<Self, String> {
-        let area = GeoBox::around(&[start, finish], 0.25);
+    /// The sea level round a way from now to `hours_ahead`. Blocking.
+    pub fn fetch(way: &[LatLon], hours_ahead: u32, cache_dir: &std::path::Path) -> Result<Self, String> {
+        let area = GeoBox::around(way, 0.25);
         let (lats, lons) = (axis(area.south, area.north), axis(area.west, area.east));
         let url = url(&lats, &lons, hours_ahead);
         super::ensemble::fetch_kept(&url, "level", KEEP_S, cache_dir, Self::from_json)
+    }
+
+    /// Is this point among the places it knows, or within half a degree of
+    /// the nearest?
+    pub fn reaches(&self, p: LatLon) -> bool {
+        let half = 30.0 * crate::geo::METRES_PER_NM;
+        self.places.iter().any(|q| crate::geo::distance_m(p, q.at) <= half)
     }
 
     fn from_json(text: &str) -> Result<Self, String> {
@@ -270,6 +277,8 @@ mod tests {
         // Over before the storm, there is nothing to allow for.
         assert!(w.shift(false, 0, 12 * H).unwrap().lower_m < 0.03);
         assert_eq!(w.shift(false, 900 * H, 901 * H), None);
+        // Known at 56°N 11°E: 24 miles north is near enough, a degree is not.
+        assert!(w.reaches(LatLon::new(56.4, 11.0)) && !w.reaches(LatLon::new(57.0, 11.0)));
     }
 
     /// Two metres of M2 and 0.7 m of S2: springs reach 2.7 m either side of

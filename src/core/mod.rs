@@ -6,6 +6,8 @@
 
 mod boat;
 mod charts;
+#[cfg(test)]
+mod drive;
 mod plans;
 mod routes;
 pub(crate) mod settings;
@@ -87,6 +89,8 @@ pub struct Core {
     /// A followed route is being held against the newest forecast, and when
     /// that was last done.
     pub(crate) replanning: bool,
+    /// The crew wait for its answer.
+    pub(crate) replan_asked: bool,
     pub(crate) replanned_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The names on the charts, once the search has been opened, and the
     /// flag that stops their being read.
@@ -102,6 +106,10 @@ pub struct Core {
     /// A place the next point forecast was asked for by name ("Weather
     /// here" on a tap), instead of the middle of the screen. Taken once.
     pub(crate) weather_at: Option<crate::geo::LatLon>,
+    /// Which point forecast was asked for last.
+    pub(crate) point_asked: u64,
+    /// A current field is on its way.
+    pub(crate) current_busy: bool,
     /// What the screen now giving the orders is looking at.
     pub(crate) eye: Eye,
     /// Asked of the screen: show all of this.
@@ -119,8 +127,8 @@ pub struct Core {
     pub(crate) alarms: crate::nav::alarms::Alarms,
     /// The man overboard mark and the anchor watch, as kept on disk.
     pub(crate) watch: crate::nav::watch::Watch,
-    /// When MOB was pressed, if in this run.
-    pub(crate) mob_pressed: Option<Instant>,
+    /// When MOB was pressed ([`crate::clock::since_boot`]), if in this run.
+    pub(crate) mob_pressed: Option<std::time::Duration>,
     /// When a watch from before a restart was taken up again.
     pub(crate) watch_restored: Option<Instant>,
     /// The logbook recorder; today's samples are its track.
@@ -165,6 +173,7 @@ impl Core {
             route_net_jobs: 0,
             ready_plans: Vec::new(),
             replanning: false,
+            replan_asked: false,
             replanned_at: None,
             place_names: Default::default(),
             unread: Default::default(),
@@ -173,6 +182,8 @@ impl Core {
             route_undo: Vec::new(),
             route_drag: None,
             weather_at: None,
+            point_asked: 0,
+            current_busy: false,
             eye: Eye::default(),
             look: None,
             opened: None,
@@ -242,6 +253,23 @@ impl Core {
         self.drain_route_net();
         self.update_watch();
         heard
+    }
+
+    /// Something the crew must know, over the chart until they answer it.
+    /// Said again it is brought up to date; it never takes another's place.
+    pub(crate) fn trouble(&mut self, what: &str, why: &dyn std::fmt::Display) {
+        self.trouble_over(what);
+        let text = &mut self.views.charts.trouble;
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&format!("{what}: {why}").replace('\n', " "));
+        self.needs_redraw = true;
+    }
+
+    pub(crate) fn trouble_over(&mut self, what: &str) {
+        let text = &mut self.views.charts.trouble;
+        *text = text.lines().filter(|l| !l.starts_with(what)).collect::<Vec<_>>().join("\n");
     }
 
     /// Do what was asked in a window, on whichever screen.
@@ -342,10 +370,8 @@ impl Core {
             UiAction::RoutesOpen => {
                 self.ensure_route_store();
                 self.refresh_route_rows();
+                // A route being drawn goes on being drawn: Done ends that.
                 self.views.routes.open = !self.views.routes.open;
-                if !self.views.routes.open {
-                    self.finish_route_edit();
-                }
             }
             UiAction::RouteActivate { route_id } => {
                 self.activate_route(route_id);
@@ -419,11 +445,13 @@ impl Core {
                 // quiet when they finish); the UI is free at once.
                 crate::nav::isochrone::cancel_plans();
                 self.views.weather.busy = false;
+                self.replan_asked = false;
                 self.views.weather.status = "Planning cancelled".into();
                 self.needs_redraw = true;
             }
             UiAction::SettingsChanged | UiAction::DisplayChanged | UiAction::SafetyChanged => self.save_settings(),
             UiAction::AlarmsSilence => self.alarms.acknowledge(),
+            UiAction::SoundTest => crate::sound::alarm(),
             UiAction::MobMark => self.mark_mob(),
             UiAction::MobClear => {
                 self.watch.mob = None;
@@ -436,6 +464,11 @@ impl Core {
                     let radius = self.views.safety.anchor_radius_m as f64;
                     self.watch.anchor = Some(crate::nav::watch::Anchor { at, radius_m: radius });
                     self.save_watch();
+                    // Heard now, or the window says that it cannot be: not
+                    // found out at night.
+                    if self.views.safety.sound {
+                        crate::sound::alarm();
+                    }
                 }
             }
             UiAction::AnchorUp => {
@@ -565,10 +598,15 @@ impl Core {
                     .transpose();
                 match result {
                     Ok(_) => {
+                        self.off_the_cards(route_id);
                         self.views.routes.status = "Route deleted".into();
                         self.views.routes.visible.remove(&route_id);
                         if self.views.routes.editing == Some(route_id) {
                             self.views.routes.editing = None;
+                            self.views.routes.undo = None;
+                            self.views.routes.selected = None;
+                            self.route_undo.clear();
+                            self.route_drag = None;
                         }
                     }
                     Err(e) => self.views.routes.status = format!("could not delete: {e}"),
@@ -591,6 +629,9 @@ impl Core {
                 if self.views.routes.editing.is_some() {
                     self.finish_route_edit();
                 }
+                // Which discards it if it was empty, and it may be this one.
+                self.ensure_route_store();
+                let route_id = route_id.filter(|id| self.route_store.as_ref().is_some_and(|s| s.route(*id).is_some()));
                 self.views.routes.editing = route_id;
                 self.views.routes.status = match route_id {
                     Some(_) => "tap the chart to add a waypoint".into(),
@@ -604,6 +645,8 @@ impl Core {
                 }
                 if let Some(id) = route_id {
                     self.views.routes.visible.insert(id);
+                    // Changed by hand, it is not to go with the plan.
+                    self.off_the_cards(id);
                 }
                 self.needs_redraw = true;
             }
@@ -684,8 +727,7 @@ impl Core {
                     // that shares it until they are written too. The
                     // store knows which those are.
                     if let Err(e) = store.update_waypoint(wp) {
-                        log::warn!("waypoint rename not saved: {e}");
-                        self.views.routes.status = format!("could not save the waypoint: {e}");
+                        self.route_not_saved(&e);
                     }
                 }
                 self.refresh_route_rows();
@@ -758,11 +800,12 @@ impl Core {
             UiAction::WeatherSheetToggle => {
                 let sheet = &mut self.views.sheet;
                 sheet.show = !sheet.show;
-                let (showing, empty) = (sheet.show, sheet.data.is_none());
-                // Opening it with nothing in it fetches for where the
-                // chart is looking — one click, not two, same as the
-                // barbs have always done.
-                if showing && empty {
+                let old = sheet.data.as_ref().is_none_or(|d| d.is_old(chrono::Utc::now().timestamp_millis()));
+                let (showing, stale) = (sheet.show, old && !sheet.busy);
+                // Opening it with nothing in it, or something old, fetches
+                // for where the chart is looking — one click, not two, same
+                // as the barbs have always done. The old stays until then.
+                if showing && stale {
                     self.spawn_point_fetch();
                 }
                 self.needs_redraw = true;
@@ -896,9 +939,7 @@ impl Core {
             self.views.charts.chosen = dir.display().to_string();
         }
         if SETTINGS_UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
-            self.views.charts.trouble = "Some settings could not be read and are back at their defaults. \
-                                 Check the boat's draft and the alarms."
-                .into();
+            self.trouble("Some settings could not be read", &"they are back at their defaults. Check the boat's draft and the alarms.");
         }
         // Not for a capture, which shows the boat of its own run.
         if std::env::var_os("MANX_SHOT").is_none() {

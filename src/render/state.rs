@@ -91,7 +91,7 @@ pub struct Uniforms {
 /// vertices, and several times the largest draw list a tilted view makes.
 pub const CAMERA_SLOTS: usize = 2048;
 /// Line styles one frame can draw: one uniform slot each.
-const LINE_STYLE_SLOTS: usize = 128;
+const LINE_STYLE_SLOTS: usize = 512;
 /// Slot for data still in global Mercator (the single-chart debug path).
 pub const SLOT_GLOBAL: usize = 0;
 /// Slot for the globally decluttered soundings and labels.
@@ -870,10 +870,11 @@ impl RenderState {
 
         let config = wgpu::SurfaceConfiguration {
             // COPY_SRC lets MANX_SHOT read the rendered frame back for headless captures.
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            // Not every screen can (OpenGL's cannot), and none has to.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | (surface_caps.usages & wgpu::TextureUsages::COPY_SRC),
             format: surface_format,
-            width: size.width,
-            height: size.height,
+            width: size.width.max(1),
+            height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
             alpha_mode: surface_caps.alpha_modes[0],
             view_formats: vec![],
@@ -2559,6 +2560,7 @@ impl RenderState {
         // Either layer drawing something means the field reaches the view.
         let fill_drawn = wind_fill.kt.iter().filter(|k| k.is_some()).count();
         self.core.refresh_wind_coverage(wind_barbs.len() + fill_drawn);
+        self.core.refresh_current_coverage(current_arrows.len());
         let (log_track, log_notes, logbook) = self.core.logbook_view();
         // This frame shows everything asked for until now. What a button
         // changes from here on is for the next one.
@@ -2579,7 +2581,7 @@ impl RenderState {
             let own_ship = self.core.own_ship_view();
             let ais = self.core.ais_targets();
             let (alarms, mob, anchor_view, track_view) = self.core.watch_views();
-            let depth_m = self.core.depth_under_boat();
+            let depth = self.core.depth_under_boat();
             let actions = ui.run(
                 &self.window.clone(),
                 &self.device,
@@ -2609,7 +2611,8 @@ impl RenderState {
                     track: track_view,
                     log_track,
                     log_notes,
-                    depth_m,
+                    depth,
+                    sound_fails: self.core.views.safety.sound && crate::sound::failing(),
                     logbook,
                 },
                 &mut self.core.views,
@@ -2890,8 +2893,9 @@ impl RenderState {
             (b.min_x, b.max_y),
         ] {
             let p = self.camera.world_to_screen(wx, wy);
-            if !p.x.is_finite() || !p.y.is_finite() {
-                return None;
+            // Which side of the screen it leaves by is not known here.
+            if p == super::camera::Camera::BEHIND {
+                return Some([0, 0, self.size.width, self.size.height]);
             }
             x0 = x0.min(p.x);
             y0 = y0.min(p.y);
@@ -2913,6 +2917,7 @@ impl RenderState {
         // 1. Upload deferred tiles from last frame first
         let mut uploads_this_frame = 0usize;
         const MAX_UPLOADS_PER_FRAME: usize = 64;
+        let nodta = self.s52_engine.as_ref().and_then(|e| e.get_color_index("NODTA")).unwrap_or(0) as u32;
         let deferred = std::mem::take(&mut self.deferred_tile_results);
         for response in deferred {
             if response.ppmm != self.effective_ppmm
@@ -2932,8 +2937,8 @@ impl RenderState {
                 }
                 Err(e) => {
                     log::warn!("Tile {:?} failed: {}", response.tile_id, e);
-                    let key = TileCacheKey::new(response.tile_id, self.style_hash);
-                    self.tile_cache.mark_failed(&key, Instant::now());
+                    self.tile_cache.upload_failed(&self.device, response.tile_id, self.style_hash, nodta);
+                    self.needs_redraw = true;
                 }
             }
         }
@@ -2973,8 +2978,8 @@ impl RenderState {
                     }
                     Err(e) => {
                     log::warn!("Tile {:?} failed: {}", response.tile_id, e);
-                    let key = TileCacheKey::new(response.tile_id, self.style_hash);
-                    self.tile_cache.mark_failed(&key, Instant::now());
+                    self.tile_cache.upload_failed(&self.device, response.tile_id, self.style_hash, nodta);
+                    self.needs_redraw = true;
                 }
                 }
             }
@@ -3006,19 +3011,7 @@ impl RenderState {
         }
 
         // 2. Compute zoom level with hysteresis (prevents z-flip on small zoom changes)
-        let raw_z = zoom_from_camera_raw(self.camera.zoom);
-        let z = if self.current_z == 0 {
-            raw_z.round().clamp(crate::tiles::MIN_TILE_Z as f64, 18.0) as u8
-        } else {
-            let diff = raw_z - self.current_z as f64;
-            if diff > 0.6 {
-                self.current_z + 1
-            } else if diff < -0.6 {
-                self.current_z.saturating_sub(1).max(crate::tiles::MIN_TILE_Z)
-            } else {
-                self.current_z
-            }
-        };
+        let z = crate::tiles::level_for(self.current_z, zoom_from_camera_raw(self.camera.zoom));
         let prev_z = self.current_z;
         self.current_z = z;
 
@@ -3131,9 +3124,9 @@ impl RenderState {
                 }
             }
         }
-        // Unclipped first: the scissor is render-pass state, so grouping the
-        // draws that do not need it avoids setting and resetting it per tile.
-        self.tile_draw_list.extend(with_scissor);
+        // The stand-ins first: on a turned chart the box round a tile laps
+        // over its neighbours, which are the real thing.
+        self.tile_draw_list.splice(0..0, with_scissor);
 
         let ms_draw = t_draw.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let t_missing = profile_enabled().then(Instant::now);
@@ -3147,7 +3140,7 @@ impl RenderState {
         let now = Instant::now();
         for tile_id in &self.visible_tiles_cache {
             let key = TileCacheKey::new(*tile_id, self.style_hash);
-            if !self.tile_cache.contains(&key)
+            if (!self.tile_cache.contains(&key) || self.tile_cache.has_failed(&key))
                 && !self.tile_cache.is_known_empty(&key)
                 && !self.tile_cache.failed_recently(&key, now)
             {
@@ -3829,7 +3822,7 @@ impl RenderState {
     ///
     /// A note half written stays: only Save, Cancel or Esc end it.
     pub fn tap_at_screen(&mut self, x: f32, y: f32) {
-        if self.core.views.note.as_ref().is_some_and(|n| n.unsaved()) {
+        if self.note_unsaved() {
             return;
         }
         let world = self.camera.screen_to_world(x, y);
@@ -3857,6 +3850,12 @@ impl RenderState {
             }
             None => self.pick_at_world(world.x, world.y),
         }
+    }
+
+    /// A note half written keeps its card, and its words, until Save, Cancel
+    /// or Esc: no other card takes its place.
+    fn note_unsaved(&self) -> bool {
+        self.core.views.note.as_ref().is_some_and(|n| n.unsaved())
     }
 
     /// Ask what chart objects are under a screen position, for the info bubble.
@@ -3890,6 +3889,9 @@ impl RenderState {
 
     /// What is charted at a position; the answer opens the card.
     fn ask_chart(&mut self, x: f64, y: f64) {
+        if self.note_unsaved() {
+            return;
+        }
         // A fingertip is about 9 mm across; a mouse pointer is exact. Sizing
         // the tolerance in millimetres rather than pixels makes the same tap
         // work on a plotter's touchscreen and on a desktop, at any density.
@@ -3916,6 +3918,9 @@ impl RenderState {
 
     /// Close the info bubble.
     pub fn dismiss_pick(&mut self) {
+        if self.note_unsaved() {
+            return;
+        }
         // Also drops any answer still in flight, or a query the user cancelled
         // would re-open the bubble when it landed.
         self.pick_pending = None;
@@ -3994,7 +3999,7 @@ impl RenderState {
         self.camera.position = glam::DVec2::new((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0);
         let (w, h) = (self.camera.viewport_width as f64, self.camera.viewport_height as f64);
         let zoom = ((hi[0] - lo[0]) / w).max((hi[1] - lo[1]) / h) * 1.3;
-        self.camera.zoom = (zoom as f32).clamp(crate::render::camera::MIN_METRES_PER_PIXEL * 20.0, self.camera.max_zoom);
+        self.camera.zoom = (zoom as f32).clamp(crate::render::camera::MIN_METRES_PER_PIXEL * 20.0, self.camera.widest());
         self.needs_redraw = true;
     }
 
@@ -4276,6 +4281,7 @@ impl RenderState {
                     // Drawn from screen-up, which a turned chart has moved.
                     from_deg: (from_deg - self.camera.rotation.to_degrees()) as f32,
                     kt: kt as f32,
+                    south: lat < 0.0,
                     gust_kt: forecast.gust_kt(lat, lon, time_ms).map(|g| g as f32),
                     alpha,
                     label: grid.fade(k, LABEL_SPACING),
@@ -4581,6 +4587,47 @@ impl Drop for RenderState {
         if let Some(worker) = self.tile_worker.take() {
             worker.shutdown();
         }
+    }
+}
+
+impl super::hand::Chart for RenderState {
+    fn covered(&self, x: f32, y: f32) -> bool {
+        self.ui_covers(x, y)
+    }
+    fn grab(&mut self, x: f32, y: f32) -> bool {
+        self.route_drag_begin(x, y)
+    }
+    fn carry(&mut self, x: f32, y: f32) {
+        self.route_drag_to(x, y);
+        self.mark_dirty();
+    }
+    fn let_go(&mut self) {
+        self.core.route_drag_end();
+        self.mark_dirty();
+    }
+    fn tap(&mut self, x: f32, y: f32) {
+        self.tap_at_screen(x, y);
+    }
+    fn drag(&mut self, dx: f32, dy: f32) {
+        // Taking the chart in hand takes it off follow, or the next fix
+        // would undo the drag.
+        self.release_follow();
+        self.pan(dx, dy);
+    }
+    fn pan(&mut self, dx: f32, dy: f32) {
+        self.camera.pan(dx, dy);
+        self.mark_dirty();
+    }
+    fn zoom(&mut self, factor: f32, x: f32, y: f32) {
+        self.camera.zoom_at(factor, x, y);
+        self.mark_dirty();
+    }
+    fn twist(&mut self, angle: f64, x: f32, y: f32) {
+        self.twist_chart(angle, x, y);
+    }
+    fn held_at(&self) -> Option<(f32, f32)> {
+        let middle = (self.camera.viewport_width * 0.5, self.camera.viewport_height * 0.5);
+        self.core.follow_on().then_some(middle)
     }
 }
 
@@ -4932,4 +4979,3 @@ mod sample_grid_tests {
         assert_eq!(g.fade(coarse, 64.0), 1.0);
     }
 }
-

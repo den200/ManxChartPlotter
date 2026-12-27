@@ -160,18 +160,16 @@ pub fn wrecks02_instructions(
             out.push(sounding_text(v));
         }
         None => {
-            // Pictorial wreck symbols, and only when both attributes are
-            // present — s52cnsy.cpp leaves the symbol empty otherwise.
-            if let (Some(cw), Some(wl)) = (catwrk, watlev) {
-                let sym = match (cw, wl) {
-                    (1, 3) => "WRECKS04",
-                    (2, 3) => "WRECKS05",
-                    (4, _) | (5, _) => "WRECKS01",
-                    (_, 1) | (_, 2) | (_, 4) | (_, 5) => "WRECKS01",
-                    _ => "WRECKS05",
-                };
-                out.push(symbol(sym));
-            }
+            // Pictorial wreck symbols. s52cnsy.cpp draws nothing at all
+            // when one of the two is missing; a wreck the chart says little
+            // about is still a wreck, and S-52's own flowchart ends in
+            // WRECKS05 for whatever it has not named.
+            let sym = match (catwrk, watlev) {
+                (Some(1), Some(3)) => "WRECKS04",
+                (Some(4 | 5), _) | (_, Some(1 | 2 | 4 | 5)) => "WRECKS01",
+                _ => "WRECKS05",
+            };
+            out.push(symbol(sym));
         }
     }
 
@@ -399,9 +397,13 @@ mod tests {
         assert_eq!(draw(Some(2), Some(1)), ["SY(WRECKS01)"]);
         assert_eq!(draw(Some(2), Some(4)), ["SY(WRECKS01)"]);
         assert_eq!(draw(Some(2), Some(6)), ["SY(WRECKS05)"]);
-        // One attribute missing: no symbol at all.
-        assert!(draw(Some(2), None).is_empty());
-        assert!(draw(None, Some(1)).is_empty());
+        // One attribute missing, or both: a wreck all the same. (OpenCPN
+        // draws nothing there.)
+        assert_eq!(draw(Some(2), None), ["SY(WRECKS05)"]);
+        assert_eq!(draw(None, Some(3)), ["SY(WRECKS05)"]);
+        assert_eq!(draw(None, None), ["SY(WRECKS05)"]);
+        assert_eq!(draw(None, Some(1)), ["SY(WRECKS01)"]);
+        assert_eq!(draw(Some(4), None), ["SY(WRECKS01)"]);
     }
 
     /// Continuation B: an area wreck is outlined by its depth or water

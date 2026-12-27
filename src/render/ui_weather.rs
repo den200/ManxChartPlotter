@@ -323,6 +323,13 @@ fn title(ui: &mut egui::Ui, view: &mut SheetView, field: &crate::render::ui::Win
             ui.add(egui::Label::new(RichText::new(&view.place).small()).truncate())
                 .on_hover_text(&view.source);
         }
+        // Weather is judged by its age: said once it has one.
+        let now = chrono::Utc::now().timestamp_millis();
+        if let Some(d) = view.data.as_ref().filter(|d| d.is_old(now)) {
+            let got = format!("from {} {}", pointfx::local_day(d.got_ms), pointfx::local_hhmm(d.got_ms));
+            ui.label(RichText::new(got).small().color(crate::render::theme::current().amber))
+                .on_hover_text("Press Update here for the newest forecast");
+        }
         if view.busy || field.busy {
             ui.spinner();
         }
@@ -357,7 +364,7 @@ fn choices(ui: &mut egui::Ui, view: &mut SheetView, field: &crate::render::ui::W
     {
         actions.push(UiAction::WeatherRefreshHere);
     }
-    ui.menu_button("Show", |ui| {
+    let menu = ui.menu_button("Show", |ui| {
         ui.label(RichText::new("On the chart").weak());
         for (on, name, action) in [
             (field.fill, "Wind as colours", UiAction::WindFillToggle),
@@ -378,6 +385,7 @@ fn choices(ui: &mut egui::Ui, view: &mut SheetView, field: &crate::render::ui::W
             }
         }
     });
+    crate::render::ui::menu_drawn(ui.ctx(), menu);
 }
 
 /// Earlier, now, later. `backwards`: into a row that fills from the right.
@@ -1334,10 +1342,15 @@ fn draw_axis(b: &mut Batch, p: &egui::Painter, r: Rect, ax: Axis, ink: Color32, 
         .unwrap_or(24);
 
     use chrono::Timelike as _;
+    // Hour by hour, each asked what the clock says then: a day the clocks
+    // change does not run in even steps.
     let offset_ms = local_of(ax.t0).offset().local_minus_utc() as i64 * 1000;
-    for t in stepped_local_hours(ax.t0, ax.t1, step, offset_ms) {
+    for t in stepped_local_hours(ax.t0, ax.t1, 1, offset_ms) {
         let x = ax.x_of(t);
         let local = local_of(t);
+        if local.hour() as i64 % step != 0 {
+            continue;
+        }
         let midnight = local.hour() == 0;
         b.line(
             Pos2::new(x, r.top()),

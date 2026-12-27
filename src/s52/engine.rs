@@ -88,6 +88,19 @@ fn feature_attr_hash(feature: &Feature) -> u64 {
     hasher.finish()
 }
 
+/// The most answers either cache keeps, some tens of megabytes. Sailing on
+/// for days meets ever new charts, and every object with its own attributes
+/// is an answer of its own.
+const MOST_REMEMBERED: usize = 50_000;
+
+fn remember<K: Eq + std::hash::Hash, V>(cache: &Mutex<HashMap<K, V>>, key: K, value: V) {
+    let mut cache = cache.lock().unwrap();
+    if cache.len() >= MOST_REMEMBERED {
+        cache.clear();
+    }
+    cache.insert(key, value);
+}
+
 /// S-52 presentation engine.
 /// Uses lookup tables from chartsymbols.xml to decide feature visibility and styling.
 pub struct S52Engine {
@@ -348,7 +361,7 @@ impl S52Engine {
 
                     // Cache miss: execute CS and store result
                     if let Some(cs_results) = execute_cs(procedure, feature, &self.settings, ctx) {
-                        self.cs_cache.lock().unwrap().insert(cache_key, cs_results.clone());
+                        remember(&self.cs_cache, cache_key, cs_results.clone());
                         expanded.extend(cs_results);
                     }
                 }
@@ -363,10 +376,7 @@ impl S52Engine {
             category,
             instructions: expanded,
         });
-        self.resolve_cache
-            .lock()
-            .unwrap()
-            .insert(resolve_key, resolved.clone());
+        remember(&self.resolve_cache, resolve_key, resolved.clone());
         resolved
     }
 

@@ -230,10 +230,11 @@ impl Polar {
     }
 
     /// Boat speed for an absolute TWA in degrees (0..=180) and TWS in knots.
-    /// `None` in the no-go zone or where the polar is silent.
+    /// `None` in the no-go zone or where the polar is silent. An engine's
+    /// angle comes in steps of a 180th of a degree, so 49.998 is 50.
     pub fn speed_kt(&self, twa_deg: f64, tws_kt: f64) -> Option<f64> {
         let twa = twa_deg.abs();
-        if !(0.0..=180.0).contains(&twa) || twa + 1e-9 < self.min_twa_deg {
+        if !(0.0..=180.0).contains(&twa) || twa + 0.02 < self.min_twa_deg {
             return None;
         }
         // Above the top band: clamp (the step-down decision); below the

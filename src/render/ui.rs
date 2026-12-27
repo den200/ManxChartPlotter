@@ -23,6 +23,8 @@ pub enum UiAction {
     SafetyChanged,
     /// Silence every ringing alarm.
     AlarmsSilence,
+    /// Let the alarm be heard once.
+    SoundTest,
     /// Man overboard: mark the boat's position now.
     MobMark,
     /// The person is back aboard.
@@ -959,16 +961,29 @@ fn number(
             *value = step_value(*value, -step, lo, hi);
         }
         let unset = first.filter(|_| *value == 0.0);
-        let field = egui::DragValue::new(value).speed(0.0).range(lo..=hi);
+        let field = egui::DragValue::new(value).speed(0.0).range(lo..=hi).custom_parser(typed_number);
+        let was_set = unset.is_none();
         ui.add(match unset {
             Some(_) => field.custom_formatter(|_, _| "not set".into()),
             None => field.fixed_decimals(decimals).suffix(suffix),
         });
+        // Looked at and left, it is what it was, not what it was shown as.
+        if was_set && (*value - before).abs() <= 0.5 * 10f64.powi(-(decimals as i32)) {
+            *value = before;
+        }
         if ui.add_sized([side, side], egui::Button::new("+")).clicked() {
             *value = unset.unwrap_or_else(|| step_value(*value, step, lo, hi));
         }
     });
     *value != before
+}
+
+/// A number as people type one: half of them write 2,1 for 2.1, and egui
+/// would take that for 2, the last thing it could read on the way.
+fn typed_number(text: &str) -> Option<f64> {
+    let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let text = text.trim_end_matches(|c: char| c.is_alphabetic() || c == '%' || c == '°');
+    text.replace(',', ".").replace('−', "-").parse().ok()
 }
 
 /// As [`stepper`], for the settings kept as `f32`.
@@ -1369,13 +1384,15 @@ pub struct UiState<'a> {
     pub mob: Option<super::ui_safety::MobView>,
     pub anchor: Option<super::ui_safety::AnchorView>,
     /// Today's track, as the logbook records it.
-    pub track: Vec<crate::geo::LatLon>,
+    pub track: Vec<Vec<crate::geo::LatLon>>,
     /// The logbook day open in its window, when it is shown on the chart,
     /// and its notes that have a position.
-    pub log_track: Vec<crate::geo::LatLon>,
+    pub log_track: Vec<Vec<crate::geo::LatLon>>,
     pub log_notes: Vec<(crate::geo::LatLon, String)>,
     /// Depth under the boat now, if the sounder is heard.
-    pub depth_m: Option<f64>,
+    pub depth: Option<crate::nav::alarms::Depth>,
+    /// The alarm cannot be heard on this device.
+    pub sound_fails: bool,
     /// The logbook window's rows, when it is open.
     pub logbook: super::ui_logbook::LogbookState,
 }
@@ -1406,7 +1423,8 @@ impl UiState<'_> {
             track: Vec::new(),
             log_track: Vec::new(),
             log_notes: Vec::new(),
-            depth_m: None,
+            depth: None,
+            sound_fails: false,
             logbook: Default::default(),
         }
     }
@@ -1456,6 +1474,24 @@ pub struct Ui {
     repaint_after: Option<std::time::Duration>,
     /// What the panels left for the chart, last frame.
     chart_area: Option<egui::Rect>,
+}
+
+fn open_menu_id() -> egui::Id {
+    egui::Id::new("open-menu")
+}
+
+/// A menu's button drawn: `open` says whether its menu is.
+pub(super) fn menu_drawn<R>(ctx: &egui::Context, menu: egui::InnerResponse<Option<R>>) {
+    if menu.inner.is_some() {
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| d.insert_temp(open_menu_id(), pass));
+    }
+}
+
+/// Whether a menu or a drop-down list was open in the frame on the screen.
+fn menu_is_open(ctx: &egui::Context) -> bool {
+    let last = ctx.data(|d| d.get_temp::<u64>(open_menu_id()));
+    ctx.memory(|m| m.any_popup_open()) || last.is_some_and(|pass| pass + 1 >= ctx.cumulative_pass_nr())
 }
 
 impl Ui {
@@ -1545,7 +1581,13 @@ impl Ui {
     /// Whether a physical-pixel position is under the interface: a window
     /// or area, or one of the panels round the edge. The same test egui's
     /// `is_pointer_over_area` makes, for a position rather than the pointer.
+    ///
+    /// With a menu open the whole screen is: the tap beside it closes it,
+    /// and is not also a tap on the chart.
     pub fn covers(&self, x: f32, y: f32) -> bool {
+        if menu_is_open(&self.ctx) {
+            return true;
+        }
         let ppp = self.ctx.pixels_per_point().max(0.01);
         self.covers_point(egui::pos2(x / ppp, y / ppp))
     }
@@ -1704,7 +1746,12 @@ impl Edges {
     }
 
     /// Keep every panel and window clear of them.
-    fn reserve(self, ctx: &egui::Context) {
+    fn reserve(mut self, ctx: &egui::Context) {
+        // The keyboard comes up over the lower half and winit does not say
+        // how far; the field being typed in moves above it.
+        if cfg!(any(target_os = "ios", target_os = "android")) && ctx.wants_keyboard_input() {
+            self.bottom = self.bottom.max(ctx.screen_rect().height() * 0.45);
+        }
         let bare = || egui::Frame::none();
         if self.top > 0.5 {
             egui::TopBottomPanel::top("edge-top")
@@ -1863,6 +1910,38 @@ pub(crate) fn main_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(egui::RichText::new(text).strong().color(theme.on_signal_for(theme.accent)))
         .fill(theme.accent)
         .min_size(egui::vec2(120.0, 48.0))
+}
+
+/// Whether a button that cannot be undone has been tapped a second time: the
+/// first tap only asks. `armed` says, before the button is drawn, whether it
+/// is asking.
+pub(crate) struct AskTwice(egui::Id);
+
+impl AskTwice {
+    /// How long the question stands, seconds.
+    const STANDS: f64 = 4.0;
+
+    pub(crate) fn new(what: impl std::hash::Hash) -> Self {
+        Self(egui::Id::new(("ask-twice", what)))
+    }
+
+    pub(crate) fn armed(&self, ctx: &egui::Context) -> bool {
+        let now = ctx.input(|i| i.time);
+        let asked: Option<f64> = ctx.data(|d| d.get_temp(self.0));
+        let armed = asked.is_some_and(|t| (0.0..Self::STANDS).contains(&(now - t)));
+        if armed {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        armed
+    }
+
+    /// Answers a tap: true if it was the second.
+    pub(crate) fn tapped(&self, ctx: &egui::Context) -> bool {
+        let second = self.armed(ctx);
+        let now = ctx.input(|i| i.time);
+        ctx.data_mut(|d| if second { d.remove::<f64>(self.0) } else { d.insert_temp(self.0, now) });
+        second
+    }
 }
 
 /// A line to type in, as high as a button.

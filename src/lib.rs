@@ -25,6 +25,7 @@
 //! ```
 
 pub mod cache;
+pub mod clock;
 pub mod core;
 pub mod decrypt;
 pub mod export;
@@ -33,6 +34,8 @@ pub mod guard;
 #[cfg(test)]
 mod hostile;
 pub mod iho;
+#[cfg(test)]
+mod second_opinion;
 pub mod nav;
 pub mod paths;
 pub mod pick;

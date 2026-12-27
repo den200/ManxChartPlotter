@@ -139,6 +139,9 @@ pub struct Cell {
     pub features: Vec<FeatureRec>,
     /// How many update files were applied.
     pub updates_applied: u32,
+    /// The first and last number of updates that later ones needed and that
+    /// were not there.
+    pub missing: Option<(u32, u32)>,
 }
 
 /// The value S-57 writes to delete an attribute in an update.
@@ -347,6 +350,16 @@ pub fn update_files(base: &std::path::Path) -> Vec<(u32, std::path::PathBuf)> {
     found
 }
 
+/// The updates a cell lacks although later ones are there, first and last.
+pub fn missing_updates(base: &std::path::Path) -> Option<(u32, u32)> {
+    let numbers: Vec<u32> = update_files(base).iter().map(|(n, _)| *n).collect();
+    if numbers.iter().copied().eq(1..=numbers.len() as u32) {
+        return None;
+    }
+    // A base issued again holds earlier updates; only the files tell.
+    Cell::open(base).ok()?.missing
+}
+
 impl Cell {
     /// Read a base cell (`.000`) and apply the update files beside it.
     pub fn open(path: &std::path::Path) -> Result<Self> {
@@ -358,16 +371,13 @@ impl Cell {
         };
         let mut cell = Self::parse_base(&read(path)?)?;
         for (n, upd) in update_files(path) {
-            if n > cell.dataset.update + 1 {
-                // OpenCPN carries on past a missing update too.
-                log::warn!(
-                    "S-57 {}: update(s) {:03} to {:03} are missing; the chart may not be complete",
-                    path.display(),
-                    cell.dataset.update + 1,
-                    n - 1
-                );
-            }
+            let (next, applied) = (cell.dataset.update + 1, cell.updates_applied);
             cell.apply_update(&read(&upd)?)?;
+            if n > next && cell.updates_applied > applied {
+                // OpenCPN carries on past a missing update too.
+                log::warn!("S-57 {}: update(s) {next:03} to {:03} are missing", path.display(), n - 1);
+                cell.missing.get_or_insert((next, n - 1));
+            }
         }
         Ok(cell)
     }
@@ -462,6 +472,10 @@ impl Cell {
                                 }
                                 None => v.ptrs = items,
                             }
+                        } else if let Some(c) = rec.field("VRPC") {
+                            // A deletion carries no pointers.
+                            let r = d.row(c)?;
+                            edit_list(&mut v.ptrs, int(&r, "VPUI"), int(&r, "VPIX"), int(&r, "NVPT"), &[]);
                         }
                         let (coords, three_d) = match d.all_coords(rec)? {
                             Some((c, three_d)) => (Some(c), three_d),
@@ -670,6 +684,56 @@ mod tests {
         }
         let cell = Cell::open(&edition.join("0/US4MA1BD.000")).unwrap();
         assert_eq!(cell.dataset.update, 3);
+    }
+
+    /// S-57 Appendix B.1: updates apply in sequence, so one that is not
+    /// there leaves the chart incomplete. Updates the base holds already,
+    /// or of an edition before it, are not missing.
+    #[test]
+    fn an_update_that_is_not_there_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let put = |n: &str, bytes: Vec<u8>| std::fs::write(dir.path().join(format!("US4MA1BD.{n}")), bytes).unwrap();
+        let base = dir.path().join("US4MA1BD.000");
+        for n in ["000", "001", "003"] {
+            put(n, fixture(n));
+        }
+        assert_eq!(missing_updates(&base), Some((2, 2)));
+        put("002", fixture("002"));
+        assert_eq!(missing_updates(&base), None);
+        // Left over from another edition.
+        std::fs::remove_file(dir.path().join("US4MA1BD.001")).unwrap();
+        std::fs::remove_file(dir.path().join("US4MA1BD.003")).unwrap();
+        let mut other = fixture("002");
+        let name = b"US4MA1BD.002\x1f";
+        let at = other.windows(name.len()).position(|w| w == name).unwrap() + name.len();
+        other[at] += 1;
+        put("002", other);
+        assert_eq!(missing_updates(&base), None);
+    }
+
+    /// Pointers are deleted by a control field alone (S-57 Part 3, 8.4.3.2.c).
+    #[test]
+    fn an_update_can_delete_pointers_without_giving_any() {
+        let mut m = Module::parse(&fixture("000")).unwrap();
+        let mut cell = Cell::default();
+        cell.read_records(&m, false).unwrap();
+        m.records.retain(|r| r.field("VRID").is_some() && r.fields_named("VRPT").count() == 1);
+        m.records.truncate(1);
+        let rec = &mut m.records[0];
+        let id = &mut rec.fields.iter_mut().find(|f| f.tag == "VRID").unwrap().data;
+        let rcid = u32::from_le_bytes(id[1..5].try_into().unwrap());
+        let name = (id[0], rcid);
+        id[7] = 3; // RUIN: modify
+        rec.fields.retain(|f| f.tag == "VRID");
+        // VPUI delete, from the second pointer, one of them.
+        rec.fields.push(Field { tag: "VRPC".into(), data: vec![2, 2, 0, 1, 0] });
+        let before = cell.vectors[&name].ptrs.len();
+        assert!(before >= 2);
+        if !m.defns.contains_key("VRPC") {
+            m.defns.extend(Module::parse(&fixture("001")).unwrap().defns);
+        }
+        cell.read_records(&m, true).unwrap();
+        assert_eq!(cell.vectors[&name].ptrs.len(), before - 1);
     }
 
     #[test]

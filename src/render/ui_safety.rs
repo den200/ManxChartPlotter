@@ -46,9 +46,6 @@ pub struct SafetyView {
     /// The notice, shown again from the Safety window.
     #[serde(skip)]
     pub notice_open: bool,
-    /// "Clear MOB" asks twice.
-    #[serde(skip)]
-    pub mob_clear_armed: bool,
 }
 
 impl Default for SafetyView {
@@ -63,7 +60,6 @@ impl Default for SafetyView {
             anchor_open: false,
             guide_open: false,
             notice_open: false,
-            mob_clear_armed: false,
         }
     }
 }
@@ -192,9 +188,11 @@ fn banner_rows(alarms: &[AlarmLine]) -> (Vec<&AlarmLine>, usize) {
     (rows, more)
 }
 
+const NO_SOUND: &str = "NO SOUND: this device could not play the alarm";
+
 /// The alarm banner, top centre of the chart: everything raised, the
 /// ringing ones red, with the one button that silences them.
-pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) {
+pub fn banner(ctx: &Context, alarms: &[AlarmLine], sound_fails: bool, actions: &mut Vec<UiAction>) {
     if alarms.is_empty() {
         return;
     }
@@ -211,19 +209,19 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) 
             egui::Frame::popup(ui.style()).fill(fill).show(ui, |ui| {
                 ui.set_max_width(area.width().min(560.0) - 24.0);
                 // The button first, so that no number of alarms can push it
-                // off the bottom of the screen.
-                if ringing {
-                    if ui
-                        .button(RichText::new("  Silence  ").strong())
-                        .on_hover_text("Stop the sound. The alarm stays here until it clears.")
-                        .clicked()
-                    {
-                        actions.push(UiAction::AlarmsSilence);
-                    }
-                    ui.add_space(4.0);
-                }
-                for a in shown {
+                // off the bottom of the screen. On the first alarm's row, for
+                // a low screen has the way back to the MOB to show as well.
+                for (i, a) in shown.iter().enumerate() {
                     ui.horizontal_wrapped(|ui| {
+                        if i == 0
+                            && ringing
+                            && ui
+                                .button(RichText::new("  Silence  ").strong())
+                                .on_hover_text("Stop the sound. The alarm stays here until it clears.")
+                                .clicked()
+                        {
+                            actions.push(UiAction::AlarmsSilence);
+                        }
                         ui.label(RichText::new(a.title).strong().color(theme.on_signal));
                         ui.label(RichText::new(&a.message).color(theme.on_signal));
                     });
@@ -231,12 +229,16 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], actions: &mut Vec<UiAction>) 
                 if more > 0 {
                     ui.label(RichText::new(format!("+{more} more")).color(theme.on_signal));
                 }
+                if ringing && sound_fails {
+                    ui.label(RichText::new(NO_SOUND).strong().color(theme.on_signal));
+                }
             });
         });
 }
 
 /// The MOB button: bottom left of the chart, red, always there. One tap
-/// marks — a confirmation costs seconds nobody has; clearing asks twice.
+/// marks — a confirmation costs seconds nobody has. Marking anew, which
+/// gives up the first place, and clearing ask twice.
 ///
 /// `floor` is the rectangle the menu bar and the instruments leave, and the
 /// button sits in its corner whatever else is open: over the weather sheet
@@ -261,19 +263,16 @@ pub fn mob_face(ui: &mut egui::Ui, size: Vec2, active: bool, actions: &mut Vec<U
     let theme = crate::render::theme::current();
     let fill = if response.hovered() { theme.red.gamma_multiply(0.85) } else { theme.red };
     ui.painter().rect(rect, 8.0, fill, Stroke::new(2.0_f32, theme.on_signal));
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "MOB",
-        FontId::proportional(20.0),
-        theme.on_signal,
-    );
+    let again = crate::render::ui::AskTwice::new("mob-again");
+    let (words, size) = if active && again.armed(ui.ctx()) { ("Mark\nagain?", 15.0) } else { ("MOB", 20.0) };
+    let words = ui.painter().layout(words.into(), FontId::proportional(size), theme.on_signal, rect.width());
+    ui.painter().galley(rect.center() - words.size() / 2.0, words, theme.on_signal);
     let response = response.on_hover_text(if active {
-        "Man overboard is marked — tap to mark again at the boat's position now"
+        "Man overboard is marked — tap twice to mark again at the boat's position now"
     } else {
         "Man overboard: mark this position, sound the alarm, and show the way back"
     });
-    if response.clicked() {
+    if response.clicked() && (!active || again.tapped(ui.ctx())) {
         actions.push(UiAction::MobMark);
     }
 }
@@ -286,12 +285,19 @@ pub fn mob_panel(
     safety: &mut SafetyView,
     actions: &mut Vec<UiAction>,
 ) {
+    // Above the button, and above whatever has risen at the bottom since.
+    let over_button = area.bottom() - if crate::render::ui::phone(ctx) { 10.0 } else { 76.0 };
+    let bottom = over_button.min(ctx.available_rect().bottom() - 10.0);
     egui::Area::new(egui::Id::new("mob-panel"))
-        .fixed_pos(egui::pos2(area.left() + 10.0, area.bottom() - if crate::render::ui::phone(ctx) { 10.0 } else { 76.0 }))
+        .fixed_pos(egui::pos2(area.left() + 10.0, bottom))
         .pivot(Align2::LEFT_BOTTOM)
         .order(egui::Order::Middle)
         .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).stroke(Stroke::new(2.0_f32, mob_red())).show(ui, |ui| {
+            // All in one row on a low wide screen, where height is scarce.
+            let row = area.height() < 480.0 && area.width() > 760.0;
+            let frame = egui::Frame::popup(ui.style()).stroke(Stroke::new(2.0_f32, mob_red()));
+            let body = |ui: &mut egui::Ui| {
+                ui.set_max_width(area.width() - 40.0);
                 let since = mob.elapsed_s.map_or(String::new(), |t| format!("  {:02}:{:02}", t / 60, t % 60));
                 ui.label(
                     RichText::new(format!("MAN OVERBOARD{since}"))
@@ -316,27 +322,24 @@ pub fn mob_panel(
                         );
                     }
                     _ if mob.at.is_none() => {
-                        ui.label("Marked without a position fix — steer by the spotter.");
+                        ui.label("No position. Steer by the spotter.");
                     }
                     _ => {
-                        ui.label("No position fix now — steer by the spotter.");
+                        ui.label("No position. Steer by the spotter.");
                     }
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Recovery guide").clicked() {
                         safety.guide_open = true;
                     }
-                    let clear = if safety.mob_clear_armed { "Tap again to clear" } else { "Clear MOB" };
-                    if ui.button(clear).clicked() {
-                        if safety.mob_clear_armed {
-                            safety.mob_clear_armed = false;
-                            actions.push(UiAction::MobClear);
-                        } else {
-                            safety.mob_clear_armed = true;
-                        }
+                    let ask = crate::render::ui::AskTwice::new("mob-clear");
+                    let clear = if ask.armed(ctx) { "Tap again to clear" } else { "Clear MOB" };
+                    if ui.button(clear).clicked() && ask.tapped(ctx) {
+                        actions.push(UiAction::MobClear);
                     }
                 });
-            });
+            };
+            frame.show(ui, |ui| if row { ui.horizontal_wrapped(body) } else { ui.vertical(body) });
         });
 }
 
@@ -346,8 +349,8 @@ pub fn mob_panel(
 pub fn draw_on_chart(
     ctx: &Context,
     chart: &ChartView,
-    track: &[LatLon],
-    log_track: &[LatLon],
+    track: &[Vec<LatLon>],
+    log_track: &[Vec<LatLon>],
     log_notes: &[(LatLon, String)],
     anchor: Option<&AnchorView>,
     mob: Option<&MobView>,
@@ -355,9 +358,10 @@ pub fn draw_on_chart(
     let painter = ctx.layer_painter(egui::LayerId::background());
     let theme = crate::render::theme::current();
     let log_colour = theme.magenta;
-    if log_track.len() >= 2 {
-        let pts: Vec<Pos2> = log_track.iter().map(|p| chart.at(*p)).collect();
-        painter.add(egui::Shape::line(pts, Stroke::new(2.5_f32, log_colour)));
+    for piece in log_track.iter().filter(|p| p.len() >= 2) {
+        for pts in chart.line(piece) {
+            painter.add(egui::Shape::line(pts, Stroke::new(2.5_f32, log_colour)));
+        }
     }
     for (p, text) in log_notes {
         let at = chart.at(*p);
@@ -366,9 +370,10 @@ pub fn draw_on_chart(
         let short = if short.len() < text.len() { format!("{short}…") } else { short };
         painter.text(at + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, short, FontId::proportional(12.0), log_colour);
     }
-    if track.len() >= 2 {
-        let pts: Vec<Pos2> = track.iter().map(|p| chart.at(*p)).collect();
-        painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, theme.dim(Color32::from_rgb(200, 70, 0)))));
+    for piece in track.iter().filter(|p| p.len() >= 2) {
+        for pts in chart.line(piece) {
+            painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, theme.dim(Color32::from_rgb(200, 70, 0)))));
+        }
     }
     if let Some(a) = anchor {
         let c = chart.at(a.at);
@@ -380,7 +385,7 @@ pub fn draw_on_chart(
     }
     if let Some(m) = mob {
         if let Some(at) = m.at.map(|p| chart.at(p)) {
-            if let Some(from) = m.own.map(|p| chart.at(p)) {
+            if let Some([from, at]) = m.own.zip(m.at).and_then(|(own, mark)| chart.leg(own, mark)) {
                 let screen = ctx.screen_rect();
                 if let Some(part) = super::ui_routes::dashes_on_screen(screen, from, at, 16.0) {
                     let stroke = Stroke::new(2.5_f32, mob_red());
@@ -407,7 +412,8 @@ pub fn draw_on_chart(
 pub struct WatchState<'a> {
     pub anchor: Option<&'a AnchorView>,
     pub has_fix: bool,
-    pub depth_m: Option<f64>,
+    pub depth: Option<crate::nav::alarms::Depth>,
+    pub sound_fails: bool,
 }
 
 /// The Safety window: alarms, anchor watch, the guide, the notice.
@@ -419,6 +425,8 @@ pub fn window(
     actions: &mut Vec<UiAction>,
 ) {
     let before = safety.clone();
+    // Limits and readings in the unit the instruments show.
+    let depth = instruments.units.depth;
     let cpa_before = (instruments.cpa_alarm_nm, instruments.tcpa_alarm_min);
     let mut open = safety.open;
     egui::Window::new("Alarms")
@@ -434,7 +442,13 @@ pub fn window(
             ui.separator();
 
             ui.label(RichText::new("Alarms").strong());
-            ui.checkbox(&mut safety.sound, "Alarms make a sound");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut safety.sound, "Alarms make a sound");
+                if ui.button("Test").clicked() {
+                    actions.push(UiAction::SoundTest);
+                }
+            });
+            no_sound(ui, watch);
             background_note(ui);
             ui.horizontal_wrapped(|ui| {
                 ui.label("Collision: closer than");
@@ -444,11 +458,16 @@ pub fn window(
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut safety.depth_alarm, "Shallow: less than");
-                crate::render::ui::stepper_f32(ui, &mut safety.depth_alarm_m, 0.5, 0.5..=50.0, 1, " m");
+                let mut shown = depth.from_metres(safety.depth_alarm_m as f64);
+                let most = depth.from_metres(50.0);
+                if crate::render::ui::stepper(ui, &mut shown, 0.5, 0.5..=most, 1, &format!(" {}", depth.label())) {
+                    safety.depth_alarm_m = (shown / depth.from_metres(1.0)) as f32;
+                }
             });
             ui.label(
-                RichText::new(match watch.depth_m {
-                    Some(d) => format!("Sounder now: {d:.1} m under the boat"),
+                RichText::new(match watch.depth {
+                    Some(d) if d.below_keel => format!("Sounder now: {} under the keel", depth.text(d.metres)),
+                    Some(d) => format!("Sounder now: {} under the sounder itself; the keel may be deeper", depth.text(d.metres)),
                     None => "No depth from the boat — the shallow alarm needs a sounder on Signal K".into(),
                 })
                 .weak(),
@@ -469,6 +488,13 @@ pub fn window(
 fn background_note(ui: &mut egui::Ui) {
     if cfg!(target_os = "android") {
         ui.label("Keep Manx on the screen: Android may stop it in the background, and its alarms with it.");
+    }
+}
+
+/// Found out now, not when it should have rung.
+fn no_sound(ui: &mut egui::Ui, watch: &WatchState<'_>) {
+    if watch.sound_fails {
+        ui.label(RichText::new(NO_SOUND).strong().color(mob_red()));
     }
 }
 
@@ -499,9 +525,13 @@ pub fn anchor_window(
                     Some(d) => format!("Watching: {d:.0} m from the anchor, circle {:.0} m", a.radius_m),
                     None => format!("Watching a {:.0} m circle — no position fix", a.radius_m),
                 });
-                if ui.button("Anchor is up — stop watching").clicked() {
+                // Where "Anchor here" was a moment ago.
+                let ask = crate::render::ui::AskTwice::new("anchor-up");
+                let up = if ask.armed(ctx) { "Tap again to stop watching" } else { "Anchor is up — stop watching" };
+                if ui.button(up).clicked() && ask.tapped(ctx) {
                     actions.push(UiAction::AnchorUp);
                 }
+                no_sound(ui, watch);
                 background_note(ui);
             }
             None => {

@@ -4,6 +4,7 @@
 //! and x-wrap handling for dateline crossing.
 
 pub mod clip;
+mod cover;
 pub mod builder;
 pub mod scene;
 pub mod cache;
@@ -305,6 +306,16 @@ pub fn zoom_from_camera_raw(meters_per_pixel: f32) -> f64 {
     z.clamp(MIN_TILE_Z as f64, 18.0)
 }
 
+/// The tile level for a zoom, from the level now shown: it changes only once
+/// the zoom is well past the middle between two, and then at once, however
+/// far the zoom has jumped. `current` 0 is none yet.
+pub fn level_for(current: u8, raw: f64) -> u8 {
+    if current != 0 && (raw - current as f64).abs() <= 0.6 {
+        return current;
+    }
+    raw.round().clamp(MIN_TILE_Z as f64, 18.0) as u8
+}
+
 /// Meters per pixel at a given zoom level
 pub fn meters_per_pixel(z: u8) -> f64 {
     WORLD_WIDTH / (256.0 * (1u64 << z) as f64)
@@ -447,6 +458,19 @@ pub fn visible_tiles_lod(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A jump from the harbour to the whole sea is one step, not one a
+    /// frame: nobody asks for the frames between.
+    #[test]
+    fn the_tile_level_follows_the_zoom_at_once_and_does_not_flutter() {
+        assert_eq!(level_for(0, 12.4), 12);
+        assert_eq!(level_for(12, 12.59), 12);
+        assert_eq!(level_for(12, 12.61), 13);
+        assert_eq!(level_for(13, 12.41), 13);
+        assert_eq!(level_for(16, 7.2), 7);
+        assert_eq!(level_for(5, 18.0), 18);
+        assert_eq!(level_for(5, 0.0), MIN_TILE_Z);
+    }
 
     #[test]
     fn tile_bounds_roundtrip() {

@@ -67,17 +67,9 @@ pub(super) fn fetch_kept<T>(
         // Out of reach of a network, a plan should not wait a minute to
         // find out.
         .timeout_connect(Some(std::time::Duration::from_secs(8)))
-        // A refusal comes with its reason in the body.
-        .http_status_as_error(false)
         .build()
         .into();
-    let text = agent
-        .get(url)
-        .call()
-        .map_err(|e| super::net_error(&e))?
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| super::net_error(&e))?;
+    let text = super::get_text(&agent, url)?;
     let answer = read(&text)?;
     let _ = std::fs::create_dir_all(cache_dir).and_then(|_| crate::paths::write_whole(&kept, text.as_bytes()));
     Ok(answer)

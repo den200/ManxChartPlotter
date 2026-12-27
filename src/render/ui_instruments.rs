@@ -311,7 +311,12 @@ fn status_dot(ui: &mut egui::Ui, view: &mut InstrumentView) {
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     ui.painter().circle_filled(rect.center(), 5.0, colour);
-    if response.on_hover_text(view.status.clone()).clicked() {
+    let mut clicked = response.on_hover_text(view.status.clone()).clicked();
+    // A colour alone says little, and there is no hovering with a finger.
+    if view.active && !view.connected {
+        clicked |= ui.add(egui::Label::new(RichText::new("No link").color(colour)).sense(Sense::click())).clicked();
+    }
+    if clicked {
         view.open = true;
     }
 }
@@ -330,7 +335,7 @@ fn tile(
     let strong = ui.visuals().strong_text_color();
 
     let reading = vessel.get(path);
-    let stale = reading.map(|r| r.is_stale()).unwrap_or(false);
+    let stale = reading.is_some_and(|r| r.age() > crate::signalk::state::stale_after(path));
 
     // Label, quiet and above.
     painter.text(
@@ -586,8 +591,9 @@ fn wind_rose(ui: &mut egui::Ui, vessel: &Vessel, view: &InstrumentView, side: f3
     // the boat sends.
     let twa = ["environment.wind.angleTrueWater", "environment.wind.angleTrueGround"]
         .into_iter()
-        .find(|p| vessel.get(p).is_some())
-        .unwrap_or("environment.wind.angleTrueWater");
+        // The one still arriving, if either is.
+        .min_by_key(|p| vessel.get(p).map_or(2, |r| i32::from(r.is_stale())))
+        .unwrap_or_default();
 
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
     let painter = ui.painter();

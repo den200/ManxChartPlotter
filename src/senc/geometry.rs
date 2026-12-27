@@ -555,7 +555,7 @@ impl AreaGeometry {
     pub fn resolve_rings_excluding(
         &self,
         edge_table: &EdgeTable,
-        exclude: &std::collections::HashSet<u32>,
+        exclude: &std::collections::HashSet<EdgeKey>,
     ) -> Vec<Vec<[f32; 2]>> {
         self.resolve_rings_impl(edge_table, Some(exclude))
     }
@@ -563,89 +563,9 @@ impl AreaGeometry {
     fn resolve_rings_impl(
         &self,
         edge_table: &EdgeTable,
-        exclude: Option<&std::collections::HashSet<u32>>,
+        exclude: Option<&std::collections::HashSet<EdgeKey>>,
     ) -> Vec<Vec<[f32; 2]>> {
-        if self.edge_refs.is_empty() {
-            return Vec::new();
-        }
-
-        let mut rings = Vec::new();
-        let mut current: Vec<[f32; 2]> = Vec::new();
-        let mut prev_end_node: Option<u32> = None;
-
-        for edge_ref in &self.edge_refs {
-            // Drop edges owned by a higher-priority feature (e.g. the coast):
-            // break the current polyline so the segment is simply not emitted.
-            if let Some(ex) = exclude {
-                if ex.contains(&edge_ref.index()) {
-                    if current.len() >= 2 {
-                        rings.push(std::mem::take(&mut current));
-                    } else {
-                        current.clear();
-                    }
-                    prev_end_node = None;
-                    continue;
-                }
-            }
-
-            let (start_id, end_id) = if edge_ref.is_reversed() {
-                (edge_ref.end_node, edge_ref.start_node)
-            } else {
-                (edge_ref.start_node, edge_ref.end_node)
-            };
-
-            if prev_end_node.is_some() && prev_end_node != Some(start_id) && !current.is_empty() {
-                if current.len() >= 2 {
-                    rings.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
-                }
-            }
-
-            match edge_table.get_edge(edge_ref.index()) {
-                Some(verts) if !verts.is_empty() => {
-                    let iter: Box<dyn Iterator<Item = [f32; 2]>> = if edge_ref.is_reversed() {
-                        Box::new(verts.iter().rev().copied())
-                    } else {
-                        Box::new(verts.iter().copied())
-                    };
-                    for (j, p) in iter.enumerate() {
-                        if j == 0 && current.last() == Some(&p) {
-                            continue;
-                        }
-                        current.push(p);
-                    }
-                }
-                Some(verts) if verts.is_empty() => {
-                    let (first_node, last_node) = if edge_ref.is_reversed() {
-                        (edge_ref.end_node, edge_ref.start_node)
-                    } else {
-                        (edge_ref.start_node, edge_ref.end_node)
-                    };
-
-                    if let (Some(p0), Some(p1)) = (
-                        edge_table.get_node(first_node),
-                        edge_table.get_node(last_node)
-                    ) {
-                        if current.last() != Some(&p0) {
-                            current.push(p0);
-                        }
-                        if p0 != p1 && current.last() != Some(&p1) {
-                            current.push(p1);
-                        }
-                    }
-                }
-                _ => {}
-            }
-
-            prev_end_node = Some(end_id);
-        }
-
-        if current.len() >= 2 {
-            rings.push(current);
-        }
-
-        rings
+        chain_edges(&self.edge_refs, edge_table, exclude)
     }
 }
 
@@ -768,6 +688,71 @@ impl EdgeRef {
     pub fn index(&self) -> u32 {
         self.edge_index.unsigned_abs()
     }
+
+    /// The same for every feature that uses this edge. An edge without
+    /// points of its own is number 0 in a SENC; its nodes tell it apart.
+    pub fn key(&self) -> EdgeKey {
+        match self.index() {
+            0 => (0, self.start_node.min(self.end_node), self.start_node.max(self.end_node)),
+            n => (n, 0, 0),
+        }
+    }
+}
+
+/// See [`EdgeRef::key`].
+pub type EdgeKey = (u32, u32, u32);
+
+/// A feature's edges as lines, each from its first node through its own
+/// points to its last, joined where one ends at the node the next begins.
+///
+/// As OpenCPN draws them (`s57chart::AssembleLineGeometry`): the points in
+/// the edge table are only those between the nodes, and an edge that is not
+/// in the table is the straight line between its nodes.
+fn chain_edges(
+    edges: &[EdgeRef],
+    table: &EdgeTable,
+    exclude: Option<&std::collections::HashSet<EdgeKey>>,
+) -> Vec<Vec<[f32; 2]>> {
+    let mut lines = Vec::new();
+    let mut current: Vec<[f32; 2]> = Vec::new();
+    let mut at_node = None;
+    for edge in edges {
+        let mut points = table.get_edge(edge.index()).cloned().unwrap_or_default();
+        if edge.is_reversed() {
+            points.reverse();
+        }
+        // The nodes are listed in the order travelled. Not every chart
+        // maker's program keeps to that, and the points tell.
+        let (mut first, mut last) = (edge.start_node, edge.end_node);
+        let swapped = match (points.first(), points.last(), table.get_node(first), table.get_node(last)) {
+            (Some(p), Some(q), Some(a), Some(b)) => apart(*p, b) + apart(*q, a) < apart(*p, a) + apart(*q, b),
+            _ => at_node == Some(last) && at_node != Some(first),
+        };
+        if swapped {
+            std::mem::swap(&mut first, &mut last);
+        }
+        let ends = (table.get_node(first), table.get_node(last));
+        let known = !points.is_empty() || matches!(ends, (Some(_), Some(_)));
+        let wanted = known && !exclude.is_some_and(|x| x.contains(&edge.key()));
+        if !wanted || at_node != Some(first) {
+            lines.push(std::mem::take(&mut current));
+        }
+        at_node = wanted.then_some(last);
+        if wanted {
+            for p in ends.0.into_iter().chain(points).chain(ends.1) {
+                if current.last() != Some(&p) {
+                    current.push(p);
+                }
+            }
+        }
+    }
+    lines.push(current);
+    lines.retain(|line| line.len() >= 2);
+    lines
+}
+
+fn apart(a: [f32; 2], b: [f32; 2]) -> f32 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 impl LineGeometry {
@@ -831,88 +816,7 @@ impl LineGeometry {
     /// (prev_end_node == current_start_node), and start a new polyline when
     /// connectivity breaks. This prevents spurious diagonal lines.
     pub fn resolve(&self, edge_table: &EdgeTable) -> Vec<Vec<[f32; 2]>> {
-        let mut polylines = Vec::new();
-        let mut current: Vec<[f32; 2]> = Vec::new();
-        let mut prev_end_node: Option<u32> = None;
-
-        for edge_ref in &self.edge_refs {
-            // Account for edge direction when determining node connectivity
-            let (start_id, end_id) = if edge_ref.is_reversed() {
-                (edge_ref.end_node, edge_ref.start_node)
-            } else {
-                (edge_ref.start_node, edge_ref.end_node)
-            };
-
-            // KEY: Split when connectivity breaks (QuteNav pattern)
-            if prev_end_node.is_some() && prev_end_node != Some(start_id) && !current.is_empty() {
-                if current.len() >= 2 {
-                    polylines.push(std::mem::take(&mut current));
-                } else {
-                    current.clear();
-                }
-            }
-
-            match edge_table.get_edge(edge_ref.index()) {
-                Some(verts) if !verts.is_empty() => {
-                    // Normal edge with vertices
-                    let iter: Box<dyn Iterator<Item = [f32; 2]>> = if edge_ref.is_reversed() {
-                        Box::new(verts.iter().rev().copied())
-                    } else {
-                        Box::new(verts.iter().copied())
-                    };
-                    for (j, p) in iter.enumerate() {
-                        // Skip duplicate joint vertex
-                        if j == 0 && current.last() == Some(&p) {
-                            continue;
-                        }
-                        current.push(p);
-                    }
-                }
-                Some(verts) if verts.is_empty() => {
-                    // Edge exists but has 0 intermediate vertices - use node positions
-                    let (first_node, last_node) = if edge_ref.is_reversed() {
-                        (edge_ref.end_node, edge_ref.start_node)
-                    } else {
-                        (edge_ref.start_node, edge_ref.end_node)
-                    };
-
-                    if let (Some(p0), Some(p1)) = (
-                        edge_table.get_node(first_node),
-                        edge_table.get_node(last_node)
-                    ) {
-                        // Log but don't skip long zero-vertex edges - they may be legitimate
-                        // straight segments (e.g., breakwaters, piers)
-                        #[cfg(debug_assertions)]
-                        {
-                            let dist = ((p1[0]-p0[0]).powi(2) + (p1[1]-p0[1]).powi(2)).sqrt();
-                            if dist > 100.0 {
-                                log::trace!("Long zero-vertex edge: {:.0}m from node {} to {}",
-                                           dist, first_node, last_node);
-                            }
-                        }
-                        // Add start node (skip if duplicate of last vertex)
-                        if current.last() != Some(&p0) {
-                            current.push(p0);
-                        }
-                        // Add end node (skip if duplicate)
-                        if p0 != p1 && current.last() != Some(&p1) {
-                            current.push(p1);
-                        }
-                    }
-                }
-                _ => {
-                    // Edge not found - skip silently
-                }
-            }
-
-            prev_end_node = Some(end_id);
-        }
-
-        // Don't forget the last polyline
-        if current.len() >= 2 {
-            polylines.push(current);
-        }
-        polylines
+        chain_edges(&self.edge_refs, edge_table, None)
     }
 
     /// Resolve and return polylines in global Mercator coordinates.
@@ -1160,6 +1064,31 @@ fn stitch_closed_rings(fragments: Vec<Vec<[f32; 2]>>) -> Vec<Vec<[f32; 2]>> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The points in a SENC's edge table leave out the nodes at the ends,
+    /// and an edge with no points in between is not in the table at all
+    /// (OpenCPN: `CreateSENCVectorEdgeTableRecord200`, `AssembleLineGeometry`).
+    #[test]
+    fn lines_run_from_node_to_node() {
+        let table = EdgeTable {
+            edges: [(7, vec![[10.0, 0.0], [20.0, 0.0]]), (8, vec![[50.0, 0.0], [40.0, 0.0]])].into(),
+            nodes: [(1, [0.0, 0.0]), (2, [30.0, 0.0]), (3, [60.0, 0.0]), (4, [60.0, 9.0])].into(),
+        };
+        let edge = |start_node, edge_index, end_node, reversed| EdgeRef { start_node, edge_index, end_node, reversed };
+        let line = |edge_refs| LineGeometry { extent: BBox::default(), edge_refs }.resolve(&table);
+        let all = vec![vec![[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [30.0, 0.0], [40.0, 0.0], [50.0, 0.0], [60.0, 0.0], [60.0, 9.0]]];
+        // Edge 8 was digitised the other way.
+        assert_eq!(line(vec![edge(1, 7, 2, None), edge(2, -8, 3, None), edge(3, 0, 4, None)]), all);
+        // Its nodes listed in the order it was digitised instead.
+        assert_eq!(line(vec![edge(1, 7, 2, Some(false)), edge(3, 8, 2, Some(true)), edge(3, 0, 4, Some(false))]), all);
+        // An edge nothing is known of is a gap, not a straight line.
+        let broken = line(vec![edge(1, 7, 2, None), edge(2, 99, 5, None), edge(3, 0, 4, None)]);
+        assert_eq!(broken, vec![all[0][..4].to_vec(), all[0][6..].to_vec()]);
+        // Left out for the coast, by its nodes where it has no number.
+        let coast = [edge(4, 0, 3, None).key()].into();
+        let area = vec![edge(2, -8, 3, None), edge(3, 0, 4, None)];
+        assert_eq!(chain_edges(&area, &table, Some(&coast)), vec![all[0][3..7].to_vec()]);
+    }
 
     #[test]
     fn stitch_joins_fragments_into_a_ring() {

@@ -112,7 +112,7 @@ pub fn read_charts(
     use crate::tiles::builder::{ChartCache, CoverageCache, TileBuilder};
 
     let mut keys = crate::decrypt::KeyStore::new();
-    let _ = keys.load_keylists_in_dir(chart_dir);
+    let _ = keys.load_chart_folder(chart_dir);
     let mut decryptor = crate::cache::CachedDecryptor::open("license");
     let catalog =
         ChartCatalog::from_chart_folder(chart_dir, &keys, &mut decryptor).map_err(|e| e.to_string())?;

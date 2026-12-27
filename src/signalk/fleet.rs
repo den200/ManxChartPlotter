@@ -315,21 +315,23 @@ impl Fleet {
         // The server's clock first: what this delta's timestamps say about
         // everything already held is settled before its values go in.
         let mut older = Duration::ZERO;
-        let lates: Vec<Duration> = delta
-            .updates
-            .iter()
-            .map(|u| match u.sent {
-                Some(sent) => {
-                    // By path as well: the server stamps what it only
-                    // remembers under the same source as what is live.
-                    let source = format!("{} {}", u.source.as_deref().unwrap_or(""), u.path);
-                    let (late, by) = self.clock.late(&source, sent, now_utc, now);
-                    older += by;
-                    late
-                }
-                None => Duration::ZERO,
-            })
-            .collect();
+        let mut lates: Vec<Duration> = Vec::with_capacity(delta.updates.len());
+        for u in &delta.updates {
+            let Some(sent) = u.sent else {
+                lates.push(Duration::ZERO);
+                continue;
+            };
+            // By path as well: the server stamps what it only
+            // remembers under the same source as what is live.
+            let source = format!("{} {}", u.source.as_deref().unwrap_or(""), u.path);
+            let (late, by) = self.clock.late(&source, sent, now_utc, now);
+            older += by;
+            // The values before this one in the same message too.
+            for (earlier, _) in lates.iter_mut().zip(&delta.updates).filter(|(_, u)| u.sent.is_some()) {
+                *earlier += by;
+            }
+            lates.push(late);
+        }
         if older > Duration::ZERO {
             self.own.age_stamped(older);
             for target in self.targets.values_mut() {
@@ -365,7 +367,12 @@ impl Fleet {
     /// that only shrinks when a *different* vessel reports would keep a lone
     /// ghost for ever on a quiet sea.
     pub fn forget_stale(&mut self) {
-        self.targets.retain(|_, t| t.silent_for() <= FORGET_AFTER);
+        // Our own transponder, heard by our own receiver, is no traffic: a
+        // server that knows the boat by another name files it as a ship, for
+        // ever on collision course.
+        let own = self.own.text("mmsi").map(str::to_owned);
+        self.targets
+            .retain(|_, t| t.silent_for() <= FORGET_AFTER && (own.is_none() || t.mmsi() != own.as_deref()));
     }
 
     pub fn len(&self) -> usize {
@@ -697,6 +704,21 @@ mod tests {
 
     /// A vessel identified by a Signal K uuid has no MMSI to show, and its
     /// uuid — long enough to pass for one — must not be shown as one.
+    #[test]
+    fn our_own_transponder_is_not_a_ship() {
+        let mut fleet = Fleet::default();
+        fleet.set_self_context("vessels.urn:mrn:signalk:uuid:b7590868".into());
+        for (context, body) in [
+            ("vessels.urn:mrn:signalk:uuid:b7590868", r#"{"path":"","value":{"mmsi":"219000001"}}"#),
+            (SHIP, POSITION),
+            ("vessels.urn:mrn:imo:mmsi:219000002", POSITION),
+        ] {
+            fleet.apply(&stamped(Some(context), "2026-01-01T00:00:00Z", body));
+        }
+        fleet.forget_stale();
+        assert_eq!(fleet.targets().map(|t| t.mmsi().unwrap()).collect::<Vec<_>>(), ["219000002"]);
+    }
+
     #[test]
     fn a_uuid_context_is_not_an_mmsi() {
         let mut fleet = Fleet::default();

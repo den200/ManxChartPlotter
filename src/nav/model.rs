@@ -349,9 +349,18 @@ impl Route {
                     .unwrap_or_default();
                 let (distance_nm, initial_bearing_deg) =
                     leg_measure(kind, a.position, b.position);
+                // The times and wind of a leg are of that leg: with a mark
+                // moved it is another.
+                let same = |l: &&Leg| {
+                    let turned = (l.initial_bearing_deg - initial_bearing_deg + 180.0).rem_euclid(360.0) - 180.0;
+                    // Great circle or rhumb line, it is the same leg.
+                    let slack = (0.01 * distance_nm).max(0.05);
+                    (l.distance_nm - distance_nm).abs() < slack && (turned.to_radians() * distance_nm).abs() < slack
+                };
                 let plan = old
                     .iter()
                     .find(|l| l.from == from && l.to == to)
+                    .filter(same)
                     .and_then(|l| l.plan.clone());
                 Some(Leg {
                     from,

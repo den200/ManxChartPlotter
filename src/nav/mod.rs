@@ -57,8 +57,54 @@ pub fn net_error(e: &ureq::Error) -> String {
     }
 }
 
+/// An answer from Open-Meteo. A refusal comes with its reason in the body,
+/// and that is what is said; without one, what the status means.
+pub(crate) fn get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    let mut answer = agent
+        .get(url)
+        .config()
+        .http_status_as_error(false)
+        .build()
+        .call()
+        .map_err(|e| net_error(&e))?;
+    let status = answer.status();
+    let text = answer.body_mut().read_to_string().map_err(|e| net_error(&e));
+    if status.is_success() {
+        return text;
+    }
+    let reason = text.ok().and_then(|t| {
+        let answer: serde_json::Value = serde_json::from_str(&t).ok()?;
+        Some(answer.get("reason")?.as_str()?.trim_end_matches('.').to_string())
+    });
+    Err(reason.unwrap_or_else(|| net_error(&ureq::Error::StatusCode(status.as_u16()))))
+}
+
 #[cfg(test)]
 mod net_error_tests {
+    /// The service says why it refuses; that is worth more than "400".
+    #[test]
+    fn a_refusal_is_told_in_the_services_own_words() {
+        use std::io::{Read, Write};
+        let ask = |status: &str, body: &str| {
+            let answer = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/", server.local_addr().unwrap());
+            let serve = std::thread::spawn(move || {
+                let (mut s, _) = server.accept().unwrap();
+                let _ = s.read(&mut [0; 2048]);
+                s.write_all(answer.as_bytes()).unwrap();
+            });
+            let agent: ureq::Agent = ureq::Agent::config_builder().proxy(None).build().into();
+            let got = super::get_text(&agent, &url);
+            serve.join().unwrap();
+            got
+        };
+        let no = r#"{"error":true,"reason":"Too many places at once"}"#;
+        assert_eq!(ask("400 Bad", no).unwrap_err(), "Too many places at once");
+        assert!(ask("503 No", "no").unwrap_err().contains("out of order"));
+        assert_eq!(ask("200 OK", "hi").unwrap(), "hi");
+    }
+
     /// RFC 6585: 429 is too many requests; RFC 9110: 5xx is the server's fault.
     #[test]
     fn a_failed_download_is_told_in_plain_words() {

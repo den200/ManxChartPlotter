@@ -16,11 +16,12 @@ use crate::render::text::SoundingInstance;
 use crate::render::{build_line_vertices_multi_indexed, LineVertex};
 use crate::render::{HJust, TextParams, VJust};
 use crate::s52::{
-    depare02_color_token, depcnt02_selected, light_render_info, light_sector_info, litdsn01, sndfrm02,
+    depcnt02_selected, light_render_info, light_sector_info, litdsn01, sndfrm02,
     DisplayCategory, GeometryType, LinePattern, LineStyleKey, LineStyleTable, RenderInstruction,
     S52Engine,
 };
 
+use super::cover::Finer;
 use super::clip::{clip_polyline, clip_polyline_arc, clip_triangle, outcode, triangulate_fan};
 use super::{LineBatchKey, TileBounds, TileId};
 use crate::senc::BBoxTileRelation;
@@ -1002,14 +1003,7 @@ impl<'a> TileBuilder<'a> {
                             .map(|p| [ctx.ref_mx + p[0] as f64, ctx.ref_my + p[1] as f64])
                             .collect();
                         let clipped = clip_polyline(&global, &bounds);
-                        let clipped = if detailed_coverages.is_empty() {
-                            clipped
-                        } else {
-                            clipped
-                                .into_iter()
-                                .flat_map(|poly| mask_polyline_by_coverage(&poly, &detailed_coverages))
-                                .collect()
-                        };
+                        let clipped = cut(&Finer::new(&detailed_coverages, &bounds), clipped);
                         if clipped.iter().any(|poly| poly.len() >= 2) {
                             drew = true;
                             break;
@@ -1229,6 +1223,11 @@ impl<'a> TileBuilder<'a> {
 
         for (chart_index, ctx) in loaded_charts.iter().enumerate() {
             let detailed_coverages = collect_more_detailed_coverages(&loaded_charts, chart_index);
+            // Not the world basemap's: see below.
+            let finer = match crate::s57::basemap::is_basemap(&ctx.info.path) {
+                true => Finer::none(),
+                false => Finer::new(&detailed_coverages, &bounds),
+            };
 
             // Never the world basemap: a chart's coverage says where it has
             // data, not that anything of it is drawn at this zoom — NOAA
@@ -1304,7 +1303,7 @@ impl<'a> TileBuilder<'a> {
                     &mut all_area_ranges,
                     &mut lc_polylines,
                     &detailed_coverages,
-                    &ctx.coverage_triangles,
+                    &finer,
                     is_background,
                 );
                 if log::log_enabled!(log::Level::Debug) {
@@ -1335,6 +1334,7 @@ impl<'a> TileBuilder<'a> {
                         &mut polylines_by_key,
                         &mut lc_polylines,
                         &detailed_coverages,
+                        &finer,
                         is_background,
                         &mut label_candidates,
                     );
@@ -1728,15 +1728,9 @@ impl<'a> TileBuilder<'a> {
         all_area_ranges: &mut Vec<(u8, bool, usize, usize, usize, usize)>,
         lc_polylines: &mut LcPolylines,
         detailed_coverages: &[[[f64; 2]; 3]],
-        // The chart's own M_COVR rings. Reported by `--dump-scene` so a chart
-        // painting outside its declared coverage is visible; not used to gate
-        // drawing, because doing that correctly needs geometry clipped to the
-        // ring, and both cheaper tests (feature centroid, extent overlap)
-        // measured *worse* against the reference than drawing everything.
-        coverage_triangles: &[[[f64; 2]; 3]],
+        finer: &Finer,
         is_background: bool,
     ) -> AreaBuildStats {
-        let _ = coverage_triangles;
         let mut stats = AreaBuildStats::default();
         let mut logged_first_bbox = false;
         let before_verts = packet.area_vertices.len();
@@ -1865,19 +1859,8 @@ impl<'a> TileBuilder<'a> {
                     )
                 };
 
-                // OpenCPN's quilting hides no-data (NODTA) and incompletely-surveyed
-                // (PRTSUR01) fills only where a more detailed chart actually covers
-                // the feature — not whenever *any* detailed overlay is present in the
-                // tile. Check the feature centroid against detailed coverages so a
-                // partially-overlapped low-scale polygon still renders where it isn't
-                // superseded.
-                if (has_nodata_fill || has_prtsur01)
-                    && !detailed_coverages.is_empty()
-                    && point_in_any_triangle([cx, cy], &detailed_coverages)
-                {
-                    continue;
-                }
-                // Coverage does not mask: the quilt is resolved by draw order.
+                // Coverage does not mask the depths and the land: the quilt is
+                // resolved by draw order. What goes over them is cut below.
                 // Foreground areas at the same priority naturally overwrite background
                 // (they appear later in the vertex buffer, and depth test is LessEqual).
 
@@ -2180,12 +2163,25 @@ impl<'a> TileBuilder<'a> {
                         chart,
                         geom,
                         bounds,
+                        finer,
                         packet,
                         ref_mx,
                         ref_my,
                         feature_priority,
                         is_background,
                     );
+                }
+
+                // Over a finer chart nothing of this one shows but the depths
+                // and the land beneath it (S-52 priorities 0 and 1), and of
+                // those not the claim that nothing is known there.
+                if !finer.is_empty() && (feature_priority >= 2 || has_nodata_fill || has_prtsur01) {
+                    cut_away(finer, bounds, &mut packet.area_vertices, vert_start, |v| (v.position, v.shade), |v, position, shade| {
+                        AreaVertex { position, shade, ..v }
+                    });
+                    cut_away(finer, bounds, &mut packet.pattern_vertices, pat_start, |v| (v.position, 0.0), |v, position, _| {
+                        crate::render::PatternVertex { position, ..v }
+                    });
                 }
 
                 // Track vertex range and priority for this feature
@@ -2316,7 +2312,7 @@ impl<'a> TileBuilder<'a> {
                         close_open_ring_if_rounding_gap(&mut global);
                         if !lc_keys.is_empty() {
                             let lc_ring = lc_direction(global.clone());
-                            for (segment, start_arc) in clip_polyline_arc(&lc_ring, bounds) {
+                            for (segment, start_arc) in cut_arc(finer, clip_polyline_arc(&lc_ring, bounds)) {
                                 if segment.len() < 2 {
                                     continue;
                                 }
@@ -2332,7 +2328,9 @@ impl<'a> TileBuilder<'a> {
                                 }
                             }
                         }
+                        // The outline of a whole chart is not of the chart's making.
                         let clipped = clip_polyline(&global, bounds);
+                        let clipped = if draw_chart_outline { clipped } else { cut(finer, clipped) };
                         for segment in clipped {
                             if segment.len() < 2 {
                                 continue;
@@ -2413,7 +2411,7 @@ impl<'a> TileBuilder<'a> {
                         }
                         let text_value =
                             get_text_for_attribute(feature, attribute, format.as_deref());
-                        if let Some(text) = text_value {
+                        if let Some(text) = text_value.filter(|_| finer.is_empty() || !point_in_any_triangle([cx, cy], detailed_coverages)) {
                             let padding_m = 500.0 * self.view_meters_per_pixel as f64;
                             if cx >= bounds.min_x - padding_m
                                 && cx <= bounds.max_x + padding_m
@@ -2457,6 +2455,7 @@ impl<'a> TileBuilder<'a> {
         chart: &ChartData,
         geom: &crate::senc::AreaGeometry,
         bounds: &TileBounds,
+        finer: &Finer,
         packet: &mut TilePacket,
         ref_mx: f64,
         ref_my: f64,
@@ -2494,7 +2493,7 @@ impl<'a> TileBuilder<'a> {
             return;
         }
 
-        let local_polylines: Vec<Vec<[f32; 2]>> = polylines
+        let local_polylines: Vec<Vec<[f32; 2]>> = cut(finer, polylines)
             .into_iter()
             .map(|line| {
                 line.into_iter()
@@ -2544,7 +2543,7 @@ impl<'a> TileBuilder<'a> {
         &self,
         chart: &ChartData,
         geom: &crate::senc::AreaGeometry,
-        coast_edges: &HashSet<u32>,
+        coast_edges: &HashSet<crate::senc::EdgeKey>,
         bounds: &TileBounds,
         packet: &mut TilePacket,
         ref_mx: f64,
@@ -2713,6 +2712,7 @@ impl<'a> TileBuilder<'a> {
         polylines_by_key: &mut HashMap<LineBatchKey, Vec<Vec<[f32; 2]>>>,
         lc_polylines: &mut LcPolylines,
         detailed_coverages: &[[[f64; 2]; 3]],
+        finer: &Finer,
         is_background: bool,
         label_candidates: &mut Vec<TextParams>,
     ) -> LineBuildStats {
@@ -2773,9 +2773,6 @@ impl<'a> TileBuilder<'a> {
 
             if let Some(ref geom) = feature.line_geometry {
                 stats.with_geometry += 1;
-
-                // No coverage masking: the bg/fg split puts coarser charts
-                // under finer ones and draw order settles it.
 
                 let acronym = s57_code_to_acronym(feature.type_code);
 
@@ -2893,7 +2890,7 @@ impl<'a> TileBuilder<'a> {
                         let (ref_mx, ref_my) = crate::tiles::latlon_to_mercator(info.ref_lat, info.ref_lon);
                         let polylines_global: Vec<Vec<[f64; 2]>> =
                             geom.resolve_global(&chart.edge_table, info.ref_lat, info.ref_lon);
-                        let label_positions: Vec<(f64, f64)> = if polylines_global.is_empty() {
+                        let mut label_positions: Vec<(f64, f64)> = if polylines_global.is_empty() {
                             // Fallback: extent center
                             let ext = &geom.extent;
                             vec![(
@@ -2914,6 +2911,9 @@ impl<'a> TileBuilder<'a> {
                             );
                         }
 
+                        if !finer.is_empty() {
+                            label_positions.retain(|&(x, y)| !point_in_any_triangle([x, y], detailed_coverages));
+                        }
                         for instr in &resolved.instructions {
                             if let RenderInstruction::Text {
                                 attribute,
@@ -3036,12 +3036,10 @@ impl<'a> TileBuilder<'a> {
                     let clipped_segments = if non_lc_keys.is_empty() {
                         Vec::new()
                     } else {
-                        clip_polyline(&polyline, bounds)
+                        cut(finer, clip_polyline(&polyline, bounds))
                     };
 
                     for segment in clipped_segments {
-                        // No coverage masking: draw order resolves the quilt.
-
                         // Douglas-Peucker simplification: drop sub-pixel detail
                         let segment = super::clip::simplify_polyline(&segment, simplify_eps);
                         if segment.len() < 2 {
@@ -3088,7 +3086,7 @@ impl<'a> TileBuilder<'a> {
                     // line, and run in the direction the symbols face.
                     if feature_lc_info.is_some() {
                         let lc_line = lc_direction(polyline);
-                        for (segment, start_arc) in clip_polyline_arc(&lc_line, bounds) {
+                        for (segment, start_arc) in cut_arc(finer, clip_polyline_arc(&lc_line, bounds)) {
                             let segment = super::clip::simplify_polyline(&segment, simplify_eps);
                             if segment.len() < 2 {
                                 continue;
@@ -3703,7 +3701,7 @@ impl<'a> TileBuilder<'a> {
     ///
     /// Returns None for features that should be skipped (transparent).
     /// Extract area color index from already-resolved instructions.
-    /// Handles special cases (land, buildings, depth) with hardcoded tokens,
+    /// Handles special cases (land, buildings) with hardcoded tokens,
     /// then falls back to the first AC instruction in the resolved list.
     fn extract_area_color_index(
         &self,
@@ -3711,16 +3709,13 @@ impl<'a> TileBuilder<'a> {
         engine: &S52Engine,
         instructions: &[RenderInstruction],
     ) -> Option<u16> {
-        // Special cases with hardcoded color tokens
+        // Special cases with hardcoded color tokens. Not the depth areas:
+        // their procedure has chosen, also for one that states no depth.
         if feature.is_land() {
             return engine.get_color_index("LANDA");
         }
         if feature.object_class == ObjectClass::Building {
             return engine.get_color_index("CHBRN");
-        }
-        if feature.is_depth_area() {
-            let color_token = depare02_color_token(feature, &engine.settings);
-            return engine.get_color_index(color_token);
         }
 
         // General case: extract from first AC instruction (already CS-expanded)
@@ -3868,19 +3863,19 @@ fn sanitize_bitmap_text(input: &str) -> String {
 /// constructions (SLCONS). These edges are drawn at high priority as the coast;
 /// lower-priority area boundaries that share them are suppressed (OpenCPN's
 /// PrioritizeLineFeature shared-edge rule).
-fn collect_coast_edges(chart: &ChartData) -> HashSet<u32> {
+fn collect_coast_edges(chart: &ChartData) -> HashSet<crate::senc::EdgeKey> {
     let mut edges = HashSet::new();
     for feature in chart.areas() {
         if feature.is_land() {
             if let Some(geom) = &feature.area_geometry {
-                edges.extend(geom.edge_refs.iter().map(|e| e.index()));
+                edges.extend(geom.edge_refs.iter().map(|e| e.key()));
             }
         }
     }
     for feature in chart.lines() {
         if feature.is_coastline() || feature.is_shoreline_construction() {
             if let Some(geom) = &feature.line_geometry {
-                edges.extend(geom.edge_refs.iter().map(|e| e.index()));
+                edges.extend(geom.edge_refs.iter().map(|e| e.key()));
             }
         }
     }
@@ -3959,57 +3954,42 @@ fn relation_all_vertices_covered(
     any_vertex && all_covered
 }
 
-fn mask_polyline_by_coverage(
-    polyline: &[[f64; 2]],
-    coverage: &[[[f64; 2]; 3]],
-) -> Vec<Vec<[f64; 2]>> {
-    if coverage.is_empty() || polyline.len() < 2 {
-        return vec![polyline.to_vec()];
-    }
+/// Lines without what a finer chart covers.
+fn cut(finer: &Finer, lines: Vec<Vec<[f64; 2]>>) -> Vec<Vec<[f64; 2]>> {
+    lines.into_iter().flat_map(|l| finer.cut_line(l)).map(|(l, _)| l).collect()
+}
 
-    let mut kept: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut current: Vec<[f64; 2]> = Vec::new();
+/// The same for lines that carry symbols, which are counted off from where
+/// the line starts.
+fn cut_arc(finer: &Finer, lines: Vec<(Vec<[f64; 2]>, f64)>) -> Vec<(Vec<[f64; 2]>, f64)> {
+    lines
+        .into_iter()
+        .flat_map(|(l, start)| finer.cut_line(l).into_iter().map(move |(l, along)| (l, start + along)))
+        .collect()
+}
 
-    for window in polyline.windows(2) {
-        let a = window[0];
-        let b = window[1];
-        let midpoint = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        let quarter_a = [
-            a[0] + (b[0] - a[0]) * 0.25,
-            a[1] + (b[1] - a[1]) * 0.25,
-        ];
-        let quarter_b = [
-            a[0] + (b[0] - a[0]) * 0.75,
-            a[1] + (b[1] - a[1]) * 0.75,
-        ];
-
-        if point_in_any_triangle(a, coverage)
-            || point_in_any_triangle(b, coverage)
-            || point_in_any_triangle(midpoint, coverage)
-            || point_in_any_triangle(quarter_a, coverage)
-            || point_in_any_triangle(quarter_b, coverage)
-        {
-            if current.len() >= 2 {
-                kept.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
+/// Cut what a finer chart covers out of the triangles from `first` on.
+fn cut_away<V: Copy>(
+    finer: &Finer,
+    bounds: &TileBounds,
+    vertices: &mut Vec<V>,
+    first: usize,
+    read: impl Fn(&V) -> ([f32; 2], f32),
+    write: impl Fn(V, [f32; 2], f32) -> V,
+) {
+    let (ox, oy) = bounds.center();
+    let whole = vertices.split_off(first);
+    for tri in whole.chunks_exact(3) {
+        let corners = [0, 1, 2].map(|i| {
+            let (p, varies) = read(&tri[i]);
+            [p[0] as f64 + ox, p[1] as f64 + oy, varies as f64]
+        });
+        for piece in finer.cut_triangle(corners) {
+            for [x, y, varies] in piece {
+                vertices.push(write(tri[0], tile_relative([x, y], bounds), varies as f32));
             }
-            continue;
         }
-
-        if current.is_empty() {
-            current.push(a);
-        } else if current.last().copied() != Some(a) {
-            current.push(a);
-        }
-        current.push(b);
     }
-
-    if current.len() >= 2 {
-        kept.push(current);
-    }
-
-    kept
 }
 
 /// Whether `coverage` fills `rect`, sampled on a 17 × 17 lattice. Five
@@ -4410,7 +4390,7 @@ pub const NO_DATA_FINER_THAN: f64 = 2_000_000.0;
 /// Two triangles covering the whole tile in the given palette colour, at
 /// the lowest display priority, so any chart drawn in the tile covers them.
 /// A hair larger than the tile so neighbouring tiles leave no seam.
-fn no_data_quad(bounds: &TileBounds, color_index: u32) -> [AreaVertex; 6] {
+pub(super) fn no_data_quad(bounds: &TileBounds, color_index: u32) -> [AreaVertex; 6] {
     let hw = ((bounds.max_x - bounds.min_x) * 0.5 * 1.001) as f32;
     let hh = ((bounds.max_y - bounds.min_y) * 0.5 * 1.001) as f32;
     let v = |x: f32, y: f32| AreaVertex { position: [x, y], color_index, disp_prio: 0, shade: 0.0 };
@@ -4675,6 +4655,130 @@ mod tests {
         assert!(gone.len() >= 3 && gone.iter().all(|t| t.contains("Buoy")), "{gone:?}");
         assert!(off.iter().any(|t| t.starts_with("Fl ")), "lights stay: {off:?}");
         assert!(!off.iter().any(|t| t.contains("Buoy")), "{off:?}");
+    }
+
+    /// An object of this class with nothing said about it.
+    fn object_of(class: &str, kind: FeatureType) -> Feature {
+        let type_code = crate::senc::s57_acronym_to_code(class).unwrap();
+        Feature {
+            type_code,
+            object_class: ObjectClass::from_code(type_code),
+            feature_type: kind,
+            attributes: Default::default(),
+            area_geometry: None,
+            point_geometry: None,
+            line_geometry: None,
+            multipoint_geometry: None,
+        }
+    }
+
+    /// A harbour chart over the left half of a coarser one. In the left half
+    /// nothing of the coarser one shows over the harbour's own depths: not
+    /// its dredged channel, not its contour, not the name of its area. In
+    /// the right half, and where the depths lie beneath, all of it does.
+    #[test]
+    fn over_a_finer_chart_a_coarser_one_leaves_no_marks() {
+        use crate::senc::{AreaGeometry, BBox, EdgeTable, TriPrim, TriPrimType};
+        let tile = TileId::from_mercator(1_200_000.0, 7_500_000.0, 14);
+        let b = tile.bounds();
+        let (ref_lat, ref_lon) = crate::tiles::mercator_to_latlon(b.min_x, b.min_y);
+        let size = b.max_x - b.min_x;
+        // In fractions of the tile, from its south-west corner.
+        let boxed = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            let (sw, ne) = (
+                crate::tiles::mercator_to_latlon(b.min_x + x0 * size, b.min_y + y0 * size),
+                crate::tiles::mercator_to_latlon(b.min_x + x1 * size, b.min_y + y1 * size),
+            );
+            BBox { min_x: sw.1, min_y: sw.0, max_x: ne.1, max_y: ne.0 }
+        };
+        let object = |name: &str, kind: FeatureType, attrs: &[(&str, f64)]| {
+            let mut f = object_of(name, kind);
+            for (k, v) in attrs {
+                f.attributes.insert(k, AttributeValue::Float(*v));
+            }
+            f
+        };
+        let area = |name: &str, attrs: &[(&str, f64)], [x0, y0, x1, y1]: [f64; 4]| {
+            let mut f = object(name, FeatureType::Area, attrs);
+            let v = |x: f64, y: f64| [(x * size) as f32, (y * size) as f32];
+            f.area_geometry = Some(AreaGeometry {
+                extent: boxed(x0, y0, x1, y1),
+                triangles: vec![TriPrim {
+                    prim_type: TriPrimType::Triangles,
+                    vertices: vec![v(x0, y0), v(x1, y0), v(x1, y1), v(x0, y0), v(x1, y1), v(x0, y1)],
+                }],
+                edge_refs: Vec::new(),
+            });
+            f
+        };
+        let whole = [-0.1, -0.1, 1.1, 1.1];
+        let mut coverage = area("M_COVR", &[], [-0.1, -0.1, 0.5, 1.1]);
+        coverage.attributes.insert("CATCOV", AttributeValue::Integer(1));
+        let mut coarse_cover = coverage.clone();
+        coarse_cover.area_geometry = area("M_COVR", &[], whole).area_geometry;
+        let deep = [("DRVAL1", 10.0), ("DRVAL2", 20.0)];
+        let coarse = vec![
+            coarse_cover,
+            area("DEPARE", &deep, whole),
+            area("DRGARE", &[("DRVAL1", 3.0)], [0.2, 0.4, 0.8, 0.6]),
+        ];
+        let fine = vec![coverage, area("DEPARE", &deep, [-0.1, -0.1, 0.5, 1.1])];
+
+        let mut catalog = ChartCatalog::new();
+        let charts = ChartCache::default();
+        for (name, scale, features) in [("COARSE", 90_000, coarse), ("FINE", 12_000, fine)] {
+            let e = boxed(-0.1, -0.1, if name == "FINE" { 0.5 } else { 1.1 }, 1.1);
+            let extent = crate::senc::CellExtent { min_lat: e.min_y, max_lat: e.max_y, min_lon: e.min_x, max_lon: e.max_x };
+            let info = ChartInfo::new(format!("{name}.000").into(), name.into(), scale, extent, ref_lat, ref_lon);
+            let chart = Arc::new(ChartData { header: Default::default(), features, edge_table: EdgeTable::new() });
+            charts.lock().unwrap().insert(info.id, Arc::new(Mutex::new(Some(CachedChart { chart, senc_bytes: 1 }))));
+            catalog.charts.push(info);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let decryptor = Mutex::new(CachedDecryptor::s57_only_in(tmp.path().to_path_buf()));
+        let (keys, covers) = (KeyStore::new(), CoverageCache::default());
+        let engine = S52Engine::load(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/s52/chartsymbols.xml")).unwrap();
+        let packet = TileBuilder::with_cache(&catalog, &keys, &decryptor, &charts, &covers)
+            .with_view_params(crate::tiles::meters_per_pixel(14) as f32, 3.8, 512.0, 512.0, 0.0, 0.0)
+            .with_s52_engine(&engine)
+            .build_cpu(tile)
+            .unwrap();
+        // The coarse chart's dredged area is its only fill above priority 1.
+        let from = packet.bg_area_priority_offsets[2] as usize;
+        let (depths, dredged) = packet.bg_area_vertices.split_at(from);
+        let half = size / 2.0;
+        let covered: f64 = dredged
+            .chunks_exact(3)
+            .map(|t| {
+                let [p, q, r] = [0, 1, 2].map(|i| t[i].position.map(f64::from));
+                ((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])).abs() / 2.0
+            })
+            .sum();
+        assert!(dredged.iter().all(|v| v.position[0] as f64 > -0.01), "nothing left of the middle");
+        let want = 0.6 * half * 0.2 * size;
+        assert!((covered - want).abs() < 0.001 * want, "{covered} m², {want} on the right");
+        assert!(depths.iter().any(|v| (v.position[0] as f64) < -half + 1.0), "the depths beneath stay whole");
+    }
+
+    /// A dredged area that states no depth is medium blue (s52cnsy.cpp
+    /// DEPARE01), not the green of what dries.
+    #[test]
+    fn a_dredged_area_without_a_depth_is_not_green() {
+        let engine = S52Engine::load(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/s52/chartsymbols.xml")).unwrap();
+        let catalog = ChartCatalog::new();
+        let keys = KeyStore::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let decryptor = Mutex::new(CachedDecryptor::s57_only_in(tmp.path().to_path_buf()));
+        let (charts, covers) = (ChartCache::default(), CoverageCache::default());
+        let builder = TileBuilder::with_cache(&catalog, &keys, &decryptor, &charts, &covers).with_s52_engine(&engine);
+        let mut f = object_of("DRGARE", FeatureType::Area);
+        let drawn = |f: &Feature| {
+            let resolved = engine.resolve_feature(f, GeometryType::Area).unwrap();
+            builder.extract_area_color_index(f, &engine, &resolved.instructions)
+        };
+        assert_eq!(drawn(&f), engine.get_color_index("DEPMD"));
+        f.attributes.insert("DRVAL1", AttributeValue::Float(-1.0));
+        assert_eq!(drawn(&f), engine.get_color_index("DEPIT"), "one that dries is");
     }
 
     /// A notch in the coverage between a tile's corners and its centre.

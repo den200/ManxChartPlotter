@@ -253,7 +253,10 @@ pub fn recover(root: &Path) {
             continue;
         };
         let dest = base.join(code);
-        if !dest.exists() {
+        if dest.exists() {
+            // The update went through; only clearing up did not.
+            let _ = std::fs::remove_dir_all(entry.path());
+        } else {
             match std::fs::rename(entry.path(), &dest) {
                 Ok(()) => log::info!("free charts: {code} put back after an interrupted update"),
                 Err(e) => log::warn!("free charts: could not put {code} back: {e}"),
@@ -406,6 +409,11 @@ fn unpack(zip_path: &Path, dest: &Path) -> Result<(), String> {
 
 /// Remove an installed package.
 pub fn remove(root: &Path, code: &str) -> Result<(), String> {
+    // What an update set aside would be put back in its place.
+    let aside = root.join("noaa").join(format!(".{code}.old"));
+    if aside.exists() {
+        std::fs::remove_dir_all(&aside).map_err(|e| e.to_string())?;
+    }
     std::fs::remove_dir_all(region_dir(root, code)).map_err(|e| e.to_string())
 }
 
@@ -417,6 +425,22 @@ pub fn update_available(installed: &Installed, remote: &Remote) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Charts that were removed, or replaced by an update that could not
+    /// clear up after itself, do not come back at the next start.
+    #[test]
+    fn charts_set_aside_do_not_come_back() {
+        let root = tempfile::tempdir().unwrap();
+        let at = |n: &str| root.path().join("noaa").join(n);
+        for n in ["MA", ".MA.old", "RI", ".RI.old", ".CT.old"] {
+            std::fs::create_dir_all(at(n)).unwrap();
+        }
+        remove(root.path(), "MA").unwrap();
+        recover(root.path());
+        assert!(!at("MA").exists());
+        assert!(at("RI").exists() && !at(".RI.old").exists());
+        assert!(at("CT").exists(), "an update that was cut short");
+    }
 
     /// The new package replaces the old one; one that cannot be moved in
     /// leaves the old one where it was.

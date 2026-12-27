@@ -90,6 +90,10 @@ impl DepthUnit {
             DepthUnit::Fathoms => m * 0.546_806_649,
         }
     }
+    /// A depth in metres, as this crew reads it: "5.9 ft".
+    pub fn text(self, m: f64) -> String {
+        format!("{:.1} {}", self.from_metres(m), self.label())
+    }
 }
 
 impl SpeedUnit {

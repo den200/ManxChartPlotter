@@ -127,7 +127,7 @@ impl Core {
         if let Err(e) = crate::paths::write_whole(&path, json.as_bytes()) {
             // Not fatal: the session works, it just will not be remembered.
             log::warn!("could not save settings to {}: {e}", path.display());
-            self.views.charts.trouble = format!("The settings could not be saved and will be lost when Manx closes: {e}");
+            self.trouble("The settings could not be saved and will be lost when Manx closes", &e);
         }
     }
 

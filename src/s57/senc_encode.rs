@@ -229,6 +229,14 @@ impl Encoder<'_> {
     }
 }
 
+/// Whether a hole belongs to an outline. It may touch it, so no single
+/// corner tells: most corners and sides have to be inside.
+fn ring_in_ring(hole: &[[f64; 2]], outer: &[[f64; 2]]) -> bool {
+    let middle = |s: &[[f64; 2]]| [(s[0][0] + s[1][0]) / 2.0, (s[0][1] + s[1][1]) / 2.0];
+    let spots: Vec<_> = hole.iter().copied().chain(hole.windows(2).map(middle)).collect();
+    2 * spots.iter().filter(|p| point_in_ring(**p, outer)).count() > spots.len()
+}
+
 fn point_in_ring(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
     let mut inside = false;
     let mut j = ring.len() - 1;
@@ -525,7 +533,7 @@ impl Encoder<'_> {
             let holes: Vec<&Vec<[f64; 2]>> = (0..plane.len())
                 .filter(|&i| !exterior.contains(&i))
                 .map(|i| &plane[i].0)
-                .filter(|h| h.first().is_some_and(|p| point_in_ring(*p, outer)))
+                .filter(|h| ring_in_ring(h, outer))
                 .collect();
             let mut flat: Vec<f64> = Vec::new();
             let mut hole_idx = Vec::new();
@@ -582,6 +590,18 @@ mod tests {
         ));
         let cell = Cell::open(&path).unwrap();
         ChartData::parse(encode(&cell)).expect("the SENC reader accepts it")
+    }
+
+    /// A hole that touches the outline at the corner it starts from is still
+    /// in it, and one next to it that touches it is not.
+    #[test]
+    fn a_hole_that_touches_the_outline_is_its_own() {
+        let outer = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]];
+        for corner in [[10.0, 5.0], [5.0, 10.0], [0.0, 5.0], [5.0, 0.0]] {
+            assert!(ring_in_ring(&[corner, [6.0, 5.5], [4.5, 4.0], corner], &outer), "{corner:?}");
+            let out = [2.0 * corner[0] - 5.0, 2.0 * corner[1] - 5.0];
+            assert!(!ring_in_ring(&[corner, out, [out[0] + 0.5, out[1] + 0.5], corner], &outer), "{corner:?}");
+        }
     }
 
     /// The encoded cell reads back through the ordinary SENC reader, with

@@ -147,6 +147,9 @@ so they stay visible without burying real bugs.
   `s57chart::SetSafetyContour` drops the safety contour when the chart's next
   line lies deeper than the deep contour; S-52 asks for the next deeper
   contour, and Manx keeps it.
+- **A wreck without CATWRK or WATLEV** — and without a depth: OpenCPN's
+  WRECKS02 leaves the symbol empty, so the wreck is not on the chart at all.
+  Manx draws the plain wreck symbol.
 
 The oracle models OpenCPN's per-chart safety contour (`SetSafetyContour`: the
 shallowest DEPCNT VALDCO at or deeper than the mariner's setting), read from

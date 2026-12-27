@@ -10,21 +10,29 @@ use crate::cache::CachedDecryptor;
 use crate::decrypt::KeyStore;
 use crate::senc::ChartCatalog;
 
+const UNREAD: &str = "Charts that could not be read";
+/// Said of an installed set until it is on the chart.
+const LOADING: &str = " — loading the charts…";
+const NOT_UPDATED: &str = "Chart updates missing";
+const NOT_OPENED: &str = "The charts in";
+
 /// A chart folder being loaded off the UI thread.
 pub(crate) struct ChartLoad {
     dir: std::path::PathBuf,
     keep_view: bool,
-    rx: std::sync::mpsc::Receiver<Result<(ChartCatalog, Arc<KeyStore>, CachedDecryptor), String>>,
+    rx: std::sync::mpsc::Receiver<Result<Loaded, String>>,
 }
+
+type Loaded = (ChartCatalog, Arc<KeyStore>, CachedDecryptor);
 
 /// Read a folder's key lists and build its catalogue. The slow part of
 /// opening charts, run on a worker thread by
 /// [`Core::start_chart_folder_load`].
 pub(crate) fn load_chart_folder(
     dir: &std::path::Path,
-) -> Result<(ChartCatalog, Arc<KeyStore>, CachedDecryptor), String> {
+) -> Result<Loaded, String> {
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(dir) {
+    if let Err(e) = keys.load_chart_folder(dir) {
         // Not fatal on its own: the keys may sit beside the cells under
         // another name, and the catalogue will say so cell by cell.
         log::warn!("chart folder {}: no key list read: {e}", dir.display());
@@ -143,6 +151,15 @@ mod shop_match_tests {
     }
 }
 
+/// The first five names, and how many more there are.
+fn first_five<'a>(names: impl ExactSizeIterator<Item = &'a String>) -> String {
+    let more = match names.len().saturating_sub(5) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    names.take(5).map(String::as_str).collect::<Vec<_>>().join(", ") + &more
+}
+
 impl Core {
     /// Load chart catalog for tile-based multi-chart rendering.
     /// Takes ownership of decryptor (not Clone) and wraps catalog in Arc.
@@ -184,7 +201,10 @@ impl Core {
         // One at a time; the one loading may have read the folder before
         // what is new was in it.
         if self.chart_load.is_some() {
-            self.reload_wanted = Some((dir, keep_view));
+            // A folder chosen meanwhile is not set aside for a reload.
+            if !(keep_view && matches!(self.reload_wanted, Some((_, false)))) {
+                self.reload_wanted = Some((dir, keep_view));
+            }
             return;
         }
         // o-charts' conditions: the licence agreement that comes with a
@@ -216,22 +236,14 @@ impl Core {
         if self.unread.len() == known {
             return;
         }
-        let names: Vec<&str> = self.unread.iter().map(String::as_str).collect();
-        let more = match names.len().saturating_sub(5) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
-        self.views.charts.trouble = format!(
-            "Charts that could not be read: {}{more}. Dangers only they show are missing here.",
-            names[..names.len().min(5)].join(", ")
-        );
-        self.needs_redraw = true;
+        let names = first_five(self.unread.iter());
+        self.trouble(UNREAD, &format!("{names}. Dangers only they show are missing here."));
     }
 
     /// The chart folder itself could not be opened: a stick not plugged in.
     pub fn chart_folder_failed(&mut self, dir: &std::path::Path, why: &str) {
-        self.views.charts.trouble = format!("The charts in {} could not be opened: {why}", dir.display());
-        self.needs_redraw = true;
+        self.trouble_over(NOT_OPENED);
+        self.trouble(&format!("{NOT_OPENED} {} could not be opened", dir.display()), &why);
     }
 
     /// Take a finished chart load, if one has arrived.
@@ -265,6 +277,7 @@ impl Core {
                 }
                 log::info!("chart folder {}: {found} cells", dir.display());
                 self.set_chart_root(dir.clone());
+                self.trouble_over(NOT_OPENED);
                 self.open_catalog(catalog, keys, decryptor, keep_view);
                 self.views.charts.loading = false;
                 // Reloading what is open is not choosing it: opened
@@ -272,7 +285,6 @@ impl Core {
                 // take that folder's place in the settings.
                 if !keep_view || self.views.charts.chosen.is_empty() {
                     self.views.charts.chosen = dir.display().to_string();
-                    self.views.charts.trouble.clear();
                 }
                 self.views.charts.status = format!("{found} cells loaded{unread}");
                 self.refresh_installed();
@@ -284,9 +296,22 @@ impl Core {
                 self.views.charts.loading = false;
                 self.views.charts.status = e.clone();
                 self.chart_folder_failed(&dir, &e);
+                // The folder in use has no charts left: they do not stay on
+                // the screen, where they pass for charts that are there.
+                if keep_view && self.chart_root.as_ref() == Some(&dir) && e == crate::senc::CatalogError::EmptyDirectory.to_string() {
+                    let nothing = (ChartCatalog::new(), Arc::new(KeyStore::new()), CachedDecryptor::open("license"));
+                    self.open_catalog(nothing.0, nothing.1, nothing.2, true);
+                }
+            }
+        }
+        for status in [&mut self.views.free.status, &mut self.views.shop.status] {
+            if let Some((done, _)) = status.split_once(LOADING) {
+                *status = format!("{done}.");
             }
         }
         if let Some((dir, keep_view)) = self.reload_wanted.take() {
+            // To be read again is what is open now, not what was then.
+            let dir = if keep_view { self.free_reload_root() } else { dir };
             self.start_chart_folder_load(dir, keep_view);
         }
         self.needs_redraw = true;
@@ -426,7 +451,7 @@ impl Core {
                 }
                 FreeEvent::Installed(code, inst) => {
                     let name = ui.free.rows.iter().find(|r| r.code == code).map(|r| r.name).unwrap_or("");
-                    ui.free.status = format!("{name} installed — loading the charts…");
+                    ui.free.status = format!("{name} installed{LOADING}");
                     if let Some(row) = ui.free.rows.iter_mut().find(|r| r.code == code) {
                         row.installed = Some(inst);
                     }
@@ -490,7 +515,13 @@ impl Core {
         catalog.add_world_basemap();
         let catalog = Arc::new(catalog);
         self.unread.clear();
+        self.trouble_over(UNREAD);
         self.note_unread(catalog.unreadable.clone());
+        self.trouble_over(NOT_UPDATED);
+        if !catalog.incomplete.is_empty() {
+            let names = first_five(catalog.incomplete.iter());
+            self.trouble(NOT_UPDATED, &format!("{names}. What they changed is not on the chart; get the charts again."));
+        }
         self.catalog = Some(Arc::clone(&catalog));
         self.forget_place_names();
         self.keys = Some(Arc::clone(&keys));
@@ -514,8 +545,10 @@ impl Core {
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|_| {
+                // A file that is there keeps its permissions, whatever they are.
+                let _ = std::fs::remove_file(&path);
                 let mut options = std::fs::OpenOptions::new();
-                options.write(true).create(true).truncate(true);
+                options.write(true).create_new(true);
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
                 use std::io::Write;
@@ -760,6 +793,8 @@ impl Core {
                     done,
                     total,
                 } => {
+                    // The shop's answer to the request ended its own wait.
+                    ui.shop.busy = true;
                     ui.shop.grants.insert(
                         chart_id,
                         if total > 0 {
@@ -772,7 +807,7 @@ impl Core {
                 Event::Installed { chart_id, summary } => {
                     ui.shop.grants.insert(chart_id, format!("installed: {summary}"));
                     ui.shop.busy = false;
-                    ui.shop.status = "Installed — loading the new charts…".into();
+                    ui.shop.status = format!("Installed{LOADING}");
                     *reload_after_install = true;
                 }
                 Event::Grant { chart_id, summary } => {

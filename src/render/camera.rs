@@ -140,6 +140,13 @@ impl Camera {
         self.position -= gx * dx + gy * dy;
     }
 
+    /// As far out as it goes: once round the world across the screen. The
+    /// chart is drawn once, and further out there would be nothing beside it.
+    pub fn widest(&self) -> f32 {
+        let across = self.viewport_width.hypot(self.viewport_height).max(1.0);
+        self.max_zoom.min(crate::render::projection::Projection::lon_to_x(360.0) as f32 / across).max(self.min_zoom)
+    }
+
     /// Zoom camera by factor, centered on screen point
     ///
     /// factor > 1 = zoom in, factor < 1 = zoom out
@@ -148,7 +155,7 @@ impl Camera {
         let world_before = self.screen_to_world(screen_x, screen_y);
 
         // Apply zoom
-        let new_zoom = (self.zoom / factor).clamp(self.min_zoom, self.max_zoom);
+        let new_zoom = (self.zoom / factor).clamp(self.min_zoom, self.widest());
         self.zoom = new_zoom;
 
         // Get world position under cursor after zoom
@@ -216,14 +223,50 @@ impl Camera {
             );
         }
         let clip = self.view_projection_f64() * DVec4::new(world_x, world_y, 0.0, 1.0);
-        if clip.w.abs() < 1e-9 {
-            return Vec2::new(f32::NAN, f32::NAN);
+        if clip.w < self.nearest_w() {
+            return Self::BEHIND;
         }
         let ndc = clip.truncate() / clip.w;
         Vec2::new(
             ((ndc.x * 0.5 + 0.5) * self.viewport_width as f64) as f32,
             ((0.5 - ndc.y * 0.5) * self.viewport_height as f64) as f32,
         )
+    }
+
+    /// Where [`world_to_screen`](Self::world_to_screen) puts what lies behind
+    /// the eye of a tilted view: far off the screen. The projection itself
+    /// would put it back on the screen, mirrored.
+    pub const BEHIND: Vec2 = Vec2::new(-1.0e6, 1.0e6);
+
+    /// How far in front of the eye a point must be to be on the picture.
+    fn nearest_w(&self) -> f64 {
+        self.eye_distance() * 0.02
+    }
+
+    /// A straight line on the chart as it runs over the screen, in pixels.
+    /// Tilted, a line that comes from behind the eye starts where it enters
+    /// the view; one wholly behind it is `None`.
+    pub fn segment_to_screen(&self, a: DVec2, b: DVec2) -> Option<[Vec2; 2]> {
+        let (mut a, mut b) = (a, b);
+        if self.tilt > 0.0 {
+            let m = self.view_projection_f64();
+            let w = |p: DVec2| {
+                let x = crate::render::projection::Projection::nearest_x(p.x, self.position.x);
+                (m * DVec4::new(x, p.y, 0.0, 1.0)).w
+            };
+            // A little inside, so that rounding does not put it out again.
+            let least = self.nearest_w() * 1.001;
+            let (wa, wb) = (w(a), w(b));
+            if wa < least && wb < least {
+                return None;
+            }
+            if wa < least {
+                a = b + (a - b) * ((wb - least) / (wb - wa));
+            } else if wb < least {
+                b = a + (b - a) * ((wa - least) / (wa - wb));
+            }
+        }
+        Some([self.world_to_screen(a.x, a.y), self.world_to_screen(b.x, b.y)])
     }
 
     /// Distance from the eye to the point it is looking at.
@@ -501,7 +544,15 @@ mod tests {
         cam.zoom_by_wheel(500.0, 700.0, 450.0);
         assert_eq!(cam.zoom, cam.min_zoom);
         cam.zoom_by_wheel(-500.0, 700.0, 450.0);
-        assert_eq!(cam.zoom, cam.max_zoom);
+        // Turned any way, no more than once round the world.
+        assert_eq!(cam.zoom, cam.widest());
+        cam.tilt = 0.0;
+        let world = 40_075_016.7 * 0.9996;
+        for turn in [0.0, 0.7, 1.5] {
+            cam.rotation = turn;
+            let b = cam.visible_bounds_tile();
+            assert!(b.max_x - b.min_x <= world * 1.0001 && b.max_x - b.min_x > world * 0.5, "{turn}");
+        }
     }
 
     /// North-up, a drag moves the chart with the finger: dragging right

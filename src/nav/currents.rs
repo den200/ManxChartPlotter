@@ -56,13 +56,7 @@ impl CurrentForecast {
             .timeout_global(Some(std::time::Duration::from_secs(60)))
             .build()
             .into();
-        let text = agent
-            .get(&url)
-            .call()
-            .map_err(|e| super::net_error(&e))?
-            .body_mut()
-            .read_to_string()
-            .map_err(|e| super::net_error(&e))?;
+        let text = super::get_text(&agent, &url)?;
         let f = Self::from_json(&text, lats, lons)?;
         log::info!(
             "currents: {} — {} steps, {}×{} grid, max {:.1} kt",

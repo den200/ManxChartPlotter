@@ -105,8 +105,10 @@ pub fn build(
     };
     let phone = crate::render::ui::phone(ctx);
     if phone {
-        one_window(
+        let answered = state.picked.is_some().then_some(state.pick_id);
+        let opened = one_window(
             ctx,
+            answered,
             [
                 &mut search.open,
                 &mut shop.open,
@@ -120,6 +122,9 @@ pub fn build(
                 &mut display.more_open,
             ],
         );
+        if opened && answered.is_some() {
+            actions.push(UiAction::DismissPick);
+        }
     }
     menu_bar(
         ctx,
@@ -172,7 +177,11 @@ pub fn build(
     // Last of the bottom panels, so it sits *above* the instrument strip and
     // the guidance line rather than pushing them off the screen edge — the
     // same ordering rule the strip and the bar already rely on.
-    super::ui_weather::sheet(ctx, sheet, wind, &instruments.units, actions);
+    // On a low screen it makes way while a tap is answered or somebody is in
+    // the water, and comes back after.
+    if ctx.screen_rect().height() >= 700.0 || (state.picked.is_none() && state.mob.is_none()) {
+        super::ui_weather::sheet(ctx, sheet, wind, &instruments.units, actions);
+    }
     if let Some(objects) = state.picked {
         // The whole list, with every attribute, only when asked for.
         if pick_more_open(ctx, state.pick_id) {
@@ -200,7 +209,8 @@ pub fn build(
     let watch = super::ui_safety::WatchState {
         anchor: state.anchor.as_ref(),
         has_fix: state.own_ship.as_ref().is_some_and(|s| !s.stale),
-        depth_m: state.depth_m,
+        depth: state.depth,
+        sound_fails: state.sound_fails,
     };
     if safety.open {
         super::ui_safety::window(ctx, safety, instruments, &watch, actions);
@@ -218,7 +228,10 @@ pub fn build(
     // Last, over the chart area the panels have left: what a chart tap will
     // do right now, and the way back to following the boat.
     tap_mode_chip(ctx, plan, routes, actions);
-    scale_bar(ctx, chart.metres_per_point_here());
+    if state.mob.is_none() {
+        // The way back takes its corner.
+        scale_bar(ctx, chart.metres_per_point_here());
+    }
     chart_buttons(
         ctx,
         instruments,
@@ -232,11 +245,9 @@ pub fn build(
     }
     if let Some(ref mob) = state.mob {
         super::ui_safety::mob_panel(ctx, chart_floor, mob, safety, actions);
-    } else {
-        safety.mob_clear_armed = false;
     }
     super::ui_safety::guide(ctx, safety);
-    super::ui_safety::banner(ctx, &state.alarms, actions);
+    super::ui_safety::banner(ctx, &state.alarms, state.sound_fails, actions);
     eula(ctx, &mut shop.eula, actions);
     // Over everything, first start: nothing else is usable until it is read.
     super::ui_safety::notice(ctx, safety, actions);
@@ -268,7 +279,7 @@ fn eula(ctx: &Context, view: &mut crate::render::ui::EulaView, actions: &mut Vec
                 let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
                 ui.painter().rect_filled(rect, 0.0, egui::Color32::from_black_alpha(160));
             });
-        Window::new("o-charts licence agreement")
+        let shown = Window::new("o-charts licence agreement")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -285,7 +296,7 @@ fn eula(ctx: &Context, view: &mut crate::render::ui::EulaView, actions: &mut Vec
                 ui.add_space(6.0);
                 ui.label(RichText::new(crate::shop::eula::NOT_OFFICIAL).strong());
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(RichText::new("I accept the agreement and understand this").strong())
                         .clicked()
@@ -297,6 +308,10 @@ fn eula(ctx: &Context, view: &mut crate::render::ui::EulaView, actions: &mut Vec
                     }
                 });
             });
+        // As with the notice: a tap on the shade must not put it on top.
+        if let Some(shown) = shown {
+            ctx.move_to_top(shown.response.layer_id);
+        }
         return;
     }
     let mut open = view.reading.is_some();
@@ -1178,10 +1193,18 @@ fn draw_pin(ctx: &Context, at: [f32; 2], color: egui::Color32) {
 }
 
 /// One window at a time on a phone, where each covers the other: the newly
-/// opened one stays.
-fn one_window<const N: usize>(ctx: &Context, open: [&mut bool; N]) {
+/// opened one stays. The card of a tap is one too: a new one, of the tap
+/// `answered`, closes them, and it has to go when this answers that one was
+/// opened.
+fn one_window<const N: usize>(ctx: &Context, answered: Option<u64>, open: [&mut bool; N]) -> bool {
     let id = egui::Id::new("the-open-window");
-    let before = ctx.data(|d| d.get_temp::<usize>(id));
+    let (before, card) = ctx.data(|d| (d.get_temp::<usize>(id), d.get_temp::<Option<u64>>(id).flatten()));
+    ctx.data_mut(|d| d.insert_temp(id, answered));
+    if answered.is_some() && answered != card {
+        open.into_iter().for_each(|o| *o = false);
+        ctx.data_mut(|d| d.remove::<usize>(id));
+        return false;
+    }
     let now = |i: usize, open: &[&mut bool; N]| *open[i];
     let kept = (0..N).filter(|&i| now(i, &open)).max_by_key(|&i| Some(i) != before);
     for (i, open) in open.into_iter().enumerate() {
@@ -1191,6 +1214,7 @@ fn one_window<const N: usize>(ctx: &Context, open: [&mut bool; N]) {
         Some(i) => d.insert_temp(id, i),
         None => d.remove::<usize>(id),
     });
+    kept.is_some() && kept != before
 }
 
 /// The main buttons: a bar along the top, or on a phone one row at the
@@ -1287,13 +1311,14 @@ fn menu_bar(
         }
         let more = egui::RichText::new("More");
         let more = if behind_more { more.strong() } else { more };
-        ui.menu_button(more, |ui| {
+        let menu = ui.menu_button(more, |ui| {
             // Each a full-height row: this is a menu for fingers.
             ui.spacing_mut().interact_size.y = 40.0;
             if more_items(ui, shop, instruments, boat, display, safety, logbook) {
                 ui.close_menu();
             }
         });
+        crate::render::ui::menu_drawn(ui.ctx(), menu);
         // With the instrument bar hidden, its connection dot would go
         // with it; keep one here so a dropped link is still visible.
         let bar_shown = instruments.position != crate::render::ui::BarPosition::Hidden
@@ -1567,120 +1592,116 @@ fn free_charts(
     let busy = free.active.is_some();
 
     ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-        egui::Grid::new("free-charts")
-            .num_columns(3)
-            .striped(true)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
-                // Yours first, then the rest: what is on the plotter is what
-                // gets updated and removed, and should not need finding.
-                let mut rows = free.rows.clone();
-                rows.sort_by_key(|r| (r.installed.is_none(), r.name));
-                for row in rows {
-                    if !needle.is_empty()
-                        && !row.name.to_lowercase().contains(&needle)
-                        && !row.code.eq_ignore_ascii_case(&needle)
-                    {
-                        continue;
-                    }
-                    ui.label(row.name);
-                    // What there is to know, in one short line.
-                    let size = row.remote.as_ref().map(|r| mb(r.size)).unwrap_or_else(|| "…".into());
-                    let newer = match (&row.installed, &row.remote) {
-                        (Some(i), Some(r)) => crate::shop::noaa::update_available(i, r),
-                        _ => false,
-                    };
-                    match &row.installed {
-                        Some(i) if newer => ui.label(
-                            RichText::new(format!("installed {} · update available", day(&i.downloaded)))
-                                .small()
-                                .color(crate::render::theme::current().blue),
-                        ),
-                        Some(i) => ui.label(
-                            RichText::new(if row.remote.is_some() {
-                                format!("installed {} · up to date", day(&i.downloaded))
-                            } else {
-                                format!("installed {}", day(&i.downloaded))
-                            })
+        // Yours first, then the rest: what is on the plotter is what
+        // gets updated and removed, and should not need finding.
+        let mut rows = free.rows.clone();
+        rows.sort_by_key(|r| (r.installed.is_none(), r.name));
+        for row in rows {
+            if !needle.is_empty()
+                && !row.name.to_lowercase().contains(&needle)
+                && !row.code.eq_ignore_ascii_case(&needle)
+            {
+                continue;
+            }
+            let size = row.remote.as_ref().map(|r| mb(r.size)).unwrap_or_else(|| "…".into());
+            let newer = match (&row.installed, &row.remote) {
+                (Some(i), Some(r)) => crate::shop::noaa::update_available(i, r),
+                _ => false,
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(row.name).strong());
+                // What there is to know, in one short line.
+                match &row.installed {
+                    Some(i) if newer => ui.label(
+                        RichText::new(format!("installed {} · update available", day(&i.downloaded)))
                             .small()
-                            .weak(),
-                        ),
-                        None => match free.failed.as_ref().filter(|(c, _)| c == row.code) {
-                            Some((_, why)) => ui
-                                .label(
-                                    RichText::new("download failed")
-                                        .small()
-                                        .color(crate::render::theme::current().red),
-                                )
-                                .on_hover_text(why.as_str()),
-                            None => ui.label(RichText::new(size).small().weak()),
-                        },
-                    };
-                    ui.horizontal(|ui| {
-                        let active = free.active.as_ref().filter(|(c, _, _)| c == row.code);
-                        if let Some((_, done, total)) = active {
-                            let f = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
-                            ui.add(
-                                egui::ProgressBar::new(f)
-                                    .desired_width(150.0)
-                                    .text(if *total > 0 && done >= total {
-                                        // Unzipping a big state takes a while.
-                                        "installing…".to_string()
-                                    } else if *total > 0 {
-                                        format!("{} of {}", mb(*done), mb(*total))
-                                    } else {
-                                        mb(*done)
-                                    }),
-                            );
-                            if ui.button("Cancel").clicked() {
-                                actions.push(UiAction::FreeChartsCancel);
-                            }
-                        } else if free.confirm_remove.as_deref() == Some(row.code) {
-                            ui.label(RichText::new("Remove these charts?").small());
-                            if ui
-                                .button(RichText::new("Remove").color(crate::render::theme::current().red))
-                                .clicked()
-                            {
-                                free.confirm_remove = None;
-                                actions.push(UiAction::FreeChartsRemove { code: row.code.into() });
-                            }
-                            if ui.button("Keep").clicked() {
-                                free.confirm_remove = None;
-                            }
-                        } else if row.installed.is_some() {
-                            // Update only when there is one: a greyed button
-                            // reads as something broken, not as "up to date".
-                            if newer
-                                && ui
-                                    .add_enabled(!busy, egui::Button::new("Update"))
-                                    .on_disabled_hover_text("one download at a time")
-                                    .clicked()
-                            {
-                                actions.push(UiAction::FreeChartsDownload { code: row.code.into() });
-                            }
-                            if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
-                                free.confirm_remove = Some(row.code.into());
-                            }
-                        } else if ui
-                            .add_enabled(
-                                !busy,
-                                egui::Button::new(
-                                    if free.failed.as_ref().is_some_and(|(c, _)| c == row.code) {
-                                        "Try again"
-                                    } else {
-                                        "Download"
-                                    },
-                                ),
+                            .color(crate::render::theme::current().blue),
+                    ),
+                    Some(i) => ui.label(
+                        RichText::new(if row.remote.is_some() {
+                            format!("installed {} · up to date", day(&i.downloaded))
+                        } else {
+                            format!("installed {}", day(&i.downloaded))
+                        })
+                        .small()
+                        .weak(),
+                    ),
+                    None => match free.failed.as_ref().filter(|(c, _)| c == row.code) {
+                        Some((_, why)) => ui
+                            .label(
+                                RichText::new("download failed")
+                                    .small()
+                                    .color(crate::render::theme::current().red),
                             )
+                            .on_hover_text(why.as_str()),
+                        None => ui.label(RichText::new(size).small().weak()),
+                    },
+                };
+            });
+            ui.horizontal_wrapped(|ui| {
+                let active = free.active.as_ref().filter(|(c, _, _)| c == row.code);
+                if let Some((_, done, total)) = active {
+                    let f = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                    ui.add(
+                        egui::ProgressBar::new(f)
+                            .desired_width(150.0)
+                            .text(if *total > 0 && done >= total {
+                                // Unzipping a big state takes a while.
+                                "installing…".to_string()
+                            } else if *total > 0 {
+                                format!("{} of {}", mb(*done), mb(*total))
+                            } else {
+                                mb(*done)
+                            }),
+                    );
+                    if ui.button("Cancel").clicked() {
+                        actions.push(UiAction::FreeChartsCancel);
+                    }
+                } else if free.confirm_remove.as_deref() == Some(row.code) {
+                    ui.label(RichText::new("Remove these charts?").small());
+                    if ui
+                        .button(RichText::new("Remove").color(crate::render::theme::current().red))
+                        .clicked()
+                    {
+                        free.confirm_remove = None;
+                        actions.push(UiAction::FreeChartsRemove { code: row.code.into() });
+                    }
+                    if ui.button("Keep").clicked() {
+                        free.confirm_remove = None;
+                    }
+                } else if row.installed.is_some() {
+                    // Update only when there is one: a greyed button
+                    // reads as something broken, not as "up to date".
+                    if newer
+                        && ui
+                            .add_enabled(!busy, egui::Button::new("Update"))
                             .on_disabled_hover_text("one download at a time")
                             .clicked()
-                        {
-                            actions.push(UiAction::FreeChartsDownload { code: row.code.into() });
-                        }
-                    });
-                    ui.end_row();
+                    {
+                        actions.push(UiAction::FreeChartsDownload { code: row.code.into() });
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
+                        free.confirm_remove = Some(row.code.into());
+                    }
+                } else if ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(
+                            if free.failed.as_ref().is_some_and(|(c, _)| c == row.code) {
+                                "Try again"
+                            } else {
+                                "Download"
+                            },
+                        ),
+                    )
+                    .on_disabled_hover_text("one download at a time")
+                    .clicked()
+                {
+                    actions.push(UiAction::FreeChartsDownload { code: row.code.into() });
                 }
             });
+            ui.separator();
+        }
     });
     if !free.status.is_empty() {
         ui.add_space(4.0);
@@ -1770,13 +1791,14 @@ fn chart_folder_browser(
                             ui.visuals().widgets.hovered.bg_fill,
                         );
                     }
-                    ui.painter().text(
-                        rect.left_center() + egui::vec2(8.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        name,
-                        egui::TextStyle::Body.resolve(ui.style()),
-                        ui.visuals().text_color(),
+                    let text = egui::WidgetText::from(name.as_str()).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        rect.width() - 16.0,
+                        egui::TextStyle::Body,
                     );
+                    let at = rect.left_center() + egui::vec2(8.0, -text.size().y / 2.0);
+                    ui.painter().galley(at, text, ui.visuals().text_color());
                 }
                 if resp.clicked() {
                     descend = Some(here.join(name).display().to_string());
@@ -1794,28 +1816,24 @@ fn chart_folder_browser(
     // would load. Saying "no charts here" before the button is pressed saves
     // the twenty seconds it takes to find that out by decrypting.
     let ready = charts.cells > 0;
+    ui.label(match (charts.cells, charts.cells_partial) {
+        (0, false) => RichText::new("no charts in this folder (o-charts .oesu or S-57 .000)").weak(),
+        (0, true) => RichText::new("no charts near the top of this folder — open the one that holds them").weak(),
+        (1, false) => RichText::new("1 cell here").strong(),
+        (n, false) => RichText::new(format!("{n} cells here")).strong(),
+        (n, true) => RichText::new(format!("{n}+ cells here")).strong(),
+    });
     ui.horizontal(|ui| {
-        ui.label(match (charts.cells, charts.cells_partial) {
-            (0, false) => RichText::new("no charts in this folder (o-charts .oesu or S-57 .000)").weak(),
-            (0, true) => RichText::new("no charts near the top of this folder — open the one that holds them").weak(),
-            (1, false) => RichText::new("1 cell here").strong(),
-            (n, false) => RichText::new(format!("{n} cells here")).strong(),
-            (n, true) => RichText::new(format!("{n}+ cells here")).strong(),
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add_enabled(ready && !charts.loading, egui::Button::new("Use this folder"))
-                .on_hover_text("Decrypt and load these charts, and open them again next time")
-                .clicked()
-            {
-                actions.push(UiAction::ChartFolderOpen {
-                    path: charts.at.clone(),
-                });
-            }
-            if charts.loading {
-                ui.spinner();
-            }
-        });
+        if ui
+            .add_enabled(ready && !charts.loading, egui::Button::new("Use this folder"))
+            .on_hover_text("Decrypt and load these charts, and open them again next time")
+            .clicked()
+        {
+            actions.push(UiAction::ChartFolderOpen { path: charts.at.clone() });
+        }
+        if charts.loading {
+            ui.spinner();
+        }
     });
     if !charts.status.is_empty() {
         ui.label(RichText::new(&charts.status).small().weak());
@@ -1861,7 +1879,7 @@ fn chart_shop(
             // and had no way in at all before — the charts could only be named
             // on the command line, which is no use on a plotter with no
             // keyboard.
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .selectable_label(charts.tab == ChartsTab::Shop, "My o-charts")
                     .on_hover_text("Download charts you bought at o-charts.org")
@@ -1913,7 +1931,7 @@ fn chart_shop(
             let step = shop.step.filter(|s| (1..=auto).contains(s)).unwrap_or(auto);
             step_bar(ui, shop, step, auto);
             if shop.signed_in {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(&shop.email).strong());
                     if let Some(name) = &shop.system_name {
                         ui.label(RichText::new(format!("on \"{name}\"")).weak().small());
@@ -1924,19 +1942,17 @@ fn chart_shop(
                                 .small(),
                         );
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Not mid-download: signing out drops the session
-                        // the download is running on.
-                        if ui.add_enabled(!shop.busy, egui::Button::new("Sign out")).clicked() {
-                            actions.push(UiAction::ShopSignOut);
-                        }
-                        if ui.add_enabled(!shop.busy, egui::Button::new("Refresh")).clicked() {
-                            actions.push(UiAction::ShopRefresh);
-                        }
-                        if shop.busy {
-                            ui.spinner();
-                        }
-                    });
+                    if ui.add_enabled(!shop.busy, egui::Button::new("Refresh")).clicked() {
+                        actions.push(UiAction::ShopRefresh);
+                    }
+                    // Not mid-download: signing out drops the session
+                    // the download is running on.
+                    if ui.add_enabled(!shop.busy, egui::Button::new("Sign out")).clicked() {
+                        actions.push(UiAction::ShopSignOut);
+                    }
+                    if shop.busy {
+                        ui.spinner();
+                    }
                 });
             }
             match step {
@@ -1950,6 +1966,7 @@ fn chart_shop(
                     ui.add_space(4.0);
                     ui.add_space(6.0);
                     let mut submitted = false;
+                    let field_width = (ui.available_width() - 110.0).min(280.0);
                     egui::Grid::new("shop-login")
                         .num_columns(2)
                         .spacing([10.0, 8.0])
@@ -1958,14 +1975,14 @@ fn chart_shop(
                             ui.add(
                                 crate::render::ui::text_field(&mut shop.email)
                                     .hint_text("you@example.com")
-                                    .desired_width(280.0_f32.min(ui.available_width() - 20.0)),
+                                    .desired_width(field_width),
                             );
                             ui.end_row();
                             ui.label("Password");
                             let pw = ui.add(
                                 crate::render::ui::text_field(&mut shop.password)
                                     .password(true)
-                                    .desired_width(280.0_f32.min(ui.available_width() - 20.0)),
+                                    .desired_width(field_width),
                             );
                             // Enter in a text field presses its window's main
                             // button, here as in the planner and the boat search.
@@ -2081,7 +2098,7 @@ fn chart_shop(
                             shop.new_system_name = name;
                         }
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Name:");
                         let field = ui.add(
                             crate::render::ui::text_field(&mut shop.new_system_name)
@@ -2201,7 +2218,7 @@ fn android_licence_note(ui: &mut egui::Ui) {
 /// The three steps as a bar: where the user is, and which steps they may go
 /// back to. A step not yet reached is shown but cannot be chosen.
 fn step_bar(ui: &mut egui::Ui, shop: &mut ShopView, step: u8, reached: u8) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         for (n, name) in [(1, "Sign in"), (2, "This system"), (3, "Charts")] {
             if n > 1 {
                 ui.label(RichText::new("›").weak());
@@ -2312,123 +2329,100 @@ fn chart_table(ui: &mut egui::Ui, shop: &ShopView, actions: &mut Vec<UiAction>) 
             .small()
             .weak(),
     );
-    ScrollArea::vertical().show(ui, |ui| {
-        egui::Grid::new("shop-charts")
-            .num_columns(5)
-            .striped(true)
-            .spacing([14.0, 6.0])
-            .show(ui, |ui| {
-                ui.label(RichText::new("Chart set").strong());
-                ui.label(RichText::new("Edition").strong());
-                ui.label(RichText::new("State").strong());
-                ui.label(RichText::new("This machine").strong());
-                ui.label("");
-                ui.end_row();
-
-                for c in &shop.charts {
-                    let installed = shop.installed.get(&c.id).copied();
-                    let target = choose_download(installed, c.edition);
-                    ui.label(&c.name);
-                    ui.label(RichText::new(c.edition.to_string()).monospace().small());
-                    let state = if c.expired {
-                        RichText::new("Expired").color(crate::render::theme::current().red)
-                    } else {
-                        RichText::new(target.label())
-                    };
-                    ui.label(state);
-                    // What this machine's claim on the chart is. A slot is
-                    // spent per machine, so the count has to be the shop's
-                    // real one: saying five are free when three are invites
-                    // the user to hand out slots they do not have.
-                    let mine = shop.system_name.as_deref().and_then(|n| c.slot_for(n));
-                    // Which other machines hold the rest — a USB key among
-                    // them — is in the hover, not in place of the count: a
-                    // key's name here read as the machine the download was for.
-                    let cell = if mine.is_some() {
-                        "assigned here".to_string()
-                    } else {
-                        format!("not here yet · {} of {} free", c.free_slots(), c.total_slots())
-                    };
-                    let holders = c.holders();
-                    let cell = ui.label(RichText::new(cell).small().weak());
-                    if !holders.is_empty() {
-                        cell.on_hover_text(format!(
-                            "{} of {} slot(s) in use: {}",
-                            c.assigned_slots(),
-                            c.total_slots(),
-                            holders.join(", ")
-                        ));
-                    }
-                    // Not for an expired licence: an install can only
-                    // happen during the licensing period (o-charts'
-                    // conditions). What is installed keeps working.
-                    let can_ask = shop.system_name.is_some()
-                        && !shop.busy
-                        && !c.is_fully_assigned()
-                        && !c.expired;
-                    let button = ui
-                        .add_enabled(can_ask, egui::Button::new("Download"))
-                        .on_disabled_hover_text(if c.expired {
-                            crate::shop::protocol::LICENCE_EXPIRED
-                        } else if shop.system_name.is_none() {
-                            "register this machine first"
-                        } else if c.is_fully_assigned() {
-                            "every slot on this licence is assigned to another machine"
-                        } else {
-                            "busy"
-                        });
-                    if button.clicked() {
-                        // The first download to this machine spends a
-                        // licence slot that can never be taken back, so it
-                        // is put to the user first.
-                        // And every install is preceded by the licence
-                        // agreement, slot or no slot.
-                        actions.push(UiAction::ShopConfirmDownload {
-                            chart_id: c.id.clone(),
-                        });
-                    }
-                    ui.end_row();
-                    // The provenance of the licence, on its own row: what was
-                    // bought, when it lapsed, and which edition this machine's
-                    // slot actually holds.
-                    let held = mine
-                        .map(|(_, s)| s.last_requested.trim())
-                        .filter(|v| !v.is_empty())
-                        .map(str::to_string)
-                        .or_else(|| installed.map(|e| e.to_string()));
-                    let mut facts = Vec::new();
-                    if !c.purchased.is_empty() {
-                        facts.push(format!("bought {}", c.purchased));
-                    }
-                    if !c.expires.is_empty() {
-                        facts.push(format!(
-                            "{} {}",
-                            if c.expired { "expired" } else { "renews" },
-                            c.expires
-                        ));
-                    }
-                    if let Some(ref held) = held {
-                        facts.push(format!("your edition {held}"));
-                    }
-                    if !facts.is_empty() {
-                        ui.label("");
-                        ui.label("");
-                        ui.label(RichText::new(facts.join(" · ")).small().weak());
-                        ui.label("");
-                        ui.label("");
-                        ui.end_row();
-                    }
-                    if let Some(answer) = shop.grants.get(&c.id) {
-                        ui.label("");
-                        ui.label("");
-                        ui.label(RichText::new(answer).small().weak());
-                        ui.label("");
-                        ui.label("");
-                        ui.end_row();
-                    }
+    for c in &shop.charts {
+        let installed = shop.installed.get(&c.id).copied();
+        let target = choose_download(installed, c.edition);
+        let mine = shop.system_name.as_deref().and_then(|n| c.slot_for(n));
+        ui.separator();
+        ui.label(RichText::new(&c.name).strong());
+        ui.horizontal_wrapped(|ui| {
+            let state = if c.expired {
+                RichText::new("Expired").color(crate::render::theme::current().red)
+            } else {
+                RichText::new(target.label())
+            };
+            ui.label(state);
+            ui.label(RichText::new(format!("edition {}", c.edition)).small().weak());
+            // What this machine's claim on the chart is. A slot is
+            // spent per machine, so the count has to be the shop's
+            // real one: saying five are free when three are invites
+            // the user to hand out slots they do not have.
+            // Which other machines hold the rest — a USB key among
+            // them — is in the hover, not in place of the count: a
+            // key's name here read as the machine the download was for.
+            let cell = if mine.is_some() {
+                "assigned here".to_string()
+            } else {
+                format!("not here yet · {} of {} free", c.free_slots(), c.total_slots())
+            };
+            let holders = c.holders();
+            let cell = ui.label(RichText::new(cell).small().weak());
+            if !holders.is_empty() {
+                cell.on_hover_text(format!(
+                    "{} of {} slot(s) in use: {}",
+                    c.assigned_slots(),
+                    c.total_slots(),
+                    holders.join(", ")
+                ));
+            }
+            // Not for an expired licence: an install can only
+            // happen during the licensing period (o-charts'
+            // conditions). What is installed keeps working.
+            let full = c.is_closed_to(shop.system_name.as_deref().unwrap_or_default());
+            let can_ask = shop.system_name.is_some()
+                && !shop.busy
+                && !full
+                && !c.expired;
+            let button = ui
+                .add_enabled(can_ask, egui::Button::new("Download"))
+                .on_disabled_hover_text(if c.expired {
+                    crate::shop::protocol::LICENCE_EXPIRED
+                } else if shop.system_name.is_none() {
+                    "register this machine first"
+                } else if full {
+                    "every slot on this licence is assigned to another machine"
+                } else {
+                    "busy"
+                });
+            if button.clicked() {
+                // The first download to this machine spends a
+                // licence slot that can never be taken back, so it
+                // is put to the user first.
+                // And every install is preceded by the licence
+                // agreement, slot or no slot.
+                actions.push(UiAction::ShopConfirmDownload {
+                    chart_id: c.id.clone(),
+                });
+            }
+        });
+        // The provenance of the licence: what was bought, when it
+        // lapsed, and which edition this machine's slot holds.
+        let held = mine
+            .map(|(_, s)| s.last_requested.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+            .or_else(|| installed.map(|e| e.to_string()));
+        let mut facts = Vec::new();
+        if !c.purchased.is_empty() {
+            facts.push(format!("bought {}", c.purchased));
+        }
+        if !c.expires.is_empty() {
+            facts.push(format!(
+                "{} {}",
+                if c.expired { "expired" } else { "renews" },
+                c.expires
+            ));
+        }
+        if let Some(ref held) = held {
+            facts.push(format!("your edition {held}"));
+        }
+        if !facts.is_empty() {
+            ui.label(RichText::new(facts.join(" · ")).small().weak());
+        }
+        if let Some(answer) = shop.grants.get(&c.id) {
+            ui.label(RichText::new(answer).small().weak());
+        }
                 }
-            });
-    });
 }
 
 /// The object-query bubble.

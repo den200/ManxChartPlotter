@@ -15,52 +15,14 @@ use std::sync::{Arc, Mutex};
 
 use winit::{
     application::ApplicationHandler,
-    dpi::PhysicalPosition,
-    event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent},
+    event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, Touch, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{Key, NamedKey},
     window::{Window, WindowId},
 };
 
-/// How far the pointer may move between press and release and still count as a
-/// click rather than a drag, in physical pixels. A mouse is steady; a hand on a
-/// trackpad is not.
-const CLICK_SLOP: f64 = 4.0;
-
-/// How far above the finger a dragged waypoint is held, in logical points:
-/// clear of a fingertip, near enough to feel attached.
-const TOUCH_LIFT: f64 = 48.0;
-
-/// Whether a press and release was a tap: it ended within `slop` pixels of
-/// where it began, and never left that circle in between. A drag out and
-/// back ends where it began too, but it panned the chart on the way and
-/// is not also a tap — it used to be both, dropping a waypoint or opening
-/// the object bubble at the end of a pan.
-fn is_tap(moved: f64, slop: f64, panned: bool) -> bool {
-    !panned && moved <= slop
-}
-
-#[cfg(test)]
-mod tap_tests {
-    use super::is_tap;
-
-    #[test]
-    fn a_drag_that_comes_back_to_its_start_is_not_a_tap() {
-        assert!(is_tap(0.0, 4.0, false));
-        assert!(is_tap(4.0, 4.0, false));
-        assert!(!is_tap(4.1, 4.0, false));
-        assert!(!is_tap(1.0, 4.0, true), "it panned on the way");
-    }
-}
-/// The same for a finger, which never lifts from quite where it landed.
-const TOUCH_SLOP: f64 = 10.0;
-/// How far two fingers must turn before the chart turns with them. A pinch
-/// always twists a little, and a chart that wobbled with every zoom would be
-/// a chart that was never quite north-up.
-const TWIST_SLOP_DEG: f32 = 12.0;
-
 use manx::{CachedDecryptor, ChartDecryptor, KeyStore};
-use manx::render::RenderState;
+use manx::render::{hand::Hand, RenderState};
 use manx::s52::S52Engine;
 use manx::senc::{ChartData, ChartCatalog, s57_code_to_acronym};
 use manx::tiles::{TileId, visible_tiles, zoom_from_camera, TileBounds};
@@ -502,7 +464,7 @@ fn dump_scene_mode(chart_path: &str, view: &str, size: &str, out_path: &str) {
 
     let dir = PathBuf::from(chart_path);
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: could not load keys: {}", e);
     }
     let base = match ChartDecryptor::new("license") {
@@ -942,7 +904,7 @@ fn info_mode(chart_path: &str) {
         .unwrap_or_else(|| PathBuf::from("."));
 
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&chart_dir) {
+    if let Err(e) = keys.load_chart_folder(&chart_dir) {
         eprintln!("Warning: Could not load keys from {}: {}", chart_dir.display(), e);
     }
 
@@ -1006,7 +968,7 @@ fn catalog_mode(dir_path: &str) {
 
     // Load keys from directory
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
     println!("Loaded {} chart keys", keys.len());
@@ -1083,7 +1045,7 @@ fn tile_debug_mode(dir_path: &str) {
     println!("Tile debug: scanning chart directory: {}", dir.display());
 
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
     println!("Loaded {} chart keys", keys.len());
@@ -1222,7 +1184,7 @@ fn inspect_tile_mode(dir_path: &str, chart_stem: &str, z: u8) {
     }
 
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
 
@@ -1682,7 +1644,7 @@ fn s57_dump_mode(path: &str) {
 fn pick_mode(dir_path: &str, lat: f64, lon: f64, tolerance_m: f64) {
     let dir = PathBuf::from(dir_path);
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
     let Ok(base) = ChartDecryptor::new("license") else {
@@ -1746,7 +1708,7 @@ fn inspect_latlon_mode(dir_path: &str, lat: f64, lon: f64, z: u8) {
     }
 
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
 
@@ -1860,7 +1822,7 @@ fn scan_charts_mode(dir_path: &str) {
 
     // Load keys
     let mut keys = KeyStore::new();
-    if let Err(e) = keys.load_keylists_in_dir(&dir) {
+    if let Err(e) = keys.load_chart_folder(&dir) {
         eprintln!("Warning: Could not load keys: {}", e);
     }
     println!("Loaded {} chart keys", keys.len());
@@ -2016,39 +1978,8 @@ struct App {
     chart_data: Option<ChartData>,
     // For directory mode (Arc for sharing with RenderState)
     keys: Arc<KeyStore>,
-    // Mouse state for pan
-    last_mouse_pos: PhysicalPosition<f64>,
-    mouse_pressed: bool,
-    /// Where the left button went down, so a click can be told from a drag.
-    drag_start: Option<PhysicalPosition<f64>>,
-    /// The press that began this gesture landed on the interface, so the whole
-    /// gesture belongs to it — press, drag and release alike. Decided once, at
-    /// the press, because a drag that starts on a panel and wanders over the
-    /// chart is still the panel's drag.
-    gesture_on_ui: bool,
-    /// The pointer has moved far enough since the press for this to be a drag
-    /// rather than a click.
-    ///
-    /// Without it, every click panned the chart by the two or three pixels the
-    /// hand moves between pressing and releasing: the object bubble opened and
-    /// the chart slid out from under it at the same moment.
-    panning: bool,
-    /// The press landed on a waypoint of the route being drawn: the drag
-    /// that follows moves the waypoint, not the chart.
-    waypoint_in_hand: bool,
-    /// The same, for a single finger.
-    touch_start: Option<PhysicalPosition<f64>>,
-    // Touch state for pinch-zoom
-    touches: HashMap<u64, PhysicalPosition<f64>>,
-    pinch_start_distance: Option<f32>,
-    /// Where the two fingers' midpoint was, so a pinch can pan as it zooms.
-    pinch_centroid: Option<(f32, f32)>,
-    /// The angle of the line between the two fingers at the last move, so a
-    /// twist can turn the chart.
-    twist_angle: Option<f32>,
-    /// How far the fingers have turned since they landed, until that passes
-    /// [`TWIST_SLOP_DEG`]; `None` once it has and the chart turns with them.
-    twist_pending: Option<f32>,
+    /// The mouse and the fingers on the screen.
+    hand: Hand,
     /// Shift, Ctrl, Cmd — for the keyboard shortcuts and Ctrl-scroll zoom.
     modifiers: winit::keyboard::ModifiersState,
     // Headless capture (MANX_SHOT=path): render until tiles settle, save PNG, exit.
@@ -2063,33 +1994,14 @@ struct App {
     slow_poll_due: Option<std::time::Instant>,
 }
 
-/// The two fingers on the glass, in a fixed order (by touch id), so the line
-/// between them has a direction that does not flip from one move to the next.
-fn finger_pair(
-    touches: &HashMap<u64, PhysicalPosition<f64>>,
-) -> Option<[PhysicalPosition<f64>; 2]> {
-    if touches.len() != 2 {
-        return None;
-    }
-    let mut ids: Vec<_> = touches.keys().copied().collect();
-    ids.sort_unstable();
-    Some([touches[&ids[0]], touches[&ids[1]]])
-}
-
-/// The screen angle of the line from one finger to the other, clockwise
-/// (screen y runs down).
-fn finger_angle([a, b]: [PhysicalPosition<f64>; 2]) -> f32 {
-    ((b.y - a.y) as f32).atan2((b.x - a.x) as f32)
-}
-
 /// Where a wheel or trackpad zoom should hold still: under the pointer, or
 /// on the boat while the chart is following her — zooming anywhere else
 /// would be undone by the next position report.
-fn zoom_anchor(state: &RenderState, pointer: PhysicalPosition<f64>) -> (f32, f32) {
+fn zoom_anchor(state: &RenderState, pointer: (f32, f32)) -> (f32, f32) {
     if state.core.follow_on() {
         (state.camera.viewport_width * 0.5, state.camera.viewport_height * 0.5)
     } else {
-        (pointer.x as f32, pointer.y as f32)
+        pointer
     }
 }
 
@@ -2101,20 +2013,9 @@ impl App {
             dead_window: None,
             chart_data: None,
             keys: Arc::new(KeyStore::new()),
-            last_mouse_pos: PhysicalPosition::new(0.0, 0.0),
-            mouse_pressed: false,
-            drag_start: None,
-            gesture_on_ui: false,
-            panning: false,
-            waypoint_in_hand: false,
-            touch_start: None,
-            touches: HashMap::new(),
-            pinch_start_distance: None,
+            hand: Hand::default(),
             shot_path: std::env::var("MANX_SHOT").ok().filter(|s| !s.is_empty()),
             shot_requested: false,
-            pinch_centroid: None,
-            twist_angle: None,
-            twist_pending: Some(0.0),
             modifiers: winit::keyboard::ModifiersState::empty(),
             frame_count: 0,
             suspended: false,
@@ -2162,7 +2063,7 @@ impl App {
         // Load keys into our Arc (get_mut works since we haven't shared it yet)
         let keys = Arc::get_mut(&mut self.keys)
             .expect("KeyStore Arc should have single reference before sharing");
-        if let Err(e) = keys.load_keylists_in_dir(&dir) {
+        if let Err(e) = keys.load_chart_folder(&dir) {
             eprintln!("Warning: Could not load keys: {}", e);
         }
         println!("Loaded {} chart keys", keys.len());
@@ -2222,7 +2123,7 @@ impl App {
         let chart_dir = path.parent().unwrap_or(&path);
         let mut keys = KeyStore::new();
 
-        if let Err(e) = keys.load_keylists_in_dir(chart_dir) {
+        if let Err(e) = keys.load_chart_folder(chart_dir) {
             eprintln!("Warning: Could not load keys from {}: {}", chart_dir.display(), e);
         }
 
@@ -2458,6 +2359,9 @@ impl ApplicationHandler for App {
         // Android: the window's surface is about to go. Draw nothing until
         // resumed hands back a new one.
         self.suspended = true;
+        if let Some(state) = &mut self.state {
+            self.hand.lost(state);
+        }
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -2525,43 +2429,21 @@ impl ApplicationHandler for App {
         // or dragging the object bubble would pan the map underneath.
         let consumed = state.ui_on_window_event(&event);
 
-        // Bookkeeping that must happen whoever takes the event. The pointer
-        // is where it is even when a window's title bar is being dragged —
-        // skipping this left the next zoom anchored where the drag began —
-        // and a finger lifted off a button has still left the glass, or the
-        // next single-finger drag would pinch against a phantom.
+        // The hand is told of everything, whoever takes it: the pointer is
+        // where it is even while a window is dragged, and a button or a
+        // finger let go over the interface is still let go.
+        let scale = state.window().scale_factor() as f32;
         match &event {
-            WindowEvent::CursorMoved { position, .. } if consumed => {
-                self.last_mouse_pos = *position;
+            WindowEvent::MouseInput { state: button, button: MouseButton::Left, .. } => {
+                self.hand.button(*button == ElementState::Pressed, consumed, scale, state);
             }
-            // A button let go over the interface is still let go. Skipping
-            // this left the chart believing it was held: every move of the
-            // pointer afterwards panned the chart, with no button down.
-            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. }
-                if consumed =>
-            {
-                self.mouse_pressed = false;
-                self.drag_start = None;
-                self.panning = false;
-                self.gesture_on_ui = false;
-                if std::mem::take(&mut self.waypoint_in_hand) {
-                    state.core.route_drag_end();
-                }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.hand.mouse_moved((position.x as f32, position.y as f32), consumed, scale, state);
             }
-            WindowEvent::Touch(Touch { id, phase: TouchPhase::Ended | TouchPhase::Cancelled, .. })
-                if consumed =>
-            {
-                self.touches.remove(id);
-                self.touch_start = None;
-                self.gesture_on_ui = false;
-                self.pinch_start_distance = None;
-                self.pinch_centroid = None;
-                self.twist_angle = None;
-                self.twist_pending = Some(0.0);
+            WindowEvent::Touch(Touch { id, phase, location, .. }) => {
+                self.hand.touch(*id, *phase, (location.x as f32, location.y as f32), consumed, scale, state);
             }
-            WindowEvent::ModifiersChanged(m) => {
-                self.modifiers = m.state();
-            }
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             _ => {}
         }
 
@@ -2614,7 +2496,7 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput {
                 event: KeyEvent { logical_key, state: ElementState::Pressed, .. },
                 ..
-            } => {
+            } if !self.modifiers.control_key() && !self.modifiers.super_key() && !self.modifiers.alt_key() => {
                 const STEP: f32 = 5.0_f32 * std::f32::consts::PI / 180.0;
                 let shift = self.modifiers.shift_key();
                 // A tenth of the window per press.
@@ -2669,7 +2551,8 @@ impl ApplicationHandler for App {
                         state.set_chart_up(state.core.chart_up().next());
                         true
                     }
-                    Key::Named(NamedKey::Escape) => state.escape(),
+                    // Back is Android's own way to back out.
+                    Key::Named(NamedKey::Escape | NamedKey::GoBack | NamedKey::BrowserBack) => state.escape(),
                     _ => false,
                 };
                 if changed {
@@ -2677,86 +2560,12 @@ impl ApplicationHandler for App {
                 }
             }
 
-            WindowEvent::MouseInput { state: btn_state, button, .. } => {
-                if button == MouseButton::Left {
-                    let pressed = btn_state == ElementState::Pressed;
-                    if pressed {
-                        // At the press itself: egui's own pointer is still
-                        // where it was a frame ago.
-                        self.gesture_on_ui = state.ui_covers(
-                            self.last_mouse_pos.x as f32,
-                            self.last_mouse_pos.y as f32,
-                        );
-                        self.drag_start = Some(self.last_mouse_pos);
-                        self.panning = false;
-                        self.waypoint_in_hand = !self.gesture_on_ui
-                            && state.route_drag_begin(
-                                self.last_mouse_pos.x as f32,
-                                self.last_mouse_pos.y as f32,
-                            );
-                    } else if self.gesture_on_ui {
-                        self.gesture_on_ui = false;
-                        self.drag_start = None;
-                        self.mouse_pressed = false;
-                        return;
-                    } else if let Some(start) = self.drag_start.take() {
-                        // A waypoint let go stays where it was dropped. If it
-                        // never moved, the press was a tap on it, and falls
-                        // through to be one.
-                        if std::mem::take(&mut self.waypoint_in_hand) {
-                            state.core.route_drag_end();
-                            state.mark_dirty();
-                        }
-                        // A click identifies what is under it; a drag pans. The
-                        // two arrive as the same pair of events, so they are
-                        // told apart by how far the pointer moved in between.
-                        let moved = ((self.last_mouse_pos.x - start.x).powi(2)
-                            + (self.last_mouse_pos.y - start.y).powi(2))
-                        .sqrt();
-                        if is_tap(moved, CLICK_SLOP * state.window().scale_factor(), self.panning) {
-                            let (x, y) = (self.last_mouse_pos.x as f32, self.last_mouse_pos.y as f32);
-                            state.tap_at_screen(x, y);
-                        }
-                    }
-                    self.mouse_pressed = pressed;
-                }
-            }
-
-            WindowEvent::CursorMoved { position, .. } => {
-                if self.mouse_pressed && !self.gesture_on_ui {
-                    // Only once the hand has clearly moved. Panning from the
-                    // first pixel means a click drags the chart a little, which
-                    // reads as the map slipping the moment you tap it.
-                    if !self.panning {
-                        if let Some(start) = self.drag_start {
-                            let moved = ((position.x - start.x).powi(2)
-                                + (position.y - start.y).powi(2))
-                            .sqrt();
-                            self.panning = moved > CLICK_SLOP * state.window().scale_factor();
-                        }
-                    }
-                    if self.panning && self.waypoint_in_hand {
-                        state.route_drag_to(position.x as f32, position.y as f32);
-                        state.mark_dirty();
-                    } else if self.panning {
-                        // Taking the chart in hand takes it off follow, or
-                        // the next fix would undo the drag.
-                        state.release_follow();
-                        let dx = (position.x - self.last_mouse_pos.x) as f32;
-                        let dy = (position.y - self.last_mouse_pos.y) as f32;
-                        state.camera.pan(dx, dy);
-                        state.mark_dirty();
-                    }
-                }
-                self.last_mouse_pos = position;
-            }
-
             // A wheel zooms. A trackpad's two-finger swipe arrives as pixel
             // deltas and pans, as it does in every Mac map; Ctrl or Cmd held
             // makes it zoom instead. (winit's PanGesture never fires on macOS,
             // so the swipe has to be read here.)
             WindowEvent::MouseWheel { delta, .. } => {
-                let (ax, ay) = zoom_anchor(state, self.last_mouse_pos);
+                let (ax, ay) = zoom_anchor(state, self.hand.pointer());
                 match delta {
                     MouseScrollDelta::LineDelta(_, y) => {
                         state.camera.zoom_by_wheel(y, ax, ay);
@@ -2778,14 +2587,14 @@ impl ApplicationHandler for App {
             WindowEvent::PinchGesture { delta, .. } => {
                 // delta is additive: positive = zoom in
                 let factor = 1.0 + delta as f32;
-                let (ax, ay) = zoom_anchor(state, self.last_mouse_pos);
+                let (ax, ay) = zoom_anchor(state, self.hand.pointer());
                 state.camera.zoom_at(factor, ax, ay);
                 state.mark_dirty();
             }
 
             // Positive is anticlockwise; the chart turns with the fingers.
             WindowEvent::RotationGesture { delta, .. } => {
-                let (ax, ay) = (self.last_mouse_pos.x as f32, self.last_mouse_pos.y as f32);
+                let (ax, ay) = self.hand.pointer();
                 state.twist_chart(-(delta as f64).to_radians(), ax, ay);
                 state.mark_dirty();
             }
@@ -2794,163 +2603,6 @@ impl ApplicationHandler for App {
                 state.release_follow();
                 state.camera.pan(delta.x, delta.y);
                 state.mark_dirty();
-            }
-
-            // Raw touch events (Pi touchscreen)
-            WindowEvent::Touch(Touch { id, phase, location, .. }) => {
-                match phase {
-                    TouchPhase::Started => {
-                        self.touches.insert(id, location);
-                        // Where a single finger went down, so a tap can be told
-                        // from a pan on release.
-                        if self.touches.len() == 1 {
-                            self.touch_start = Some(location);
-                            // At the finger, not egui's hover: a touch screen
-                            // has no hover, so egui forgets the pointer
-                            // between touches and would answer "not over the
-                            // interface" for every tap on a panel.
-                            self.gesture_on_ui =
-                                state.ui_covers(location.x as f32, location.y as f32);
-                            self.panning = false;
-                            self.waypoint_in_hand = !self.gesture_on_ui
-                                && state.route_drag_begin(location.x as f32, location.y as f32);
-                        } else {
-                            self.touch_start = None;
-                            // A second finger makes it a pinch: whatever
-                            // waypoint was in hand is put down where it is.
-                            if std::mem::take(&mut self.waypoint_in_hand) {
-                                state.core.route_drag_end();
-                            }
-                        }
-                        if self.touches.len() == 2 {
-                            // Inline distance calculation to avoid borrow conflicts
-                            let positions: Vec<_> = self.touches.values().collect();
-                            let dx = positions[0].x - positions[1].x;
-                            let dy = positions[0].y - positions[1].y;
-                            self.pinch_start_distance = Some(((dx * dx + dy * dy) as f32).sqrt());
-                        }
-                        self.twist_angle = finger_pair(&self.touches).map(finger_angle);
-                        self.twist_pending = Some(0.0);
-                    }
-                    TouchPhase::Moved => {
-                        let old_location = self.touches.get(&id).copied();
-                        self.touches.insert(id, location);
-
-                        if self.touches.len() == 2 {
-                            // Two-finger pinch zoom - inline calculations to avoid borrow conflicts
-                            let positions: Vec<_> = self.touches.values().collect();
-                            let dx = positions[0].x - positions[1].x;
-                            let dy = positions[0].y - positions[1].y;
-                            let new_distance = ((dx * dx + dy * dy) as f32).sqrt();
-                            let cx = ((positions[0].x + positions[1].x) / 2.0) as f32;
-                            let cy = ((positions[0].y + positions[1].y) / 2.0) as f32;
-
-                            if let Some(sd) = self.pinch_start_distance {
-                                if sd > 10.0 {
-                                    let factor = new_distance / sd;
-                                    if state.core.follow_on() {
-                                        // Following: zoom about the boat,
-                                        // which is where the chart keeps her.
-                                        let (w, h) = (
-                                            state.camera.viewport_width,
-                                            state.camera.viewport_height,
-                                        );
-                                        state.camera.zoom_at(factor, w * 0.5, h * 0.5);
-                                    } else {
-                                        state.camera.zoom_at(factor, cx, cy);
-                                        // Two fingers move the chart as well
-                                        // as scale it, as on any phone map.
-                                        if let Some((px, py)) = self.pinch_centroid {
-                                            state.camera.pan(cx - px, cy - py);
-                                        }
-                                    }
-                                    state.mark_dirty();
-                                }
-                            }
-                            // Two fingers turning turn the chart, once they
-                            // have turned far enough to mean it.
-                            if let Some(pair) = finger_pair(&self.touches) {
-                                let angle = finger_angle(pair);
-                                if let Some(prev) = self.twist_angle {
-                                    let pi = std::f32::consts::PI;
-                                    let step = (angle - prev + pi).rem_euclid(2.0 * pi) - pi;
-                                    match self.twist_pending {
-                                        Some(sum) if (sum + step).abs() < TWIST_SLOP_DEG.to_radians() => {
-                                            self.twist_pending = Some(sum + step);
-                                        }
-                                        Some(sum) => {
-                                            self.twist_pending = None;
-                                            state.twist_chart((sum + step) as f64, cx, cy);
-                                        }
-                                        None => state.twist_chart(step as f64, cx, cy),
-                                    }
-                                }
-                                self.twist_angle = Some(angle);
-                            }
-                            self.pinch_start_distance = Some(new_distance);
-                            self.pinch_centroid = Some((cx, cy));
-                        } else if self.touches.len() == 1 && !self.gesture_on_ui {
-                            // Single-finger pan, once it is clearly a drag.
-                            if !self.panning {
-                                if let Some(start) = self.touch_start {
-                                    let moved = ((location.x - start.x).powi(2)
-                                        + (location.y - start.y).powi(2))
-                                    .sqrt();
-                                    self.panning = moved > TOUCH_SLOP * state.window().scale_factor();
-                                }
-                            }
-                            if self.panning && self.waypoint_in_hand {
-                                // Above the finger, not under it: the finger
-                                // hides exactly the spot being chosen.
-                                let lift = TOUCH_LIFT * state.window().scale_factor();
-                                state.route_drag_to(location.x as f32, (location.y - lift) as f32);
-                                state.mark_dirty();
-                            } else if let (true, Some(old_loc)) = (self.panning, old_location) {
-                                state.release_follow();
-                                let dx = (location.x - old_loc.x) as f32;
-                                let dy = (location.y - old_loc.y) as f32;
-                                state.camera.pan(dx, dy);
-                                state.mark_dirty();
-                            }
-                        }
-                    }
-                    TouchPhase::Ended | TouchPhase::Cancelled => {
-                        // A tap identifies what is under the finger; a drag
-                        // pans. Ten pixels of slop, because a finger on glass
-                        // never lifts from exactly where it landed.
-                        if std::mem::take(&mut self.waypoint_in_hand) {
-                            state.core.route_drag_end();
-                            state.mark_dirty();
-                        }
-                        if phase == TouchPhase::Ended {
-                            if let Some(start) = self.touch_start.take() {
-                                let moved = ((location.x - start.x).powi(2)
-                                    + (location.y - start.y).powi(2))
-                                .sqrt();
-                                if is_tap(moved, TOUCH_SLOP * state.window().scale_factor(), self.panning)
-                                    && self.touches.len() == 1
-                                    && !self.gesture_on_ui
-                                {
-                                    state.tap_at_screen(location.x as f32, location.y as f32);
-                                }
-                            }
-                        }
-                        self.touches.remove(&id);
-                        self.pinch_start_distance = None;
-                        self.pinch_centroid = None;
-                        self.twist_angle = None;
-                        self.twist_pending = Some(0.0);
-                        // The finger left behind by a pinch carries on panning
-                        // straight away, rather than having to be lifted and
-                        // put down again. It can no longer be a tap.
-                        self.touch_start = None;
-                        if self.touches.len() == 1 && !self.gesture_on_ui {
-                            self.panning = true;
-                        } else {
-                            self.gesture_on_ui = false;
-                        }
-                    }
-                }
             }
 
             _ => {}

@@ -40,6 +40,20 @@ struct Orders<'a> {
     mine: u64,
 }
 
+/// Where the worker says what it hears, under the number of the instruction
+/// it hears it for: what a server said before the user turned to another is
+/// about another boat.
+struct Out {
+    tx: Sender<(u64, Event)>,
+    order: std::cell::Cell<u64>,
+}
+
+impl Out {
+    fn send(&self, event: Event) -> Result<(), ()> {
+        self.tx.send((self.order.get(), event)).map_err(|_| ())
+    }
+}
+
 impl Orders<'_> {
     fn superseded(&self) -> bool {
         self.newest.load(Ordering::Relaxed) != self.mine
@@ -93,7 +107,7 @@ fn host(url: &str) -> &str {
 
 pub struct SignalKService {
     tx: Sender<Request>,
-    rx: Receiver<Event>,
+    rx: Receiver<(u64, Event)>,
     /// The number of the newest instruction sent. See [`Orders`].
     newest: Arc<AtomicU64>,
     _thread: thread::JoinHandle<()>,
@@ -108,12 +122,12 @@ impl Default for SignalKService {
 impl SignalKService {
     pub fn new() -> Self {
         let (tx, request_rx) = channel::<Request>();
-        let (event_tx, rx) = channel::<Event>();
+        let (event_tx, rx) = channel::<(u64, Event)>();
         let newest = Arc::new(AtomicU64::new(0));
         let worker_newest = Arc::clone(&newest);
         let thread = thread::Builder::new()
             .name("signalk".into())
-            .spawn(move || worker(request_rx, event_tx, worker_newest))
+            .spawn(move || worker(request_rx, Out { tx: event_tx, order: Default::default() }, worker_newest))
             .expect("spawn signalk thread");
         Self {
             tx,
@@ -133,12 +147,14 @@ impl SignalKService {
         let _ = self.tx.send(Request::Disconnect { order });
     }
 
-    /// Everything that has arrived since the last call.
+    /// Everything that has arrived since the last call, for the newest
+    /// instruction.
     pub fn poll(&self) -> Vec<Event> {
         let mut out = Vec::new();
         loop {
             match self.rx.try_recv() {
-                Ok(e) => out.push(e),
+                Ok((order, e)) if order == self.newest.load(Ordering::Relaxed) => out.push(e),
+                Ok(_) => {}
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
         }
@@ -184,9 +200,11 @@ pub fn normalise_url(input: &str) -> String {
     let base = host_and_path
         .strip_suffix("/admin")
         .unwrap_or(host_and_path);
-    if base.contains("/signalk/") {
+    if base.contains("/signalk/") && base.contains("/stream") {
         return format!("{scheme}://{base}");
     }
+    // The server's own list of what it offers, or its data page.
+    let base = base.split_once("/signalk").map_or(base, |(host, _)| host);
 
     // A host with no port is the Signal K default, 3000 — except for a public
     // name, where the TLS port is implied and adding 3000 would break it.
@@ -202,7 +220,7 @@ pub fn normalise_url(input: &str) -> String {
     format!("{scheme}://{authority}/signalk/v1/stream?subscribe=none")
 }
 
-fn worker(requests: Receiver<Request>, events: Sender<Event>, newest: Arc<AtomicU64>) {
+fn worker(requests: Receiver<Request>, events: Out, newest: Arc<AtomicU64>) {
     let mut url: Option<String> = None;
     // Backoff doubles to a ceiling: a boat at anchor with the server off
     // should not spin, but a server coming back after a reboot should be
@@ -228,10 +246,12 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, newest: Arc<Atomic
                 url = Some(u);
                 attempt = 0;
                 mine = order;
+                events.order.set(order);
             }
             Some(Request::Disconnect { order }) => {
                 url = None;
                 mine = order;
+                events.order.set(order);
                 let _ = events.send(Event::Status(Status::Disconnected));
                 continue;
             }
@@ -301,7 +321,7 @@ fn worker(requests: Receiver<Request>, events: Sender<Event>, newest: Arc<Atomic
 ///
 /// One second of boat per tick, ticked four times a second — fast enough that
 /// the marker moves visibly, slow enough that the numbers are readable.
-fn simulate(course: super::sim::Course, events: &Sender<Event>, orders: &Orders) {
+fn simulate(course: super::sim::Course, events: &Out, orders: &Orders) {
     const TICK: Duration = Duration::from_millis(250);
     let mut sim = super::sim::Simulator::new(course);
     // Traffic too, so the AIS layer can be seen without standing up a server.
@@ -385,7 +405,7 @@ fn open(url: &str, timeout: Duration) -> Result<Socket, String> {
 /// One connection, from handshake to close.
 fn run_once(
     url: &str,
-    events: &Sender<Event>,
+    events: &Out,
     orders: &Orders,
     connected: &mut bool,
 ) -> Result<(), String> {
@@ -458,9 +478,9 @@ fn run_once(
 }
 
 /// How long a single read may block before the loop looks up.
-const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Consecutive silent reads that mean the link, not the server, is quiet.
-const SILENT_READS_BEFORE_DEAD: u32 = 3;
+const SILENT_READS_BEFORE_DEAD: u32 = 60;
 
 /// Put a read deadline on the TCP socket underneath the WebSocket, plain or
 /// TLS. Failure to set it is logged and tolerated: a socket without a
@@ -580,6 +600,32 @@ mod tests {
             normalise_url("http://192.168.1.50:3000/admin/"),
             "ws://192.168.1.50:3000/signalk/v1/stream?subscribe=none"
         );
+    }
+
+    #[test]
+    fn a_page_of_the_server_s_data_someone_pasted_works() {
+        for typed in ["http://192.168.1.50:3000/signalk", "http://192.168.1.50:3000/signalk/v1/api/", "192.168.1.50/signalk/"] {
+            assert_eq!(normalise_url(typed), "ws://192.168.1.50:3000/signalk/v1/stream?subscribe=none", "{typed}");
+        }
+    }
+
+    /// What one server sent and was not yet read is not taken for what the
+    /// next one sends.
+    #[test]
+    fn nothing_from_the_last_server_reaches_the_next() {
+        let s = SignalKService::new();
+        s.connect("sim:56.1,11.2".into());
+        thread::sleep(Duration::from_millis(900));
+        s.connect("sim:40.0,-70.0".into());
+        let seen = wait_for(&s, |e| matches!(e, Event::Delta(_)));
+        for e in &seen {
+            let Event::Delta(d) = e else { continue };
+            for u in &d.updates {
+                if let delta::Value::Position { lat, .. } = u.value {
+                    assert!((lat - 40.0).abs() < 1.0, "from the server before: {u:?}");
+                }
+            }
+        }
     }
 
     #[test]

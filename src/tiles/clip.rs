@@ -244,7 +244,8 @@ pub fn simplify_polyline(points: &[[f64; 2]], epsilon: f64) -> Vec<[f64; 2]> {
     }
 }
 
-/// Perpendicular distance from point `p` to the line segment (a, b).
+/// Distance from point `p` to the segment (a, b): beyond an end, to that end.
+/// (To the line through both, a spit that runs on past the end was no detour.)
 fn perpendicular_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
@@ -255,9 +256,8 @@ fn perpendicular_distance(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
         let ey = p[1] - a[1];
         return (ex * ex + ey * ey).sqrt();
     }
-    // Distance = |cross product| / |line length|
-    let cross = (p[0] - a[0]) * dy - (p[1] - a[1]) * dx;
-    cross.abs() / len_sq.sqrt()
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+    (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
 }
 
 /// Clip a single line segment to bounds using Cohen-Sutherland algorithm.
@@ -332,6 +332,15 @@ pub fn outcode(p: [f64; 2], bounds: &TileBounds) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line that doubles back past its own end: the spit is 50 m long, and
+    /// lies on the line through both ends.
+    #[test]
+    fn a_spit_beyond_the_end_is_not_simplified_away() {
+        let spit = [[0.0, 0.0], [60.0, 0.0], [10.0, 0.0]];
+        assert_eq!(simplify_polyline(&spit, 1.0), spit);
+        assert_eq!(simplify_polyline(&[[0.0, 0.0], [5.0, 0.1], [10.0, 0.0]], 1.0).len(), 2);
+    }
 
     /// Two neighbouring tiles clipping one line agree on the arc length at
     /// their shared edge, and a piece that re-enters a tile carries the
