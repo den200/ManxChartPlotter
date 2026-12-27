@@ -134,6 +134,46 @@ fn a_man_overboard_mark_is_not_given_up_for_less() {
     assert_eq!(b.core.watch.mob.as_ref().unwrap().at, Some(HERE));
 }
 
+/// Asked for two places one after the other, the answer that comes last may
+/// be the first one's. And one that comes after the sheet was closed leaves
+/// it closed.
+#[test]
+fn the_weather_shown_is_of_the_place_asked_for_last() {
+    use super::plans::RouteNetEvent;
+    use crate::nav::pointfx::PointForecast;
+    let mut b = Boat::new();
+    let tx = b.core.route_net_sender();
+    b.core.point_asked = 2;
+    b.core.views.sheet.busy = true;
+    let of = |lat: f64| Box::new(PointForecast { lat, lon: 11.0, ..PointForecast::default() });
+    tx.send(RouteNetEvent::PointLoaded(2, of(57.0))).unwrap();
+    tx.send(RouteNetEvent::PointFailed(1, "no answer".into())).unwrap();
+    tx.send(RouteNetEvent::PointLoaded(1, of(55.0))).unwrap();
+    b.core.poll();
+    let sheet = &b.core.views.sheet;
+    assert_eq!(sheet.anchor, Some([57.0, 11.0]));
+    assert!(!sheet.busy && !sheet.show && !sheet.status.contains("no answer"), "{}", sheet.status);
+}
+
+/// The route is kept, but the newest forecast knows of too little water on
+/// it: said without being asked. That a wave forecast is missing is not.
+#[test]
+fn what_is_grave_about_a_kept_route_is_said_unasked() {
+    use crate::nav::wxroute::Replanned;
+    let mut b = Boat::new();
+    b.at(HERE);
+    let id = b.draw(&[HERE, nm(5.0, 0.0)]);
+    b.act(UiAction::RouteActivate { route_id: id });
+    let keep = |w: &str| Ok(Replanned::Keep(chrono::Utc::now(), vec![w.into()]));
+    b.core.take_replanned(id, keep("planned without the waves"));
+    assert_eq!(b.core.views.weather.reroute, None);
+    b.core.take_replanned(id, keep("NOT ENOUGH WATER at all hours"));
+    assert!(b.core.views.weather.reroute.as_ref().unwrap().text.contains("NOT ENOUGH WATER"));
+    b.core.replan_asked = true;
+    b.core.take_replanned(id, keep("planned without the waves"));
+    assert!(b.core.views.weather.status.contains("Planned without the waves"));
+}
+
 #[test]
 fn a_silenced_anchor_watch_rings_when_the_boat_drags() {
     let mut b = Boat::new();

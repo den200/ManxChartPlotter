@@ -204,7 +204,15 @@ pub fn stands_at_a_bridge(feature: &Feature) -> bool {
 
 /// A danger that is no smaller to a keel for being smaller than a grid cell.
 pub fn is_danger_spot(feature: &Feature) -> bool {
-    matches!(s57_code_to_acronym(feature.type_code), "OBSTRN" | "WRECKS" | "UWTROC")
+    matches!(
+        s57_code_to_acronym(feature.type_code),
+        "OBSTRN" | "WRECKS" | "UWTROC" | "CBLOHD" | "PIPOHD" | "CONVYR"
+    )
+}
+
+/// An area the chart asks care in, whatever the router makes of it.
+pub fn asks_care(feature: &Feature) -> bool {
+    matches!(s57_code_to_acronym(feature.type_code), "CTNARE" | "MIPARE" | "TSEZNE") || passage_restricted(feature)
 }
 
 /// The way ships go in a traffic lane, degrees true.

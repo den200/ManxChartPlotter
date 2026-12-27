@@ -453,12 +453,13 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
     // Π₂ = C/V: current faster than the boat makes pockets radial pruning
     // cannot see. The fallback is a wider frontier — more survivors per
     // sector — which is the affordable version of exact region pruning.
-    let v_max_kt = (0..=60)
+    let v_max_kt = ((0..=60)
         .map(|tws| input.polar.vmg_at(tws as f64).beat_stw_kt.max(
             input.polar.speed_kt(90.0, tws as f64).unwrap_or(0.0) as f32,
         ))
         .fold(0.0f32, f32::max) as f64
-        * cfg.polar_day.min(cfg.polar_night);
+        * cfg.polar_day.min(cfg.polar_night))
+        .max(cfg.motor_speed_kt.unwrap_or(0.0));
     let c_max_kt = input
         .current
         .map(|c| c.max_speed_ms() * MS_TO_KNOTS_INV)
@@ -495,6 +496,10 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
     // grinding out the full step limit to say so costs the better part of a
     // minute on a Pi. A beat gains ground every ring; even a foul current
     // does, or the passage was never going to happen.
+    /// Nodes carried into the next ring where the stream may outrun the boat:
+/// those nearest the mark.
+    const MOST_KEPT: usize = 20_000;
+
     const STALL_RINGS: usize = 40;
     let mut nearest_d2 = dist2(start_m, finish_m);
     let mut rings_since_nearer = 0usize;
@@ -598,12 +603,7 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
                 behind += 20.0;
             }
             if let Some(motor) = cfg.motor_speed_kt {
-                let sail_toward = input
-                    .polar
-                    .speed_kt(signed_diff_deg(bearing_fin, wind_from).abs(), tws)
-                    .unwrap_or(0.0)
-                    * sail_f;
-                if sail_toward < cfg.motor_threshold_kt {
+                if sail_toward(input.polar, bearing_fin, wind_from, tws) * sail_f < cfg.motor_threshold_kt {
                     // The whole fan under engine: in a cross-stream the
                     // compensated heading beats aiming at the mark, and only
                     // a fan candidate can hold it.
@@ -759,7 +759,12 @@ pub fn solve(input: &IsochroneInput<'_>) -> Result<Isoroute, IsoError> {
             };
         }
         frontier = if pruning_fallback {
-            cells.values().map(|&(_, i)| i).collect()
+            // One node per cell of all the sea reached so far: over a long
+            // passage that is more than a small computer can carry on.
+            let mut kept: Vec<(f64, u32)> = cells.values().copied().collect();
+            kept.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            kept.truncate(MOST_KEPT);
+            kept.into_iter().map(|(_, i)| i).collect()
         } else {
             sectors
                 .iter()
@@ -1015,8 +1020,10 @@ pub(crate) fn closing_legs(
             }
         }
     }
-    // Motoring: fixed speed, exact Zermelo.
-    if let Some(m) = input.config.motor_speed_kt.map(|m| m * wave_f) {
+    // Motoring: fixed speed, exact Zermelo. Only where the sails would crawl
+    // (§2.11): that the engine is faster is no reason to start it.
+    let crawls = sail_toward(input.polar, bearing, wind_from, tws) * sail_f < input.config.motor_threshold_kt;
+    if let Some(m) = input.config.motor_speed_kt.filter(|_| crawls).map(|m| m * wave_f) {
         if let Some(t) = fixed_speed_time(d_vec, kt_to_pl(m)) {
             if seg_ok(pos, finish_m, time_ms, time_ms + (t * 1000.0) as i64) {
                 let aim = [d_vec[0] - c_pl[0] * t, d_vec[1] - c_pl[1] * t];
@@ -1114,6 +1121,23 @@ pub(crate) fn closing_legs(
         }
     }
     best.map(|(_, legs)| legs)
+}
+
+/// What sailing makes good towards a mark, knots: straight at it, or
+/// tacking or gybing her way there at the best angle.
+fn sail_toward(polar: &Polar, bearing: Bam, wind_from: Bam, tws: f64) -> f64 {
+    let twa = signed_diff_deg(bearing, wind_from).abs();
+    let vmg = polar.vmg_at(tws);
+    let straight = polar.speed_kt(twa, tws).unwrap_or(0.0);
+    // Legs at that angle either side of the wind that end on the bearing.
+    let zigzag = if twa < vmg.beat_twa_deg as f64 {
+        vmg.beat_vmg_kt as f64 / twa.to_radians().cos()
+    } else if twa > (vmg.run_twa_deg as f64).max(90.0) {
+        vmg.run_vmg_kt as f64 / -twa.to_radians().cos()
+    } else {
+        0.0
+    };
+    straight.max(zigzag)
 }
 
 /// Walk the parents back and post-process (§7.8): merge collinear runs,
@@ -1283,7 +1307,7 @@ fn leg_clear(input: &IsochroneInput<'_>, a: [f64; 2], b: [f64; 2]) -> bool {
     grid.segment_clear(a, b, input.offing_min_m * k)
 }
 
-fn point_segment_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+pub(crate) fn point_segment_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let ab = [b[0] - a[0], b[1] - a[1]];
     let len2 = ab[0] * ab[0] + ab[1] * ab[1];
     let t = if len2 <= f64::EPSILON {
@@ -3184,28 +3208,36 @@ twa/tws\t6\t20
         assert!((t - 40.0 / (6.0 * METRES_PER_NM / 3600.0)).abs() < 0.01, "{t} s");
     }
 
-    /// §2.11: the engine comes on when sailing is slower, not when it is
-    /// merely as quick. Motor at the sail's own 6.0 kn: she sails. Motor at
-    /// 8 kn: she motors.
+    /// §2.11: the engine comes on when she sails slower than the threshold,
+    /// not because it is faster. Six knots of beam reach are sailed, beside
+    /// an engine of eight; if the crew wants more than six, she motors. An
+    /// engine slower than the sails is no help either way.
     #[test]
-    fn the_closing_motors_only_when_the_engine_is_faster() {
+    fn the_closing_motors_only_when_the_sails_would_crawl() {
         let p = polar();
         let wind = ConstantWind { from_deg: 0.0, tws_kt: 10.0 };
         let pos = merc(START);
         let k = k_of(pos);
         let finish = [pos[0] + 2.0 * METRES_PER_NM * k, pos[1]];
-        let with_motor = |kt: f64| {
+        let upwind = [pos[0], pos[1] + 2.0 * METRES_PER_NM * k];
+        let with_motor = |kt: f64, threshold: f64, to: [f64; 2]| {
             let mut cfg = config();
             cfg.motor_speed_kt = Some(kt);
+            cfg.motor_threshold_kt = threshold;
             let input = open_water(&p, &wind, &cfg, START, 600);
-            close(&input, pos, 0, None, finish, k, (0.0, 10.0), (0.0, 0.0), 1.0, (0, 0)).unwrap()
+            close(&input, pos, 0, None, to, k, (0.0, 10.0), (0.0, 0.0), 1.0, (0, 0)).unwrap()
         };
-        let legs = with_motor(6.0);
-        assert!(!legs[0].motoring, "motored at no gain");
-        assert!((legs[0].end_time_ms as f64 / 3_600_000.0 - 2.0 / 6.0).abs() < 1e-4);
-        let legs = with_motor(8.0);
-        assert!(legs[0].motoring, "sailed when the engine was faster");
-        assert!((legs[0].end_time_ms as f64 / 3_600_000.0 - 2.0 / 8.0).abs() < 1e-4);
+        for (kt, threshold, motors) in [(8.0, 2.0, false), (8.0, 6.1, true), (6.0, 6.1, false)] {
+            let legs = with_motor(kt, threshold, finish);
+            assert_eq!(legs[0].motoring, motors, "{kt} kn, threshold {threshold}");
+            let speed = if motors { kt } else { 6.0 };
+            assert!((legs[0].end_time_ms as f64 / 3_600_000.0 - 2.0 / speed).abs() < 1e-4);
+        }
+        // Straight into the wind she makes no way at all, but tacking she
+        // does: that is what is judged.
+        let made_good = p.vmg_at(10.0).beat_vmg_kt as f64;
+        assert!(!with_motor(8.0, made_good - 0.1, upwind)[0].motoring);
+        assert!(with_motor(8.0, made_good + 0.1, upwind)[0].motoring);
     }
 
     /// The sea slows the engine on the closing leg as on the stepped ones:

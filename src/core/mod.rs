@@ -106,6 +106,10 @@ pub struct Core {
     /// A place the next point forecast was asked for by name ("Weather
     /// here" on a tap), instead of the middle of the screen. Taken once.
     pub(crate) weather_at: Option<crate::geo::LatLon>,
+    /// Which point forecast was asked for last.
+    pub(crate) point_asked: u64,
+    /// A current field is on its way.
+    pub(crate) current_busy: bool,
     /// What the screen now giving the orders is looking at.
     pub(crate) eye: Eye,
     /// Asked of the screen: show all of this.
@@ -178,6 +182,8 @@ impl Core {
             route_undo: Vec::new(),
             route_drag: None,
             weather_at: None,
+            point_asked: 0,
+            current_busy: false,
             eye: Eye::default(),
             look: None,
             opened: None,
@@ -791,11 +797,12 @@ impl Core {
             UiAction::WeatherSheetToggle => {
                 let sheet = &mut self.views.sheet;
                 sheet.show = !sheet.show;
-                let (showing, empty) = (sheet.show, sheet.data.is_none());
-                // Opening it with nothing in it fetches for where the
-                // chart is looking — one click, not two, same as the
-                // barbs have always done.
-                if showing && empty {
+                let old = sheet.data.as_ref().is_none_or(|d| d.is_old(chrono::Utc::now().timestamp_millis()));
+                let (showing, stale) = (sheet.show, old && !sheet.busy);
+                // Opening it with nothing in it, or something old, fetches
+                // for where the chart is looking — one click, not two, same
+                // as the barbs have always done. The old stays until then.
+                if showing && stale {
                     self.spawn_point_fetch();
                 }
                 self.needs_redraw = true;

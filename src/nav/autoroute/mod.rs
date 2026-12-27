@@ -324,7 +324,27 @@ impl Corridor {
                 .map(|p| crate::nav::pointfx::place_label(p.lat, p.lon))
                 .collect()
         };
-        let bridges = places(&self.grid.bridges, BRIDGES_APART_M);
+        // A bridge that is only a point: near enough to be one the route
+        // goes under.
+        let near = |opens: bool| {
+            let reach = 0.25 * METRES_PER_NM * self.k;
+            let by = |p: [f64; 2]| points.windows(2).any(|w| crate::nav::isochrone::point_segment_dist(p, w[0], w[1]) < reach);
+            let spots = self.grid.spots.iter().filter(move |s| s.1 == opens && by(s.0));
+            spots.map(|s| {
+                let (lat, lon) = Projection::to_wgs84(s.0[0], s.0[1]);
+                crate::nav::pointfx::place_label(lat, lon)
+            }).collect::<Vec<_>>()
+        };
+        let low = near(false);
+        if !low.is_empty() {
+            notes.push(format!(
+                "A LOW BRIDGE, OR ONE OF UNKNOWN HEIGHT, near {} — the chart shows it only as a point, not \
+                 how far it reaches. Check that you clear it",
+                low.join(" and near ")
+            ));
+        }
+        let mut bridges = places(&self.grid.bridges, BRIDGES_APART_M);
+        bridges.extend(near(true));
         if !bridges.is_empty() {
             notes.push(format!(
                 "{} must open for you, near {} — check opening hours and how to call. Waiting \
@@ -343,6 +363,41 @@ impl Corridor {
             ));
         }
         notes
+    }
+
+    /// Where a way planned earlier now runs over a hazard, if it does. Only
+    /// where one covers the middle of a grid cell the way passes close to, or
+    /// of all four round a point on it: it was drawn on another grid, and
+    /// may graze the cells of this one. The quay at either end is not
+    /// looked at.
+    pub fn not_clear_at(&self, points: &[[f64; 2]]) -> Option<LatLon> {
+        let (first, last) = (points.first()?, points.last()?);
+        let near = 0.1 * METRES_PER_NM * self.k;
+        let step = self.grid.res * 0.25;
+        for w in points.windows(2) {
+            let n = ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / step).ceil().max(1.0) as usize;
+            for i in 0..=n {
+                let f = i as f64 / n as f64;
+                let p = [w[0][0] + (w[1][0] - w[0][0]) * f, w[0][1] + (w[1][1] - w[0][1]) * f];
+                let far = |q: &[f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+                if far(first) < near || far(last) < near {
+                    continue;
+                }
+                let Some((x, y)) = self.grid.cell_of(p) else { continue };
+                let c = self.grid.centre(x, y);
+                // The cells beside this one that the point leans towards.
+                let side = |v: usize, p: f64, c: f64| if p < c { v.saturating_sub(1) } else { v + 1 };
+                let (x2, y2) = (side(x, p[0], c[0]), side(y, p[1], c[1]));
+                if self.grid.is_blocked_loose(x, y)
+                    && (far(&c) < 0.3 * self.grid.res
+                        || [(x2, y), (x, y2), (x2, y2)].iter().all(|&(x, y)| self.grid.is_blocked_loose(x, y)))
+                {
+                    let (lat, lon) = Projection::to_wgs84(p[0], p[1]);
+                    return Some(LatLon::new(lat, lon));
+                }
+            }
+        }
+        None
     }
 
     /// Its length over the ground.
@@ -468,7 +523,7 @@ pub fn corridor(
                         fine.debug_png_at(&points, at, 200, &out);
                     }
                 }
-                if points.windows(2).any(|w| fine.segment_touches_soft(w[0], w[1])) {
+                if points.windows(2).any(|w| fine.segment_asks_care(w[0], w[1])) {
                     warnings.push(CAUTION_AREA_NOTE.into());
                 }
                 let to_latlon = |p: [f64; 2]| {
@@ -876,6 +931,7 @@ fn stamp_hazards(grid: &mut Grid, sources: &[ChartSource<'_>], safety: &SafetyCo
         grid.open_gate(span, &openings.low);
     }
     grid.bridges.extend(openings.lines);
+    grid.spots = openings.spots;
     if safety.use_canals {
         locks::open_locks(grid, &openings.locks, &ordered, safety);
     }
@@ -893,6 +949,8 @@ struct Openings {
     lines: Vec<[[f64; 2]; 2]>,
     /// Bridges that do not open and are too low.
     low: Vec<grid::LowBridge>,
+    /// Bridges in the boat's way that are only a point, and whether they open.
+    spots: Vec<([f64; 2], bool)>,
     /// Lock gates, with their chart's scale.
     locks: Vec<(locks::Gate, i64)>,
 }
@@ -913,6 +971,7 @@ impl Openings {
                 !grid::point_in_triangle(centre, tri)
             });
             self.lines.retain(|l| !grid::point_in_triangle(locks::middle(l), tri));
+            self.spots.retain(|s| !grid::point_in_triangle(s.0, tri));
             for b in &mut self.low {
                 b.lines.retain(|l| !grid::point_in_triangle(locks::middle(l), tri));
                 b.triangles.retain(|t| {
@@ -972,9 +1031,14 @@ fn stamp_chart(grid: &mut Grid, source: &ChartSource<'_>, safety: &SafetyConfig,
             }
             continue;
         }
+        let care = hazards::asks_care(feature);
         let Some(severity) = hazards::classify(feature, safety) else {
+            if let Some(geom) = feature.area_geometry.as_ref().filter(|_| care) {
+                geom.for_each_triangle_global(info.ref_lat, info.ref_lon, |tri| grid.stamp_care(tri));
+            }
             continue;
         };
+        grid.care = care;
         let hard = severity == Severity::Hard;
         grid.hold = !hazards::stands_at_a_bridge(feature);
         grid.hold_edges = hazards::is_danger_spot(feature);
@@ -1039,8 +1103,13 @@ fn stamp_chart(grid: &mut Grid, source: &ChartSource<'_>, safety: &SafetyConfig,
             // the picker reads.
             let (mx, my) = crate::tiles::latlon_to_mercator(pg.x, pg.y);
             grid.stamp_point([mx, my], hard);
+            // Where its deck begins and ends the chart does not say.
+            if s57_code_to_acronym(feature.type_code) == "BRIDGE" {
+                openings.spots.push(([mx, my], !hard));
+            }
         }
     }
+    grid.care = false;
 }
 
 #[cfg(test)]
@@ -1679,6 +1748,8 @@ mod tests {
             .area("DEPARE", &[("DRVAL1", AttributeValue::Float(1.0))], rect(at(3_000.0, 500.0), at(4_000.0, 2_000.0)))
             .area("DEPARE", &[("DRVAL1", AttributeValue::Float(10.0))], rect(at(5_000.0, 500.0), at(6_000.0, 2_000.0)))
             .area("MIPARE", &[], rect(at(7_000.0, 500.0), at(8_000.0, 2_000.0)))
+            .area("CTNARE", &[], rect(at(9_000.0, 500.0), at(10_000.0, 2_000.0)))
+            .area("BCNLAT", &[], rect(at(10_300.0, 500.0), at(10_800.0, 2_000.0)))
             .line("SLCONS", &[], &[pier_a, pier_b])
             .with(soundings(&[(shoal, 1.0), (at_contour, 2.5), (deep, 10.0)]))
             .chart(cover);
@@ -1699,6 +1770,13 @@ mod tests {
         let (x, y) = cell_of(&g, at(1_250.0, 1_250.0));
         assert_eq!(g.soft_cost(x, y), 0.0, "land is no cost, it is a wall");
         assert!(!blocked(at(9_000.0, 5_000.0)), "open water");
+
+        // Both are named, and so is a caution area, which costs nothing
+        // (doc/routing-engine-spec.md §4.1); a beacon to go round is not.
+        let across = |x: f64| g.segment_asks_care(at(x, 3_000.0), at(x, 300.0));
+        assert!(across(7_500.0) && across(9_500.0) && !across(10_500.0));
+        let (x, y) = cell_of(&g, at(9_500.0, 1_250.0));
+        assert_eq!(g.soft_cost(x, y), 0.0);
 
         assert!(blocked(shoal), "a 1 m sounding");
         assert!(!blocked(at_contour), "a sounding exactly at the contour");
@@ -2485,6 +2563,37 @@ mod tests {
         );
         let low = [("VERCLR", AttributeValue::Float(10.0))];
         assert!(through(&|s| s.line("CBLOHD", &low, &[at(40.0, -4_000.0), at(40.0, 4_000.0)])).is_none(), "a cable");
+        // Drawn as the thin area it is, narrower than a cell.
+        assert!(through(&|s| s.area("CBLOHD", &low, r(-1.0, -4_000.0, 1.0, 4_000.0))).is_none(), "a cable as an area");
+    }
+
+    /// Many charts give a bridge only a point: one cell is shut, and the way
+    /// goes beside it, under the same deck. That is said, for one too low
+    /// and for one that has to open; of one far off, nothing.
+    #[test]
+    fn a_bridge_that_is_only_a_point_is_named() {
+        let cover = rect(at(-6_000.0, -4_000.0), at(6_000.0, 4_000.0));
+        let (a, _) = end(at(-3_000.0, 0.0));
+        let (b, _) = end(at(3_000.0, 0.0));
+        let said = |y: f64, attrs: &[(&str, AttributeValue)]| {
+            let mut bridge = feature("BRIDGE", attrs);
+            let (lat, lon) = Projection::to_wgs84(at(0.0, y)[0], at(0.0, y)[1]);
+            bridge.feature_type = FeatureType::Point;
+            bridge.point_geometry = Some(crate::senc::PointGeometry { x: lat, y: lon });
+            // A sound 600 m wide on the plane.
+            let shores = [(-4_000.0, -300.0), (300.0, 4_000.0)].map(|(s, n)| rect(at(-500.0, s), at(500.0, n)));
+            let chart = Sea::new().covered(cover).land(shores[0]).land(shores[1]).with(bridge).chart(cover);
+            let c = corridor(&[chart.source()], a, b, &safety(), MARGIN_FACTORS[0]).expect("a way");
+            route_from_corridor(&c, a, b).warnings.join("
+")
+        };
+        let (low, opens) = (("VERCLR", AttributeValue::Float(3.0)), ("CATBRG", AttributeValue::Integer(5)));
+        let warned = said(0.0, &[low.clone()]);
+        assert!(warned.contains("A LOW BRIDGE, OR ONE OF UNKNOWN HEIGHT, near 5"), "{warned}");
+        assert!(said(0.0, &[]).contains("OF UNKNOWN HEIGHT"));
+        assert!(said(0.0, &[opens]).contains("a bridge must open for you, near 55°"));
+        assert_eq!(said(0.0, &[("VERCLR", AttributeValue::Float(65.0))]), "", "high enough");
+        assert_eq!(said(3_000.0, &[low]), "", "a mile off");
     }
 
     #[test]

@@ -183,6 +183,8 @@ pub struct TideExtreme {
 /// where the model said nothing.
 #[derive(Debug, Clone, Default)]
 pub struct PointForecast {
+    /// When it was got, ms UTC.
+    pub got_ms: i64,
     pub lat: f64,
     pub lon: f64,
     /// ms UTC, ascending, hourly.
@@ -241,15 +243,7 @@ impl PointForecast {
             .timeout_global(Some(std::time::Duration::from_secs(45)))
             .build()
             .into();
-        let get = |url: String| -> Result<String, String> {
-            agent
-                .get(&url)
-                .call()
-                .map_err(|e| super::net_error(&e))?
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| super::net_error(&e))
-        };
+        let get = |url: String| super::get_text(&agent, &url);
 
         let models = MODELS.map(|(id, _)| id).join(",");
         let air = get(format!(
@@ -289,6 +283,11 @@ impl PointForecast {
             if forecast.has_sea { "yes" } else { "no" }
         );
         Ok(forecast)
+    }
+
+    /// The models behind it have mostly run again since.
+    pub fn is_old(&self, now_ms: i64) -> bool {
+        now_ms - self.got_ms > 3 * 3_600_000
     }
 
     /// What to call this forecast's source: the models that actually
@@ -357,6 +356,7 @@ impl PointForecast {
         }
 
         let mut f = Self {
+            got_ms: now_ms,
             lat,
             lon,
             wind_kt: vec![None; n],

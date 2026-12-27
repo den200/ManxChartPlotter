@@ -46,8 +46,8 @@ pub(crate) enum RouteNetEvent {
     CurrentLoaded(Box<crate::nav::currents::CurrentForecast>),
     CurrentFailed(String),
     /// The point forecast behind the weather sheet arrived.
-    PointLoaded(Box<crate::nav::pointfx::PointForecast>),
-    PointFailed(String),
+    PointLoaded(u64, Box<crate::nav::pointfx::PointForecast>),
+    PointFailed(u64, String),
     /// A worker thread has ended, however it ended. Sent by a drop guard, so
     /// it arrives even if the worker panicked — which is what keeps a busy
     /// flag from sticking on for the rest of the session.
@@ -64,6 +64,16 @@ pub(crate) struct ReadyPlan {
     headline: String,
     warnings: Vec<String>,
     about: String,
+}
+
+fn day_and_hour(ms: i64) -> String {
+    let t = chrono::DateTime::from_timestamp_millis(ms).unwrap_or_default();
+    t.with_timezone(&chrono::Local).format("%a %H:%M").to_string()
+}
+
+/// With its day: it stands there tomorrow too.
+fn wind_of(run: Option<chrono::DateTime<chrono::Utc>>) -> String {
+    run.map(|r| format!("Wind of {}", day_and_hour(r.timestamp_millis()))).unwrap_or_default()
 }
 
 pub(crate) fn local_hour(t: chrono::DateTime<chrono::Utc>) -> String {
@@ -289,26 +299,41 @@ impl Core {
         if !(ui.wind.show || ui.wind.fill) || ui.wind.busy || ui.wind.failed || !loaded {
             return;
         }
-        let uncovered = "No wind forecast for this part of the chart yet. Press \"Update here\"";
-        let past_end = "The wind forecast ends";
-        if let Some(last) = ends {
-            let at = chrono::DateTime::from_timestamp_millis(last)
-                .map(|t| t.with_timezone(&chrono::Local).format("%a %H:%M").to_string())
-                .unwrap_or_default();
-            ui.wind.status = format!("{past_end} {at}");
+        ui.wind.status = if let Some(last) = ends {
+            format!("The wind forecast ends {}", day_and_hour(last))
         } else if drawn == 0 && !ui.wind.steps.is_empty() {
-            ui.wind.status = uncovered.into();
-        } else if ui.wind.status == uncovered || ui.wind.status.starts_with(past_end) {
-            ui.wind.status.clear();
+            "No wind forecast for this part of the chart yet. Press \"Update here\"".into()
+        } else {
+            wind_of(self.wind_forecast.as_ref().and_then(|f| f.run))
+        };
+    }
+
+    /// The same for the current: no arrows is not no stream.
+    pub(crate) fn refresh_current_coverage(&mut self, drawn: usize) {
+        let Some(field) = self.current_forecast.as_ref().filter(|_| self.views.sheet.current_field) else { return };
+        let (Some(&first), Some(&last)) = (field.steps().first(), field.steps().last()) else { return };
+        let ends = self.field_time_ms(first, last).is_none();
+        if self.current_busy {
+            return;
         }
+        self.views.sheet.current_status = if ends {
+            format!("The current forecast ends {}", day_and_hour(last))
+        } else if drawn == 0 {
+            "No current forecast for this part of the chart. Press \"Update here\"".into()
+        } else {
+            String::new()
+        };
     }
 
     /// Fetch the point forecast behind the sheet on a worker thread.
     pub(crate) fn spawn_point_fetch(&mut self) {
         let at = self.weather_at.take().unwrap_or(self.eye.centre);
+        // Only the last one asked for is waited for.
+        self.point_asked += 1;
+        let asked = self.point_asked;
         // At least the sheet's widest span (3 days), or a third of it would be
-        // blank.
-        let days = self.views.weather.hours.div_ceil(24).clamp(3, 8);
+        // blank. Its days are counted from midnight, so today is one more.
+        let days = (self.views.weather.hours.div_ceil(24) + 1).clamp(4, 8);
         self.views.sheet.busy = true;
         self.views.sheet.status = "Getting the forecast…".into();
         // The place moves only when its forecast arrives: moved now, a
@@ -324,8 +349,8 @@ impl Core {
             let _done = JobGuard(tx.clone());
             let _ = tx.send(
                 match crate::nav::pointfx::PointForecast::fetch(at.lat, at.lon, days) {
-                    Ok(f) => RouteNetEvent::PointLoaded(Box::new(f)),
-                    Err(e) => RouteNetEvent::PointFailed(e),
+                    Ok(f) => RouteNetEvent::PointLoaded(asked, Box::new(f)),
+                    Err(e) => RouteNetEvent::PointFailed(asked, e),
                 },
             );
         });
@@ -335,6 +360,7 @@ impl Core {
     pub(crate) fn spawn_current_fetch(&mut self) {
         let area = self.eye.area;
         let hours = self.views.weather.hours.min(72);
+        self.current_busy = true;
         self.views.sheet.current_status = "Getting the current forecast…".into();
         let tx = self.route_net_sender();
         std::thread::spawn(move || {
@@ -655,10 +681,20 @@ impl Core {
             }
         };
         match answer {
-            Ok(Replanned::Keep(arrival)) => say(
-                self,
-                format!("No better way in the newest forecast. This route arrives {}.", local_hour(arrival)),
-            ),
+            Ok(Replanned::Keep(arrival, mut warnings)) => {
+                gravest_first(&mut warnings);
+                let mut text = format!("No better way in the newest forecast. This route arrives {}", local_hour(arrival));
+                // What is grave is said whether it was asked or not.
+                let grave = warnings.iter().any(|w| crate::render::ui::is_grave(w));
+                for w in warnings.iter().filter(|w| asked || crate::render::ui::is_grave(w)) {
+                    text += &format!(". {w}");
+                }
+                if asked {
+                    say(self, text);
+                } else if grave {
+                    self.views.weather.reroute = Some(RerouteView { text, route_id: None });
+                }
+            }
             Ok(Replanned::NoWay(text)) => {
                 self.views.weather.reroute = Some(RerouteView { text, route_id: None });
             }
@@ -872,25 +908,29 @@ impl Core {
                     self.views.wind.busy = false;
                     self.views.wind.source = source;
                     self.views.wind.steps = steps;
-                    self.views.wind.status =
-                        run.map(|r| format!("Wind of {}", local_hour(r))).unwrap_or_default();
+                    self.views.wind.status = wind_of(run);
                     self.needs_redraw = true;
                 }
                 RouteNetEvent::CurrentFailed(msg) => {
+                    // Over an older field it stays until the next is asked for.
+                    self.current_forecast = None;
+                    self.current_busy = false;
                     self.views.sheet.current_status = msg;
                 }
                 RouteNetEvent::CurrentLoaded(field) => {
                     self.current_forecast = Some(*field);
+                    self.current_busy = false;
                     // The switch is the skipper's, and may have been
                     // turned off while this was on its way.
                     self.views.sheet.current_status.clear();
                     self.needs_redraw = true;
                 }
-                RouteNetEvent::PointFailed(msg) => {
+                RouteNetEvent::PointFailed(n, _) | RouteNetEvent::PointLoaded(n, _) if n != self.point_asked => {}
+                RouteNetEvent::PointFailed(_, msg) => {
                     self.views.sheet.busy = false;
                     self.views.sheet.status = msg;
                 }
-                RouteNetEvent::PointLoaded(point) => {
+                RouteNetEvent::PointLoaded(_, point) => {
                     self.views.sheet.busy = false;
                     self.views.sheet.anchor = Some([point.lat, point.lon]);
                     self.views.sheet.place =
@@ -907,7 +947,6 @@ impl Core {
                     self.views.sheet.cursor_ms = None;
                     self.views.sheet.window_start_ms = None;
                     self.views.sheet.data = Some(point);
-                    self.views.sheet.show = true;
                     self.needs_redraw = true;
                 }
                 RouteNetEvent::OrcProgress(msg) => {
@@ -921,6 +960,7 @@ impl Core {
                     // for the rest of the session.
                     if self.route_net_jobs == 0 {
                         self.replanning = false;
+                        self.current_busy = false;
                         self.replan_asked = false;
                         self.views.routes.net_busy = false;
                         self.views.wind.busy = false;

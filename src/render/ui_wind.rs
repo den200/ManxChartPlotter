@@ -109,6 +109,8 @@ pub struct WindBarb {
     /// when the chart is north-up).
     pub from_deg: f32,
     pub kt: f32,
+    /// South of the line, where barbs are drawn the other way round.
+    pub south: bool,
     /// The gust at the same place and hour, when the forecast carries one.
     pub gust_kt: Option<f32>,
     /// How strongly to draw it, 0..1: the zoom fades barbs in and out
@@ -234,10 +236,10 @@ fn draw_one(batch: &mut Batch, barb: &WindBarb, colour: Color32, w: f32) {
     let over = (w - STROKE) * 0.5;
     batch.line(at - dir * over, tip + dir * over, w, colour);
 
-    // Feathers hang off the outer end, working inwards. They sit on the side
-    // that makes the barb read the same in both hemispheres here — northern
-    // convention, which is where this boat sails.
-    let side = egui::vec2(-dir.y, dir.x);
+    // Feathers hang off the outer end, working inwards, on the side of the
+    // lower pressure (WMO No. 485): to the left looking downwind in the
+    // north, to the right in the south.
+    let side = if barb.south { egui::vec2(dir.y, -dir.x) } else { egui::vec2(-dir.y, dir.x) };
     let mut remaining = (barb.kt / 5.0).round() * 5.0; // barbs quantise to 5 kt
     let mut along = 0.0f32;
 
@@ -277,6 +279,10 @@ mod tests {
 
     /// The vertices one barb's colour pass draws, as they reach the screen.
     fn drawn(kt: f32) -> Vec<egui::epaint::Vertex> {
+        drawn_in(kt, false)
+    }
+
+    fn drawn_in(kt: f32, south: bool) -> Vec<egui::epaint::Vertex> {
         let ctx = egui::Context::default();
         let barb = WindBarb {
             screen: [100.0, 100.0],
@@ -284,6 +290,7 @@ mod tests {
             // the feathers hang off to the right.
             from_deg: 0.0,
             kt,
+            south,
             gust_kt: None,
             alpha: 1.0,
             label: 0.0,
@@ -301,6 +308,18 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_default()
+    }
+
+    /// Feathers point to the lower pressure. With the wind from the north
+    /// that is to the east here and to the west south of the line.
+    #[test]
+    fn the_feathers_change_sides_south_of_the_line() {
+        let reach = |south| {
+            let xs: Vec<f32> = drawn_in(10.0, south).iter().map(|v| v.pos.x - 100.0).collect();
+            (xs.iter().copied().fold(0.0, f32::min), xs.iter().copied().fold(0.0, f32::max))
+        };
+        assert!(reach(false).1 > 8.0 && reach(false).0 > -3.0);
+        assert!(reach(true).0 < -8.0 && reach(true).1 < 3.0);
     }
 
     /// Read a drawn barb back as (pennants, full barbs, half barbs), plus

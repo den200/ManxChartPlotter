@@ -573,6 +573,12 @@ impl WaveForecast {
         Ok(forecast)
     }
 
+    /// Does the model know the sea anywhere along these Mercator points?
+    pub fn any_near(&self, points: &[[f64; 2]]) -> bool {
+        use crate::nav::isochrone::WaveField;
+        self.times.first().is_some_and(|t| points.iter().any(|p| self.wave_height_m(*p, *t).is_some()))
+    }
+
     pub(crate) fn absorb(&mut self, bytes: &[u8]) -> Result<(), GribError> {
         if !complete_grib2(bytes) {
             return Err(GribError::Decode("the file is damaged".into()));
@@ -1420,6 +1426,14 @@ pub(crate) mod tests {
         assert_eq!(w.hs, vec![hs.iter().map(|&x| x as f32).collect::<Vec<_>>()]);
         assert_eq!(w.lats, vec![56.0, 56.25]);
         assert_eq!(w.lons, vec![10.0, 10.25, 10.5]);
+
+        // Known here; an inland sea the model leaves out is not calm.
+        let here = Projection::to_mercator(56.1, 10.2);
+        assert!(w.any_near(&[[here.0, here.1]]));
+        let mut blank = empty_waves();
+        blank.absorb(&file).unwrap();
+        blank.hs[0].fill(f32::NAN);
+        assert!(!blank.any_near(&[[here.0, here.1]]));
 
         let mut w = empty_waves();
         let wind_only = grib2(UGRD, run, 6, KATTEGAT_2X3, &U6);

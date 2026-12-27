@@ -245,7 +245,7 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
     if !warnings.iter().any(|w| w == autoroute::CAUTION_AREA_NOTE)
         && points
             .windows(2)
-            .any(|w| c.grid.segment_touches_soft(merc(w[0].pos), merc(w[1].pos)))
+            .any(|w| c.grid.segment_asks_care(merc(w[0].pos), merc(w[1].pos)))
     {
         warnings.push(autoroute::CAUTION_AREA_NOTE.into());
     }
@@ -260,26 +260,7 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
         arrival_ms: t,
     };
 
-    if let Some((_, last)) = job.forecast.valid_span() {
-        if iso.arrival_ms > last {
-            warnings.push(
-                "the passage outruns the forecast — the last steps sail on its final field"
-                    .into(),
-            );
-        }
-    }
-    let ends = [
-        ("waves", job.waves.and_then(|w| w.steps().last())),
-        ("currents", job.currents.and_then(|c| c.steps().last())),
-    ];
-    for (what, last) in ends {
-        if let Some(last) = last.filter(|t| iso.arrival_ms > **t) {
-            warnings.push(format!(
-                "the {what} are forecast only to {} — after that the last ones known are used",
-                local_time(*last)
-            ));
-        }
-    }
+    warnings.extend(beyond_the_forecast(job, iso.arrival_ms));
 
     // Dress the engine's points as a Route. Leg i runs point i → i+1, and the
     // engine stores the conditions of a leg on its END point.
@@ -352,13 +333,36 @@ pub fn plan(job: &WxJob<'_>, name: &str) -> Result<WxPlanned, WxError> {
     })
 }
 
+/// What the forecast does not see of a passage that arrives then.
+fn beyond_the_forecast(job: &WxJob<'_>, arrival_ms: i64) -> Vec<String> {
+    let mut out = Vec::new();
+    if job.forecast.valid_span().is_some_and(|(_, last)| arrival_ms > last) {
+        out.push("the passage outruns the forecast — the last steps sail on its final field".into());
+    }
+    let ends = [
+        ("waves", job.waves.and_then(|w| w.steps().last())),
+        ("currents", job.currents.and_then(|c| c.steps().last())),
+    ];
+    for (what, last) in ends {
+        if let Some(last) = last.filter(|t| arrival_ms > **t) {
+            out.push(format!(
+                "the {what} are forecast only to {} — after that the last ones known are used",
+                local_time(*last)
+            ));
+        }
+    }
+    out
+}
+
 /// Sail a given way in a given wind: when it arrives, or what stops it.
+/// What there is to say of it is added to `warnings`.
 fn retime(
     job: &WxJob<'_>,
     wind: &GribForecast,
     pts: &[[f64; 2]],
     water: &[Water],
     waves: bool,
+    warnings: &mut Vec<String>,
 ) -> Result<i64, WxError> {
     let base = IsochroneInput {
         polar: job.polar,
@@ -378,7 +382,7 @@ fn retime(
     let mut i = 0;
     while i < water.len() {
         let n = water[i..].iter().take_while(|w| **w == water[i]).count();
-        let done = time_polyline(&base, &pts[i..=i + n], t, water[i], &mut Vec::new())?;
+        let done = time_polyline(&base, &pts[i..=i + n], t, water[i], warnings)?;
         t = done.last().map_or(t, |p| p.time_ms);
         i += n;
     }
@@ -418,7 +422,7 @@ fn check_against_models(
     for (name, wind) in members {
         let Some((_, last)) = wind.valid_span() else { continue };
         // The sea is the same for all of them, and was looked at already.
-        match retime(job, wind, &pts, &water, false) {
+        match retime(job, wind, &pts, &water, false, &mut Vec::new()) {
             // One that ends before the passage does has no say in when it
             // ends, only in the weather until then.
             Ok(_) if last < planned.arrival.timestamp_millis() => short += 1,
@@ -859,17 +863,37 @@ pub fn find_corridor(
     under_cables: &mut Option<autoroute::CableWay>,
 ) -> Result<autoroute::Corridor, String> {
     progress("Getting the water level…".into());
-    let water = if autoroute::crosses_date_line(start, finish) {
+    let mut water = if autoroute::crosses_date_line(start, finish) {
         Err(String::new())
     } else {
-        WaterLevel::fetch(start, finish, hours, cache_dir)
+        WaterLevel::fetch(&[start, finish], hours, cache_dir)
     };
     let now = Utc::now().timestamp_millis();
-    let shift = |us: bool| {
+    let shift_of = |water: &Result<WaterLevel, String>, us: bool| {
         water.as_ref().ok()?.shift(us, now, now + hours as i64 * 3_600_000).filter(|s| s.lower_m >= 0.1 || s.higher_m >= 0.1)
     };
     let mut met = None;
-    let found = search_corridor(chart_dir, start, finish, safety, &shift, &mut met, progress, under_cables);
+    let mut found = search_corridor(chart_dir, start, finish, safety, &|us| shift_of(&water, us), &mut met, progress, under_cables);
+    // A way round a headland or an island goes through water that was not
+    // asked about. If that falls lower or stands higher, look again.
+    if let (Ok(c), Ok(asked)) = (&found, &water) {
+        let way: Vec<LatLon> = c.points.iter().map(|p| to_latlon(*p)).collect();
+        if !way.iter().all(|p| asked.reaches(*p)) {
+            let wider = WaterLevel::fetch(&way, hours, cache_dir);
+            match &wider {
+                Err(why) => {
+                    if let Ok(c) = found.as_mut() {
+                        c.warnings.push(format!("THE WATER LEVEL IS KNOWN ONLY NEAR THE ENDS ({why}). Check the tide on the way"));
+                    }
+                }
+                Ok(_) if [false, true].into_iter().any(|us| is_worse(shift_of(&wider, us), shift_of(&water, us))) => {
+                    water = wider;
+                    found = search_corridor(chart_dir, start, finish, safety, &|us| shift_of(&water, us), &mut met, progress, under_cables);
+                }
+                Ok(_) => {}
+            }
+        }
+    }
     let Some(met) = met else {
         return found.map(|mut c| {
             if let Err(why) = &water {
@@ -894,6 +918,14 @@ pub fn find_corridor(
             Ok(c)
         }
     }
+}
+
+/// Does the sea depart so much further from the chart here than there that
+/// the way has to be looked for again?
+fn is_worse(here: Option<Shift>, there: Option<Shift>) -> bool {
+    let of = |s: Option<Shift>| s.map_or((0.0, 0.0), |s| (s.lower_m, s.higher_m));
+    let (here, there) = (of(here), of(there));
+    here.0 >= there.0 + 0.1 || here.1 >= there.1 + 0.1
 }
 
 /// What a route found for the forecast's own water allowed for.
@@ -1183,6 +1215,15 @@ fn prepare(
         "Finding the fastest way over {:.0} NM…",
         polyline_len(&corridor.points) / (crate::geo::METRES_PER_NM * corridor.k)
     ));
+    // The wave model does not reach into the small seas, and an empty field
+    // would read as a flat one.
+    let waves = waves.filter(|w| {
+        let any = w.any_near(&corridor.points);
+        if !any {
+            wave_warning = Some("planned without the waves: none are forecast for these waters".into());
+        }
+        any
+    });
     let warnings = wind_warning.into_iter().chain(wave_warning).chain(current_warning).collect();
     Ok(Passage { corridor, polar, forecast, members, waves, currents, warnings })
 }
@@ -1311,8 +1352,8 @@ pub fn remaining(route: &Route, marks: &super::model::WaypointSet, leg: usize) -
 
 /// The newest forecast's word on a route under way.
 pub enum Replanned {
-    /// The route still holds; when it now arrives.
-    Keep(DateTime<Utc>),
+    /// The route still holds: when it now arrives, and what to know of it.
+    Keep(DateTime<Utc>, Vec<String>),
     /// There is a better one, and why.
     Better(Box<WxPlanned>, String),
     /// It leads into more weather than the crew's limits, and so does every
@@ -1338,8 +1379,21 @@ fn compare(passage: &Passage, ask: &PlanRequest<'_>, rest: &Remaining, now: Date
     let job = passage.job(ask, now);
     let pts: Vec<[f64; 2]> = std::iter::once(ask.start).chain(rest.iter().map(|r| r.0)).map(merc).collect();
     let water = water_of(&passage.corridor, &pts, rest.iter().map(|r| r.1));
-    let old = retime(&job, &passage.forecast, &pts, &water, true);
+    let mut warnings: Vec<String> =
+        passage.corridor.warnings.iter().filter(|w| *w != autoroute::CAUTION_AREA_NOTE).cloned().collect();
+    warnings.extend(passage.warnings.iter().cloned());
+    let old = retime(&job, &passage.forecast, &pts, &water, true, &mut warnings);
     let new = passage.plan(ask, now);
+    // Less water than when it was planned, a chart that was corrected, or
+    // another draft: it may not be clear any more.
+    if let Some(at) = passage.corridor.not_clear_at(&pts) {
+        let at = crate::nav::pointfx::place_label(at.lat, at.lon);
+        let why = format!("THIS ROUTE IS NOT CLEAR NOW, near {at}: too little water or height, or a danger");
+        return Ok(match new {
+            Ok(new) => Replanned::Better(Box::new(new), format!("{why}. This one keeps clear")),
+            Err(other) => Replanned::NoWay(format!("{why}. No other way was found: {other}")),
+        });
+    }
     match (old, new) {
         (Err(e), Ok(new)) => {
             let why = over_limit(&e).ok_or(e)?;
@@ -1353,13 +1407,14 @@ fn compare(passage: &Passage, ask: &PlanRequest<'_>, rest: &Remaining, now: Date
         },
         (Ok(old), new) => {
             let old = Utc.timestamp_millis_opt(old).single().unwrap_or(now);
-            let Ok(new) = new else { return Ok(Replanned::Keep(old)) };
+            warnings.extend(beyond_the_forecast(&job, old.timestamp_millis()));
+            let Ok(new) = new else { return Ok(Replanned::Keep(old, warnings)) };
             let gain = (old - new.arrival).num_minutes();
             if gain >= WORTH_MIN && should_adopt(new.arrival, old, now, ask.config.reroute_margin, false) {
                 let text = format!("The new forecast has a better way: {gain} min sooner");
                 Ok(Replanned::Better(Box::new(new), text))
             } else {
-                Ok(Replanned::Keep(old))
+                Ok(Replanned::Keep(old, warnings))
             }
         }
     }
@@ -2137,7 +2192,7 @@ mod tests {
     fn caution_corridor(warnings: Vec<String>) -> autoroute::Corridor {
         let (x0, y0) = Projection::to_mercator(56.0, 11.0);
         let mut grid = Grid::new([x0 - 5_000.0, y0 - 5_000.0], [x0 + 10_000.0, y0 + 5_000.0], 50.0);
-        grid.stamp_triangle([[x0 + 1_900.0, y0 - 500.0], [x0 + 2_100.0, y0 - 500.0], [x0 + 2_000.0, y0 + 500.0]], false);
+        grid.stamp_care([[x0 + 1_900.0, y0 - 500.0], [x0 + 2_100.0, y0 - 500.0], [x0 + 2_000.0, y0 + 500.0]]);
         grid.finalize();
         let mut c = corridor_on(grid, 1.0 / 56f64.to_radians().cos(), vec![[x0, y0], [x0 + 4_000.0, y0]]);
         c.warnings = warnings;
@@ -2233,6 +2288,10 @@ mod tests {
         let note = water_note(&shift(0.41, 0.72), true);
         assert!(note.contains("0.5 m less water") && note.contains("0.8 m less height") && note.contains("first week"), "{note}");
         assert!(!water_note(&shift(0.41, 0.0), false).contains("height"));
+        // Round the headland it falls 40 cm lower: look again. Not for five.
+        assert!(is_worse(Some(shift(0.8, 0.0)), Some(shift(0.4, 0.0))));
+        assert!(is_worse(Some(shift(0.0, 0.3)), None));
+        assert!(!is_worse(Some(shift(0.45, 0.0)), Some(shift(0.4, 0.2))) && !is_worse(None, Some(shift(0.4, 0.0))));
         // Half a day of sailing at 4 kn for 48 NM, and a day's wait more.
         let (a, b) = (LatLon::new(55.0, 11.0), LatLon::new(55.8, 11.0));
         let sailing = hours_for(a, b, 4.0, 0);
@@ -2340,7 +2399,8 @@ mod tests {
         let p = passage(20.0, vec![(12.0, 15.0); 25]);
         let ask = asking(&p, &config, &safety);
         let straight = vec![(ask.finish, false)];
-        let Replanned::Keep(at) = compare(&p, &ask, &straight, epoch(0)).unwrap() else { panic!("not kept") };
+        let Replanned::Keep(at, said) = compare(&p, &ask, &straight, epoch(0)).unwrap() else { panic!("not kept") };
+        assert_eq!(said, ["said for every departure"]);
         assert!((2.0..4.0).contains(&((at - epoch(0)).num_minutes() as f64 / 60.0)));
         let round = vec![(LatLon::new(56.0 - 10.0 / 60.0, 11.3), false), (ask.finish, false)];
         let Replanned::Better(new, why) = compare(&p, &ask, &round, epoch(0)).unwrap() else { panic!("no better way") };
@@ -2348,6 +2408,40 @@ mod tests {
         let p = passage(20.0, vec![(12.0, 33.5); 25]);
         let Replanned::NoWay(why) = compare(&p, &ask, &straight, epoch(0)).unwrap() else { panic!("a way through") };
         assert!(why.contains("gusts 34 kn"), "{why}");
+    }
+
+    /// The water has fallen since she left, and a bank now lies across the
+    /// way: the route is not kept for being the quickest. One round the bank
+    /// is offered; with none, she is told.
+    #[test]
+    fn a_followed_route_that_lost_its_water_is_not_kept() {
+        let (config, safety) = (RoutingConfig::default(), SafetyConfig::default());
+        let mut p = passage(20.0, vec![(12.0, 15.0); 25]);
+        let (a, b) = (p.corridor.points[0], *p.corridor.points.last().unwrap());
+        let mid = lerp(a, b, 0.5);
+        p.corridor.grid.stamp_triangle(
+            [[mid[0] - 900.0, mid[1] - 1200.0], [mid[0] + 900.0, mid[1] - 1200.0], [mid[0], mid[1] + 1200.0]],
+            true,
+        );
+        p.corridor.grid.finalize();
+        p.corridor.points = vec![a, [mid[0], mid[1] + 4000.0], b];
+        let ask = asking(&p, &config, &safety);
+        let straight = vec![(ask.finish, false)];
+        let (new, why) = match compare(&p, &ask, &straight, epoch(0)).unwrap() {
+            Replanned::Better(new, why) => (new, why),
+            Replanned::NoWay(why) => panic!("no way: {why}"),
+            Replanned::Keep(..) => panic!("kept"),
+        };
+        assert!(why.starts_with("THIS ROUTE IS NOT CLEAR NOW, near 56°"), "{why}");
+        let sailed: Vec<_> = new.waypoints.iter().map(|w| merc(w.position)).collect();
+        assert!(p.corridor.not_clear_at(&sailed).is_none());
+        // And no wind but a gale: no way at all, and both are said.
+        let mut gale = passage(20.0, vec![(12.0, 60.0); 25]);
+        std::mem::swap(&mut gale.corridor, &mut p.corridor);
+        let config = RoutingConfig { max_gust_kt: 30.0, ..Default::default() };
+        let ask = asking(&gale, &config, &safety);
+        let Replanned::NoWay(why) = compare(&gale, &ask, &straight, epoch(0)).unwrap() else { panic!("a way") };
+        assert!(why.contains("NOT CLEAR") && why.contains("gusts 6"), "{why}");
     }
 
     /// Three hours after it was made or last looked at, and only a route

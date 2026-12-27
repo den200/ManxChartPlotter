@@ -2559,6 +2559,7 @@ impl RenderState {
         // Either layer drawing something means the field reaches the view.
         let fill_drawn = wind_fill.kt.iter().filter(|k| k.is_some()).count();
         self.core.refresh_wind_coverage(wind_barbs.len() + fill_drawn);
+        self.core.refresh_current_coverage(current_arrows.len());
         let (log_track, log_notes, logbook) = self.core.logbook_view();
         // This frame shows everything asked for until now. What a button
         // changes from here on is for the next one.
@@ -4289,6 +4290,7 @@ impl RenderState {
                     // Drawn from screen-up, which a turned chart has moved.
                     from_deg: (from_deg - self.camera.rotation.to_degrees()) as f32,
                     kt: kt as f32,
+                    south: lat < 0.0,
                     gust_kt: forecast.gust_kt(lat, lon, time_ms).map(|g| g as f32),
                     alpha,
                     label: grid.fade(k, LABEL_SPACING),

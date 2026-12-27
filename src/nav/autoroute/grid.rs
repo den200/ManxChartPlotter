@@ -46,6 +46,8 @@ const LOOSE: u8 = 2;
 const HELD: u8 = 4;
 /// Only for the length of a [`Grid::cover`]: keep what is stamped here.
 const KEEP: u8 = 8;
+/// In an area the chart asks care in ([`Grid::care`]).
+const CARE: u8 = 16;
 
 /// What a chart vouches for: its coverage, as triangles.
 pub struct Coverage {
@@ -160,6 +162,11 @@ pub struct Grid {
     /// Under [`hold`](Self::hold), the cells an area only touches are held
     /// as well: an obstruction smaller than a cell is still in the way.
     pub hold_edges: bool,
+    /// What is stamped now is an area the chart asks care in: the route may
+    /// cross it, and says so.
+    pub care: bool,
+    /// Bridges the chart gives only a point for, and whether they open.
+    pub spots: Vec<([f64; 2], bool)>,
     /// The gates of the locks opened by `locks::open_locks`, each a line
     /// across its chamber, Mercator.
     pub locks: Vec<[[f64; 2]; 2]>,
@@ -262,7 +269,7 @@ impl Grid {
                     );
                 }
                 let tiles = wanted.into_iter().map(|k| k.then(Tile::new)).collect();
-                return Self { origin: min, res, w, h, tw, th, tiles, gates: Vec::new(), bridges: Vec::new(), hold: false, hold_edges: false, locks: Vec::new(), rows: (0, i64::MAX) };
+                return Self { origin: min, res, w, h, tw, th, tiles, gates: Vec::new(), bridges: Vec::new(), hold: false, hold_edges: false, care: false, spots: Vec::new(), locks: Vec::new(), rows: (0, i64::MAX) };
             }
             res *= 1.5;
         }
@@ -313,7 +320,7 @@ impl Grid {
             if taken >= share {
                 let mut tiles = Vec::new();
                 tiles.resize_with(self.tiles.len(), || None);
-                bands.push(Grid { tiles, gates: Vec::new(), bridges: Vec::new(), locks: Vec::new(), rows: (row, row), ..*self });
+                bands.push(Grid { tiles, gates: Vec::new(), bridges: Vec::new(), locks: Vec::new(), spots: Vec::new(), rows: (row, row), ..*self });
                 taken = 0;
             }
             let band = bands.last_mut().unwrap();
@@ -384,8 +391,9 @@ impl Grid {
     /// point feature), so it closes the loose raster as well.
     fn mark(&mut self, x: i64, y: i64, hard: bool, loose: bool) {
         let held = if self.hold { HELD } else { 0 };
-        let self_edges = self.hold_edges;
+        let (self_edges, care) = (self.hold_edges, if self.care { CARE } else { 0 });
         let Some((t, i)) = self.at_mut(x, y) else { return };
+        t.blocked[i] |= care;
         if hard {
             t.blocked[i] |= match loose {
                 true => STRICT | LOOSE | held,
@@ -459,6 +467,11 @@ impl Grid {
         // spans, but its lines can. This bridge's spans lie beside the
         // opening, or under it when the chart draws the deck in one piece.
         let ways = [-1.0, 1.0].map(|s| [corner(0.0, s * (half_span + 1.0)), corner(0.0, s * half_channel)]);
+        // Named wherever a route crosses its deck (and a cell beyond, for a
+        // route goes by whole cells), carved open or not: past
+        // the pier it turns on there may be water the grid finds open.
+        let end = half_deck + self.res;
+        self.bridges.push([corner(-end, 0.0), corner(end, 0.0)]);
         if low.iter().any(|b| !b.covers(c) && ways.iter().any(|w| b.crosses(w))) {
             return false;
         }
@@ -485,9 +498,6 @@ impl Grid {
             self.walk_segment(quad[i], quad[(i + 1) % 4], open);
         }
         self.gates.push(c);
-        // A cell longer than the deck: a route goes by whole cells.
-        let end = half_deck + self.res;
-        self.bridges.push([corner(-end, 0.0), corner(end, 0.0)]);
         true
     }
 
@@ -920,11 +930,20 @@ impl Grid {
         cost
     }
 
-    /// Does the segment pass through a soft area — a caution area, a
-    /// restricted area short of prohibition, an exercise area? The route may,
-    /// but the skipper should be told.
-    pub fn segment_touches_soft(&self, a: [f64; 2], b: [f64; 2]) -> bool {
-        !self.segment_clear_with(a, b, |g, x, y| g.soft_cost(x, y) == 0.0)
+    /// Does the segment pass through a caution area, a restricted area short
+    /// of prohibition, an exercise area? The route may, but the skipper
+    /// should be told.
+    pub fn segment_asks_care(&self, a: [f64; 2], b: [f64; 2]) -> bool {
+        !self.segment_clear_with(a, b, |g, x, y| g.at(x, y).is_none_or(|(t, i)| t.blocked[i] & CARE == 0))
+    }
+
+    /// Stamp an area that asks for care and costs nothing.
+    pub fn stamp_care(&mut self, t: [[f64; 2]; 3]) {
+        self.triangle_cells(t, |g, x, y| {
+            if let Some((t, i)) = g.at_mut(x, y) {
+                t.blocked[i] |= CARE;
+            }
+        });
     }
 
     /// Is the straight segment between two Mercator points clear, offing
@@ -1985,8 +2004,10 @@ mod tests {
             [10_000.0, 5_500.0],
             [0.0, 5_500.0],
         );
+        grid.care = true;
         grid.stamp_triangle([a, b, c], false);
         grid.stamp_triangle([a, c, d], false);
+        grid.care = false;
         grid.finalize();
         let (x, y) = grid.cell_of([5_000.0, 5_000.0]).unwrap();
         assert!(!grid.is_blocked(x, y) && grid.soft_cost(x, y) > 0.0);
@@ -1995,7 +2016,7 @@ mod tests {
         let goal = grid.cell_of([5_000.0, 9_000.0]).unwrap();
         let path = find_path(&grid, start, goal, &params()).expect("soft is not hard");
         let pulled = string_pull(&grid, &path, &params());
-        assert!(pulled.windows(2).any(|w| grid.segment_touches_soft(w[0], w[1])));
+        assert!(pulled.windows(2).any(|w| grid.segment_asks_care(w[0], w[1])));
     }
 
     /// Where going round a soft area costs little, the route goes round.
