@@ -44,6 +44,22 @@ impl Waypoint {
     }
 }
 
+impl Waypoint {
+    /// The mark as a note: its name and, below it, its description.
+    pub fn note(&self) -> String {
+        let more = self.description.as_deref().filter(|d| *d != self.name).unwrap_or_default();
+        format!("{}\n{more}", self.name).trim().to_string()
+    }
+
+    /// The first line is the name, which other plotters write beside the
+    /// mark; the rest is the description.
+    pub fn set_note(&mut self, text: &str) {
+        let (name, more) = text.trim().split_once('\n').unwrap_or((text.trim(), ""));
+        self.name = name.trim().to_string();
+        self.description = Some(more.trim().to_string()).filter(|m| !m.is_empty());
+    }
+}
+
 /// The waypoints a store knows, by id.
 ///
 /// A `BTreeMap` rather than a hash map so iteration order is stable: the

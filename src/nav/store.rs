@@ -407,6 +407,18 @@ impl RouteStore {
         self.save_loose()
     }
 
+    /// Write a note at a place, or change the words of one; whatever else
+    /// is known of the mark stays.
+    pub fn save_note(&mut self, id: Uuid, at: crate::geo::LatLon, text: &str) -> Result<(), StoreError> {
+        let mut wp = self.waypoints.get(id).cloned().unwrap_or_else(|| {
+            let mut new = Waypoint::new("", at.lat, at.lon);
+            new.id = id;
+            new
+        });
+        wp.set_note(text);
+        self.upsert_waypoint(wp)
+    }
+
     /// Copy the routes and waypoints of an external GPX file into the store.
     /// The source file is not touched.
     pub fn import(&mut self, path: &Path) -> Result<(usize, usize), StoreError> {
@@ -1048,5 +1060,45 @@ mod tests {
         assert_eq!(slug("Ærø / Øhavet!"), "ærø-øhavet");
         assert_eq!(slug(""), "route");
         assert_eq!(slug("   "), "route");
+    }
+
+    /// A note of several lines, with the characters XML minds, is the same
+    /// after a restart; changed, it is one note still; deleted, it is gone.
+    #[test]
+    fn a_note_outlives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let reopen = || RouteStore::open(dir.path()).unwrap().0;
+        let read = |s: &RouteStore| s.loose_waypoints().map(|w| (w.note(), w.position)).collect::<Vec<_>>();
+        let (id, at) = (Uuid::new_v4(), crate::geo::LatLon::new(56.5, 10.25));
+        let words = "Good holding <4 m> & mud\nNoisy in west wind\n\nCafé \"Ø\" ashore";
+        reopen().save_note(id, at, words).unwrap();
+        assert_eq!(read(&reopen()), [(words.to_string(), at)]);
+        assert_eq!(reopen().loose_waypoints().next().unwrap().name, "Good holding <4 m> & mud");
+
+        reopen().save_note(id, crate::geo::LatLon::new(0.0, 0.0), "Poor holding").unwrap();
+        assert_eq!(read(&reopen()), [("Poor holding".to_string(), at)], "its place is where it was written");
+        reopen().delete_waypoint(id).unwrap();
+        assert_eq!(read(&reopen()), []);
+    }
+
+    /// A mark from OpenCPN reads as a note, and keeps its icon and OpenCPN's
+    /// own data when its words are changed here.
+    #[test]
+    fn a_mark_from_another_plotter_is_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("marks.gpx"),
+            r#"<gpx version="1.1" creator="OpenCPN" xmlns:opencpn="http://www.opencpn.org"><wpt lat="56.1" lon="10.2"><name>Wreck</name><desc>Mast awash</desc><sym>diamond</sym><extensions><opencpn:viz>1</opencpn:viz></extensions></wpt></gpx>"#,
+        )
+        .unwrap();
+        let (mut store, problems) = RouteStore::open(dir.path()).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        let mark = store.loose_waypoints().next().unwrap().clone();
+        assert_eq!(mark.note(), "Wreck\nMast awash");
+        store.save_note(mark.id, mark.position, "Wreck\nRemoved").unwrap();
+        let (store, _) = RouteStore::open(dir.path()).unwrap();
+        let mark = store.loose_waypoints().next().unwrap();
+        assert_eq!((mark.note().as_str(), mark.symbol.as_deref()), ("Wreck\nRemoved", Some("diamond")));
+        assert!(mark.foreign_extensions.contains("viz"), "{}", mark.foreign_extensions);
     }
 }

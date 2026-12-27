@@ -633,6 +633,8 @@ impl Core {
                     self.views.routes.selected = None;
                 }
             }
+            UiAction::NoteSave { id, lat, lon, text } => self.save_note(id, crate::geo::LatLon::new(lat, lon), &text),
+            UiAction::NoteDelete { id } => self.delete_note(id),
             UiAction::RouteWaypointUndo => {
                 self.undo_route_edit();
             }
@@ -883,6 +885,8 @@ impl Core {
     pub fn start(&mut self) {
         self.views = Self::load_views();
         self.settings_loaded = true;
+        // The notes on the chart are kept with the routes.
+        self.ensure_route_store();
         // Seed the remembered folder before anything can save over it.
         // A session started on the test triangle, or on a folder named
         // once on the command line, still saves its settings when the

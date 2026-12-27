@@ -411,6 +411,8 @@ pub struct RenderState {
     pick_anchor: Option<[f64; 2]>,
     /// The place looked up by name that the card is about.
     pick_name: Option<String>,
+    /// The note that was tapped.
+    pick_note: Option<uuid::Uuid>,
     /// The route as it was before each edit made on the chart, newest
     /// last: what Undo steps back through.
     /// The interface size in force this frame ([`crate::render::ui::UiSize::factor`]).
@@ -1425,6 +1427,7 @@ impl RenderState {
             mariner_symbols: crate::render::mariner::MarinerSymbols::resolve(),
             pick_anchor: None,
             pick_name: None,
+            pick_note: None,
             ui_zoom: 1.0,
             pick_objects: Vec::new(),
             pick_shown: 0,
@@ -2572,6 +2575,7 @@ impl RenderState {
                 let (m, b) = crate::geo::range_bearing(boat, crate::geo::LatLon::new(lat, lon));
                 Some((m, b.to_degrees().rem_euclid(360.0)))
             });
+            let notes = self.core.notes();
             let own_ship = self.core.own_ship_view();
             let ais = self.core.ais_targets();
             let (alarms, mob, anchor_view, track_view) = self.core.watch_views();
@@ -2589,6 +2593,8 @@ impl RenderState {
                     view: self.chart_view(),
                     pick_geo,
                     pick_name: self.pick_name.as_deref(),
+                    pick_note: self.pick_note,
+                    notes,
                     pick_from_boat,
                     pick_id: self.pick_shown,
                     own_ship,
@@ -2652,6 +2658,8 @@ impl RenderState {
             }
             UiAction::PlanTo { .. } | UiAction::RouteAddPoint { .. } | UiAction::WeatherAt { .. } => self.dismiss_pick(),
             UiAction::ChartUpSet { .. } => self.chart_turn_at = None,
+            // The card stays, and shows what was written.
+            UiAction::NoteSave { id, .. } => self.pick_note = Some(id),
             _ => {}
         }
         // What feeds the chart's own look; the boat's draft its safety depth.
@@ -3800,6 +3808,10 @@ impl RenderState {
     /// an armed planner pin, then route editing, then an open window.
     /// Answers whether it did anything.
     pub fn escape(&mut self) -> bool {
+        if self.core.views.note.take().is_some() {
+            self.needs_redraw = true;
+            return true;
+        }
         if self.pick_active() {
             self.dismiss_pick();
             return true;
@@ -3814,7 +3826,12 @@ impl RenderState {
     /// losing it to "close the bubble" left the pin armed and the waypoint
     /// unplaced. Otherwise a tap with the bubble open closes it, the usual
     /// tap-away of a popover, and a tap with nothing open asks what is there.
+    ///
+    /// A note half written stays: only Save, Cancel or Esc end it.
     pub fn tap_at_screen(&mut self, x: f32, y: f32) {
+        if self.core.views.note.as_ref().is_some_and(|n| n.unsaved()) {
+            return;
+        }
         let world = self.camera.screen_to_world(x, y);
         let (wx, wy) = (world.x as f64, world.y as f64);
         let (lat, lon) = crate::render::projection::Projection::to_wgs84(wx, wy);
@@ -3826,8 +3843,19 @@ impl RenderState {
         }
         if self.pick_active() {
             self.dismiss_pick();
-        } else {
-            self.pick_at_world(world.x, world.y);
+            return;
+        }
+        let chart = self.chart_view();
+        let notes = self.core.notes();
+        let finger = egui::pos2(x / chart.ppp, y / chart.ppp);
+        match crate::render::ui_notes::hit(&chart, &notes, finger).and_then(|id| notes.iter().find(|n| n.id == id)) {
+            Some(note) => {
+                let (x, y) = crate::render::projection::Projection::to_mercator(note.at.lat, note.at.lon);
+                self.pick_name = None;
+                self.ask_chart(x, y);
+                self.pick_note = Some(note.id);
+            }
+            None => self.pick_at_world(world.x, world.y),
         }
     }
 
@@ -3867,6 +3895,8 @@ impl RenderState {
         // work on a plotter's touchscreen and on a desktop, at any density.
         let radius_px = 2.0 * self.effective_ppmm.max(1.0);
         self.pick_anchor = None;
+        self.pick_note = None;
+        self.core.views.note = None;
         self.pick_objects.clear();
         if let Some(ref worker) = self.tile_worker {
             self.pick_pending = Some(worker.request_pick(
@@ -3890,6 +3920,8 @@ impl RenderState {
         // would re-open the bubble when it landed.
         self.pick_pending = None;
         self.pick_name = None;
+        self.pick_note = None;
+        self.core.views.note = None;
         if self.pick_anchor.is_some() {
             self.pick_anchor = None;
             self.pick_objects.clear();

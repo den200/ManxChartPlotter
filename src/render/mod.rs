@@ -61,6 +61,7 @@ pub mod ui_ais;
 pub mod ui_boat;
 pub mod ui_ownship;
 pub mod ui_logbook;
+pub mod ui_notes;
 pub mod ui_safety;
 mod ui_panels;
 pub mod ui_routes;

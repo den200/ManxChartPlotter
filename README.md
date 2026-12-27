@@ -26,6 +26,7 @@ A chart plotter can be blazing fast. Manx proves it.
 - **Signal K.** The only data source, so there is one thing to set up.
 - **AIS.** Targets and CPA alarms.
 - **Routes.** Plan on the chart. GPX in and out. Shared with Signal K.
+- **Notes.** Tap the chart and write on it, as on paper. Kept as GPX.
 - **Weather.** Wind and gusts, waves, currents, rain, tides.
 - **Weather routing.** Isochrones with your boat's polar.
 - **Safety.** MOB, anchor watch, alarms, logbook.

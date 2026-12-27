@@ -35,6 +35,7 @@ pub fn build(
         free,
         safety,
         logbook,
+        note,
     } = views;
     // Everything drawn on the chart goes into the panels' own background
     // layer, and goes in FIRST. egui orders layers of the same rank by
@@ -71,6 +72,7 @@ pub fn build(
     if let (Some(_), Some(at)) = (state.pick_name, pick_anchor) {
         draw_pin(ctx, at, crate::render::theme::current().blue);
     }
+    super::ui_notes::draw(ctx, chart, &state.notes);
     super::ui_safety::draw_on_chart(
         ctx,
         chart,
@@ -162,6 +164,8 @@ pub fn build(
             state.pick_id,
             routes.editing.is_some(),
             weather.busy,
+            state.notes.iter().find(|n| Some(n.id) == state.pick_note),
+            note,
             actions,
         );
     }
@@ -662,6 +666,8 @@ fn pick_card(
     pick_id: u64,
     editing_route: bool,
     planning: bool,
+    note: Option<&super::ui_notes::NoteView>,
+    draft: &mut Option<super::ui_notes::NoteDraft>,
     actions: &mut Vec<UiAction>,
 ) {
     let [lat, lon] = at;
@@ -672,23 +678,36 @@ fn pick_card(
             // Clear of the MOB button's corner.
             ui.add_space(super::ui_routes::mob_corner(ui.ctx()));
             ui.vertical(|ui| {
+                let mut place = crate::geo::format_latlon(lat, lon);
+                if let Some((metres, bearing)) = from_boat {
+                    place = format!("{place} · {}", range_text(metres, bearing));
+                }
                 ui.horizontal(|ui| {
                     let title = name
                         .map(str::to_string)
                         .or_else(|| lead.map(headline))
                         .unwrap_or_else(|| "Nothing charted here".into());
-                    ui.add(egui::Label::new(RichText::new(title).strong()).wrap());
+                    // A note tapped is what was asked for; what is charted
+                    // under it comes second.
+                    match note.filter(|_| draft.is_none()) {
+                        Some(note) => {
+                            place = format!("{title} · {place}");
+                            super::ui_notes::words(ui, note);
+                        }
+                        None => drop(ui.add(egui::Label::new(RichText::new(title).strong()).wrap())),
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
+                        // A note being written ends by Save or Cancel.
+                        if draft.is_none() && ui.button("Close").clicked() {
                             actions.push(UiAction::DismissPick);
                         }
                     });
                 });
-                let mut place = crate::geo::format_latlon(lat, lon);
-                if let Some((metres, bearing)) = from_boat {
-                    place = format!("{place} · {}", range_text(metres, bearing));
-                }
                 ui.label(RichText::new(place).weak());
+                if draft.is_some() {
+                    super::ui_notes::editor(ui, draft, at, actions);
+                    return;
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(!planning, crate::render::ui::main_button("Sail here"))
@@ -710,6 +729,9 @@ fn pick_card(
                     }
                     if ui.button("Weather here").clicked() {
                         actions.push(UiAction::WeatherAt { lat, lon });
+                    }
+                    if ui.button(if note.is_some() { "Edit note" } else { "Add note" }).clicked() {
+                        *draft = Some(super::ui_notes::NoteDraft::new(note));
                     }
                     if !objects.is_empty() {
                         let open = pick_more_open(ui.ctx(), pick_id);

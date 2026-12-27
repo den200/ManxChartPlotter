@@ -388,4 +388,43 @@ mod tests {
             assert!(b.find("No route followed. Choose one with Where to?").is_some(), "{size:?}: {:?}", b.seen());
         }
     }
+
+    /// Tap the chart, Add note, type, Save; tap the note, and its words are
+    /// there to read, change and delete. On every screen.
+    #[test]
+    fn a_note_is_written_read_and_deleted_on_the_card() {
+        use super::super::ui_notes::NoteView;
+        let at = [42.34, -70.95];
+        for size in SCREENS {
+            let mut b = Bench::new(size);
+            let click = |b: &mut Bench, state: &UiState, text: &str| {
+                let p = b.find(text).unwrap_or_else(|| panic!("no {text} on {size:?}: {:?}", b.seen())).center();
+                let press = |pressed| Event::PointerButton { pos: p, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+                let mut out = b.show(state, vec![Event::PointerMoved(p), press(true)]);
+                out.extend(b.show(state, vec![press(false), Event::PointerGone]));
+                (0..4).for_each(|_| drop(b.show(state, Vec::new())));
+                out
+            };
+            let state = UiState { picked: Some(&[]), pick_geo: Some(at), ..b.state() };
+            (0..4).for_each(|_| drop(b.show(&state, Vec::new())));
+            assert_eq!(click(&mut b, &state, "Add note"), []);
+            assert!(b.find("Close").is_none(), "nothing there to lose the note with");
+            // No tap on the field first.
+            b.show(&state, vec![Event::Text("Rock not on the chart".into())]);
+            b.show(&state, Vec::new());
+            assert!(b.views.note.as_ref().is_some_and(|n| n.unsaved()));
+            assert_eq!(b.cut_off(), Vec::<String>::new(), "{size:?}");
+            let saved = click(&mut b, &state, "Save");
+            let [UiAction::NoteSave { id, lat, lon, text }] = &saved[..] else { panic!("{saved:?}") };
+            assert_eq!(([*lat, *lon], text.as_str()), (at, "Rock not on the chart"));
+            b.views.note = None; // as the store does once it is written
+
+            let note = NoteView { id: *id, at: crate::geo::LatLon::new(*lat, *lon), text: text.clone() };
+            let state = UiState { picked: Some(&[]), pick_geo: Some(at), pick_note: Some(*id), notes: vec![note], ..b.state() };
+            (0..4).for_each(|_| drop(b.show(&state, Vec::new())));
+            assert!(b.find("Rock not on the chart").is_some(), "{size:?}: {:?}", b.seen());
+            click(&mut b, &state, "Edit note");
+            assert_eq!(click(&mut b, &state, "Delete note"), [UiAction::NoteDelete { id: *id }], "{size:?}");
+        }
+    }
 }
