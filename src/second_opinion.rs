@@ -100,13 +100,20 @@ proptest! {
         };
         // Within the three hours sailed here.
         prop_assume!(said.seconds < 10_000.0);
-        let slack = 30.0 + 0.012 * metres(a, b);
+        // Manx sums on a flat sea, as a radar does. On the ball "north" is not
+        // the same way for both ships, so steady courses bend together by the
+        // angle between their meridians.
+        let sailed = when.max(said.seconds);
+        let drawn_apart = (c1.to_radians().sin() * v1 - c2.to_radians().sin() * v2).abs() * ms * sailed;
+        let bend = (east.abs() * NM + drawn_apart) / R * (a.lat.abs().max(b.lat.abs()) + 1.0).to_radians().tan();
+        let run = v1.max(v2) * ms * sailed;
+        let slack = 30.0 + 0.012 * metres(a, b) + bend * run;
         prop_assert!((said.distance_m - least).abs() < slack, "{said:?}, sailed: {least} m in {when} s");
         prop_assert_eq!(said.past, said.seconds == 0.0 && said.past);
         // When two ships stay almost level the moment means little.
         let closing = (metres(a, b) - least) / when.max(1.0);
         if closing > 1.0 {
-            prop_assert!((said.seconds - when).abs() < 60.0 + 0.03 * when, "{said:?}, sailed: {when} s");
+            prop_assert!((said.seconds - when).abs() < 60.0 + 0.03 * when + bend * run / closing, "{said:?}, sailed: {when} s");
         }
     }
 
