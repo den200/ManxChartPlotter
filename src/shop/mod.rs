@@ -103,6 +103,12 @@ impl Error {
             Error::Transport(_) => false,
         }
     }
+
+    /// Whether an order was refused because of who asks: the answers about
+    /// the user, the password or the key.
+    pub fn wants_sign_in(&self) -> bool {
+        matches!(self, Error::Shop(e) if matches!(e.code.as_str(), "4" | "6") || e.code.starts_with('3'))
+    }
 }
 
 impl From<ShopError> for Error {
@@ -440,8 +446,13 @@ mod tests {
         for code in ["2", "5", "10", "8h", "8l", "xml", ""] {
             assert!(!said(code), "{code:?}");
         }
+        let asks = |code: &str| Error::from(ShopError { code: code.into(), message: String::new() }).wants_sign_in();
         for code in ["3e", "3g", "4", "6"] {
-            assert!(said(code), "{code:?}");
+            assert!(said(code) && asks(code), "{code:?}");
+        }
+        // A chart that is refused is no reason to sign in again.
+        for code in ["2", "14", "20", "8h", "xml", ""] {
+            assert!(!asks(code), "{code:?}");
         }
         assert!(!Error::Transport("timeout".into()).refuses_session());
     }

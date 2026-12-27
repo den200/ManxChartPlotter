@@ -198,8 +198,8 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], sound_fails: bool, actions: &
     }
     let area = ctx.available_rect();
     let ringing = alarms.iter().any(|a| !a.acknowledged);
-    let (shown, more) = banner_rows(alarms);
-    egui::Area::new(egui::Id::new("alarm-banner"))
+    let (rows, more) = banner_rows(alarms);
+    let shown = egui::Area::new(egui::Id::new("alarm-banner"))
         .fixed_pos(egui::pos2(area.center().x, area.top() + 8.0))
         .pivot(Align2::CENTER_TOP)
         .order(egui::Order::Foreground)
@@ -211,7 +211,7 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], sound_fails: bool, actions: &
                 // The button first, so that no number of alarms can push it
                 // off the bottom of the screen. On the first alarm's row, for
                 // a low screen has the way back to the MOB to show as well.
-                for (i, a) in shown.iter().enumerate() {
+                for (i, a) in rows.iter().enumerate() {
                     ui.horizontal_wrapped(|ui| {
                         if i == 0
                             && ringing
@@ -234,6 +234,8 @@ pub fn banner(ctx: &Context, alarms: &[AlarmLine], sound_fails: bool, actions: &
                 }
             });
         });
+    // Whatever was touched last: a window raised over it hides the alarm.
+    ctx.move_to_top(shown.response.layer_id);
 }
 
 /// The MOB button: bottom left of the chart, red, always there. One tap
@@ -249,9 +251,8 @@ pub fn mob_button(ctx: &Context, floor: egui::Rect, active: bool, actions: &mut 
     egui::Area::new(egui::Id::new("mob-button"))
         .fixed_pos(egui::pos2(floor.left() + 10.0, floor.bottom() - 10.0))
         .pivot(Align2::LEFT_BOTTOM)
-        // Among the windows, not under the panels: a panel paints over
-        // anything at background order, and the sheet would hide it.
-        .order(egui::Order::Middle)
+        // Over the panels, and over any window dragged into its corner.
+        .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             mob_face(ui, Vec2::new(72.0, 56.0), active, actions);
         });
@@ -574,7 +575,6 @@ pub fn guide(ctx: &Context, safety: &mut SafetyView) {
         .open(&mut open)
         .default_width(560.0)
         .default_height(560.0)
-        .order(egui::Order::Foreground)
         .show_fitted(ctx, |ui| {
             let mut scroll = egui::ScrollArea::vertical();
             // MANX_GUIDE_SCROLL=<points> opens it scrolled, for captures.

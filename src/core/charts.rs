@@ -750,8 +750,9 @@ impl Core {
         for event in shop.poll() {
             match event {
                 Event::Status(text) => ui.shop.status = text,
-                Event::SignedIn { system_name } => {
+                Event::SignedIn { system_name, unknown } => {
                     ui.shop.signed_in = true;
+                    ui.shop.machine_unknown = unknown;
                     ui.shop.system_name = system_name;
                     ui.shop.password.clear();
                 }
@@ -814,6 +815,12 @@ impl Core {
                     ui.shop.grants.insert(chart_id, summary);
                     ui.shop.busy = false;
                     ui.shop.status = String::new();
+                }
+                Event::SessionOver(why) => {
+                    Self::forget_shop_session();
+                    ui.shop.signed_in = false;
+                    ui.shop.busy = false;
+                    ui.shop.status = format!("Please sign in again ({why}).");
                 }
                 Event::Failed(text) => {
                     ui.shop.busy = false;

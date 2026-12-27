@@ -68,6 +68,8 @@ pub struct PickResponse {
     pub seq: u64,
     pub position: [f64; 2],
     pub objects: Vec<crate::pick::PickedObject>,
+    /// A chart there could not be read, so nothing found is not nothing there.
+    pub unread: bool,
 }
 
 /// Response from worker to main thread
@@ -403,7 +405,7 @@ fn worker_loop(
                 let builder = TileBuilder::with_cache(
                     &catalog, &keys, &decryptor, &chart_cache, &coverage_cache,
                 );
-                let mut objects = Vec::new();
+                let (mut objects, mut unread) = (Vec::new(), false);
                 // Every cell the grab can reach into, not only the one the
                 // tap is in: a buoy just inside the next cell, tapped a few
                 // pixels this side of the edge, is within the tolerance and
@@ -415,14 +417,14 @@ fn worker_loop(
                     .filter(|c| c.extent_mercator.reaches(mercator[0], mercator[1], reach))
                 {
                     chart_last_used.insert(info.id, chart_tick);
-                    match builder.load_chart(info) {
-                        Ok(chart) => objects.extend(
+                    match builder.load_or_report(info) {
+                        Some(chart) => objects.extend(
                             crate::guard::caught("the tap", || {
                                 crate::pick::pick_at(&chart, info, mercator, tolerance_m)
                             })
                             .unwrap_or_default(),
                         ),
-                        Err(e) => log::warn!("pick: skipping {}: {}", info.name, e),
+                        None => unread = true,
                     }
                 }
                 crate::pick::sort_picks(&mut objects);
@@ -432,6 +434,7 @@ fn worker_loop(
                     seq,
                     position: mercator,
                     objects,
+                    unread,
                 });
             }
             TileRequest::Shutdown => break,
@@ -482,6 +485,23 @@ mod tests {
         }
         assert!(built[0].result.is_ok());
         assert_eq!(worker.poll_unread(), ["GONE"]);
+        worker.shutdown();
+    }
+
+    /// A tap on a chart that cannot be read does not pass for empty water.
+    #[test]
+    fn a_tap_on_an_unreadable_chart_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let extent = CellExtent { min_lat: 55.0, max_lat: 56.0, min_lon: 12.0, max_lon: 13.0 };
+        let mut catalog = ChartCatalog::new();
+        catalog.charts.push(ChartInfo::new(dir.path().join("GONE.000"), "GONE".into(), 22_000, extent, 55.5, 12.5));
+        let worker = spawn_tile_worker(Arc::new(catalog), Arc::new(KeyStore::new()), CachedDecryptor::s57_only_in(dir.path().join("cache")), None);
+        for (lat, unread) in [(55.5, true), (57.0, false)] {
+            let (x, y) = crate::tiles::latlon_to_mercator(lat, 12.5);
+            worker.request_tx.send(TileRequest::Pick { mercator: [x, y], tolerance_m: 10.0, seq: 1 }).unwrap();
+            let answer = worker.pick_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert_eq!((answer.objects.len(), answer.unread), (0, unread), "{lat}");
+        }
         worker.shutdown();
     }
 }

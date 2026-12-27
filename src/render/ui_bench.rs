@@ -284,6 +284,65 @@ mod tests {
         }
     }
 
+    fn tap_in(b: &mut Bench, state: &UiState<'_>, at: Pos2) -> Vec<UiAction> {
+        let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut actions = b.show(state, vec![Event::PointerMoved(at), button(true)]);
+        actions.extend(b.show(state, vec![button(false), Event::PointerGone]));
+        (0..4).for_each(|_| drop(b.show(state, Vec::new())));
+        actions
+    }
+
+    /// Reading in the recovery guide while an alarm rings: Silence still
+    /// silences, and the alarm is still to be read.
+    #[test]
+    fn nothing_that_is_touched_hides_an_alarm() {
+        for size in SCREENS {
+            let mut b = Bench::new(size);
+            b.views.safety.guide_open = true;
+            (0..5).for_each(|_| b.settle());
+            let mut state = b.state();
+            state.alarms = vec![super::super::ui_safety::AlarmLine { title: "Shallow water", message: "2.1 m under the keel".into(), acknowledged: false }];
+            (0..4).for_each(|_| drop(b.show(&state, Vec::new())));
+            let silence = b.find("Silence").unwrap().center();
+            if let Some(text) = b.find("At once").map(|r| r.center()) {
+                tap_in(&mut b, &state, text);
+            }
+            assert!(matches!(tap_in(&mut b, &state, silence)[..], [UiAction::AlarmsSilence]), "{size:?}");
+        }
+    }
+
+    /// A window dragged into the corner of the MOB button lies under it.
+    #[test]
+    fn no_window_can_be_dragged_over_mob() {
+        let windows: [(&str, fn(&mut Views)); 5] = [
+            ("Charts", |v| v.shop.open = true),
+            ("Boat", |v| v.boat.open = true),
+            ("Display", |v| v.display.open = true),
+            ("Logbook", |v| v.logbook.open = true),
+            ("Man overboard — recovery", |v| v.safety.guide_open = true),
+        ];
+        for size in [TABLET, [1024.0, 600.0], [800.0, 480.0]] {
+            for (title, open) in windows {
+                let mut b = Bench::new(size);
+                b.settle();
+                let mob = b.find("MOB").unwrap().center();
+                let state = b.state();
+                open(&mut b.views);
+                (0..6).for_each(|_| drop(b.show(&state, Vec::new())));
+                let from = b.find(title).unwrap().center();
+                let to = pos2(from.x - 200.0, size[1] + 50.0);
+                let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+                b.show(&state, vec![Event::PointerMoved(from), button(from, true)]);
+                for i in 1..=10 {
+                    b.show(&state, vec![Event::PointerMoved(from + (to - from) * (i as f32 / 10.0))]);
+                }
+                b.show(&state, vec![button(to, false), Event::PointerGone]);
+                (0..4).for_each(|_| drop(b.show(&state, Vec::new())));
+                assert!(matches!(tap_in(&mut b, &state, mob)[..], [UiAction::MobMark]), "{title} {size:?}");
+            }
+        }
+    }
+
     /// Every window, on every screen: nothing past a side, where no finger
     /// can bring it back.
     #[test]

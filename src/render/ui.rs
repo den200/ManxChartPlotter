@@ -1319,6 +1319,8 @@ pub struct ShopView {
     pub busy: bool,
     pub signed_in: bool,
     pub system_name: Option<String>,
+    /// Why the shop could not say whether it knows this machine.
+    pub machine_unknown: Option<String>,
     pub systems: Vec<String>,
     pub charts: Vec<crate::shop::types::Chart>,
     /// Editions already installed, by chart id.
@@ -1341,6 +1343,8 @@ pub struct ShopView {
 pub struct UiState<'a> {
     /// Objects under the last tap, if the bubble is open.
     pub picked: Option<&'a [crate::pick::PickedObject]>,
+    /// A chart at the tap could not be read.
+    pub pick_unread: bool,
     /// No chart is loaded: the chart area says so and offers the way to
     /// get some.
     pub no_charts: bool,
@@ -1397,6 +1401,7 @@ impl UiState<'_> {
     pub fn empty(view: super::chart_view::ChartView) -> Self {
         Self {
             picked: None,
+            pick_unread: false,
             no_charts: false,
             view,
             pick_geo: None,

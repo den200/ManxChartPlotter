@@ -164,6 +164,7 @@ pub fn build(
             ctx,
             objects,
             at,
+            state.pick_unread,
             state.pick_name,
             state.pick_from_boat,
             state.pick_id,
@@ -663,6 +664,8 @@ fn range_text(metres: f64, bearing_deg: f64) -> String {
     format!("{range} · {} from the boat", crate::geo::format_bearing(bearing_deg))
 }
 
+const UNREAD: &str = "A chart here could not be read";
+
 /// The card for a tap on the chart: what is there, where it is, and what
 /// can be done about it.
 ///
@@ -676,6 +679,7 @@ fn pick_card(
     ctx: &Context,
     objects: &[PickedObject],
     at: [f64; 2],
+    unread: bool,
     name: Option<&str>,
     from_boat: Option<(f64, f64)>,
     pick_id: u64,
@@ -697,11 +701,14 @@ fn pick_card(
                 if let Some((metres, bearing)) = from_boat {
                     place = format!("{place} · {}", range_text(metres, bearing));
                 }
+                if unread {
+                    place = format!("{UNREAD} · {place}");
+                }
                 ui.horizontal(|ui| {
                     let title = name
                         .map(str::to_string)
                         .or_else(|| lead.map(headline))
-                        .unwrap_or_else(|| "Nothing charted here".into());
+                        .unwrap_or_else(|| if unread { "Not known" } else { "Nothing charted here" }.into());
                     // A note tapped is what was asked for; what is charted
                     // under it comes second.
                     match note.filter(|_| draft.is_none()) {
@@ -1933,11 +1940,11 @@ fn chart_shop(
                     if let Some(name) = &shop.system_name {
                         ui.label(RichText::new(format!("on \"{name}\"")).weak().small());
                     } else {
-                        ui.label(
-                            RichText::new("this machine is not registered yet")
-                                .weak()
-                                .small(),
-                        );
+                        let text = match &shop.machine_unknown {
+                            Some(why) => format!("could not ask whether this machine is registered ({why}). Sign out and in again before you register it"),
+                            None => "this machine is not registered yet".into(),
+                        };
+                        ui.label(RichText::new(text).weak().small());
                     }
                     if ui.add_enabled(!shop.busy, egui::Button::new("Refresh")).clicked() {
                         actions.push(UiAction::ShopRefresh);
