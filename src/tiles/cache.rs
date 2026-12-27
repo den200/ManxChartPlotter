@@ -167,6 +167,22 @@ impl TileGpuCache {
         self.failed.insert(*key, now);
     }
 
+    /// A tile that cannot be built is grey, "no data", until it can: left
+    /// out, the colour behind the chart shows, and that is deep water's.
+    pub fn upload_failed(&mut self, device: &wgpu::Device, tile: TileId, style_hash: u64, nodta: u32) {
+        let mut grey = TilePacket::new(tile);
+        grey.area_vertices.extend(super::builder::no_data_quad(&tile.bounds(), nodta));
+        let end = grey.area_vertices.len() as u32;
+        grey.area_priority_offsets = std::array::from_fn(|p| if p == 0 { 0 } else { end });
+        self.upload(device, grey, style_hash);
+        self.mark_failed(&TileCacheKey::new(tile, style_hash), std::time::Instant::now());
+    }
+
+    /// Whether what is held for this tile stands in for one that failed.
+    pub fn has_failed(&self, key: &TileCacheKey) -> bool {
+        self.failed.contains_key(key)
+    }
+
     /// Whether the tile failed too recently to be worth asking for again.
     pub fn failed_recently(&self, key: &TileCacheKey, now: std::time::Instant) -> bool {
         self.failed
@@ -247,6 +263,14 @@ impl TileGpuCache {
             );
         }
 
+        // What stood in for a failed one goes.
+        if self.failed.remove(&key).is_some() {
+            if let Some(grey) = self.tiles.remove(&key) {
+                self.total_bytes -= grey.byte_size;
+                self.lru_order.retain(|k| *k != key);
+                self.revision = self.revision.wrapping_add(1);
+            }
+        }
         // Don't re-upload if already cached
         if self.tiles.contains_key(&key) {
             if log::log_enabled!(log::Level::Debug) {

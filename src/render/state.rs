@@ -91,7 +91,7 @@ pub struct Uniforms {
 /// vertices, and several times the largest draw list a tilted view makes.
 pub const CAMERA_SLOTS: usize = 2048;
 /// Line styles one frame can draw: one uniform slot each.
-const LINE_STYLE_SLOTS: usize = 128;
+const LINE_STYLE_SLOTS: usize = 512;
 /// Slot for data still in global Mercator (the single-chart debug path).
 pub const SLOT_GLOBAL: usize = 0;
 /// Slot for the globally decluttered soundings and labels.
@@ -870,10 +870,11 @@ impl RenderState {
 
         let config = wgpu::SurfaceConfiguration {
             // COPY_SRC lets MANX_SHOT read the rendered frame back for headless captures.
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            // Not every screen can (OpenGL's cannot), and none has to.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | (surface_caps.usages & wgpu::TextureUsages::COPY_SRC),
             format: surface_format,
-            width: size.width,
-            height: size.height,
+            width: size.width.max(1),
+            height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
             alpha_mode: surface_caps.alpha_modes[0],
             view_formats: vec![],
@@ -2892,8 +2893,9 @@ impl RenderState {
             (b.min_x, b.max_y),
         ] {
             let p = self.camera.world_to_screen(wx, wy);
-            if !p.x.is_finite() || !p.y.is_finite() {
-                return None;
+            // Which side of the screen it leaves by is not known here.
+            if p == super::camera::Camera::BEHIND {
+                return Some([0, 0, self.size.width, self.size.height]);
             }
             x0 = x0.min(p.x);
             y0 = y0.min(p.y);
@@ -2915,6 +2917,7 @@ impl RenderState {
         // 1. Upload deferred tiles from last frame first
         let mut uploads_this_frame = 0usize;
         const MAX_UPLOADS_PER_FRAME: usize = 64;
+        let nodta = self.s52_engine.as_ref().and_then(|e| e.get_color_index("NODTA")).unwrap_or(0) as u32;
         let deferred = std::mem::take(&mut self.deferred_tile_results);
         for response in deferred {
             if response.ppmm != self.effective_ppmm
@@ -2934,8 +2937,8 @@ impl RenderState {
                 }
                 Err(e) => {
                     log::warn!("Tile {:?} failed: {}", response.tile_id, e);
-                    let key = TileCacheKey::new(response.tile_id, self.style_hash);
-                    self.tile_cache.mark_failed(&key, Instant::now());
+                    self.tile_cache.upload_failed(&self.device, response.tile_id, self.style_hash, nodta);
+                    self.needs_redraw = true;
                 }
             }
         }
@@ -2975,8 +2978,8 @@ impl RenderState {
                     }
                     Err(e) => {
                     log::warn!("Tile {:?} failed: {}", response.tile_id, e);
-                    let key = TileCacheKey::new(response.tile_id, self.style_hash);
-                    self.tile_cache.mark_failed(&key, Instant::now());
+                    self.tile_cache.upload_failed(&self.device, response.tile_id, self.style_hash, nodta);
+                    self.needs_redraw = true;
                 }
                 }
             }
@@ -3008,19 +3011,7 @@ impl RenderState {
         }
 
         // 2. Compute zoom level with hysteresis (prevents z-flip on small zoom changes)
-        let raw_z = zoom_from_camera_raw(self.camera.zoom);
-        let z = if self.current_z == 0 {
-            raw_z.round().clamp(crate::tiles::MIN_TILE_Z as f64, 18.0) as u8
-        } else {
-            let diff = raw_z - self.current_z as f64;
-            if diff > 0.6 {
-                self.current_z + 1
-            } else if diff < -0.6 {
-                self.current_z.saturating_sub(1).max(crate::tiles::MIN_TILE_Z)
-            } else {
-                self.current_z
-            }
-        };
+        let z = crate::tiles::level_for(self.current_z, zoom_from_camera_raw(self.camera.zoom));
         let prev_z = self.current_z;
         self.current_z = z;
 
@@ -3133,9 +3124,9 @@ impl RenderState {
                 }
             }
         }
-        // Unclipped first: the scissor is render-pass state, so grouping the
-        // draws that do not need it avoids setting and resetting it per tile.
-        self.tile_draw_list.extend(with_scissor);
+        // The stand-ins first: on a turned chart the box round a tile laps
+        // over its neighbours, which are the real thing.
+        self.tile_draw_list.splice(0..0, with_scissor);
 
         let ms_draw = t_draw.map(|t| t.elapsed().as_micros()).unwrap_or(0);
         let t_missing = profile_enabled().then(Instant::now);
@@ -3149,7 +3140,7 @@ impl RenderState {
         let now = Instant::now();
         for tile_id in &self.visible_tiles_cache {
             let key = TileCacheKey::new(*tile_id, self.style_hash);
-            if !self.tile_cache.contains(&key)
+            if (!self.tile_cache.contains(&key) || self.tile_cache.has_failed(&key))
                 && !self.tile_cache.is_known_empty(&key)
                 && !self.tile_cache.failed_recently(&key, now)
             {

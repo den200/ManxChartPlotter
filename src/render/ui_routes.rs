@@ -120,8 +120,8 @@ pub fn draw_overlay(ctx: &Context, chart: &crate::render::chart_view::ChartView,
         // PLRTE is (Night's table has it at 66,19,11).
         let colour = crate::render::theme::current().dim(if route.is_active { APLRT } else { PLRTE });
         let at: Vec<egui::Pos2> = route.points.iter().map(|p| chart.at(p.at)).collect();
-        for (i, w) in at.windows(2).enumerate() {
-            let (a, b) = (w[0], w[1]);
+        for i in 0..at.len().saturating_sub(1) {
+            let Some([a, b]) = chart.leg(route.points[i].at, route.points[i + 1].at) else { continue };
             if !leg_may_show(screen, a, b) {
                 continue;
             }

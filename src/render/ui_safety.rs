@@ -351,8 +351,9 @@ pub fn draw_on_chart(
     let theme = crate::render::theme::current();
     let log_colour = theme.magenta;
     for piece in log_track.iter().filter(|p| p.len() >= 2) {
-        let pts: Vec<Pos2> = piece.iter().map(|p| chart.at(*p)).collect();
-        painter.add(egui::Shape::line(pts, Stroke::new(2.5_f32, log_colour)));
+        for pts in chart.line(piece) {
+            painter.add(egui::Shape::line(pts, Stroke::new(2.5_f32, log_colour)));
+        }
     }
     for (p, text) in log_notes {
         let at = chart.at(*p);
@@ -362,8 +363,9 @@ pub fn draw_on_chart(
         painter.text(at + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, short, FontId::proportional(12.0), log_colour);
     }
     for piece in track.iter().filter(|p| p.len() >= 2) {
-        let pts: Vec<Pos2> = piece.iter().map(|p| chart.at(*p)).collect();
-        painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, theme.dim(Color32::from_rgb(200, 70, 0)))));
+        for pts in chart.line(piece) {
+            painter.add(egui::Shape::line(pts, Stroke::new(2.0_f32, theme.dim(Color32::from_rgb(200, 70, 0)))));
+        }
     }
     if let Some(a) = anchor {
         let c = chart.at(a.at);
@@ -375,7 +377,7 @@ pub fn draw_on_chart(
     }
     if let Some(m) = mob {
         if let Some(at) = m.at.map(|p| chart.at(p)) {
-            if let Some(from) = m.own.map(|p| chart.at(p)) {
+            if let Some([from, at]) = m.own.zip(m.at).and_then(|(own, mark)| chart.leg(own, mark)) {
                 let screen = ctx.screen_rect();
                 if let Some(part) = super::ui_routes::dashes_on_screen(screen, from, at, 16.0) {
                     let stroke = Stroke::new(2.5_f32, mob_red());

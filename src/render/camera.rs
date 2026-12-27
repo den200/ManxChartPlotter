@@ -223,14 +223,50 @@ impl Camera {
             );
         }
         let clip = self.view_projection_f64() * DVec4::new(world_x, world_y, 0.0, 1.0);
-        if clip.w.abs() < 1e-9 {
-            return Vec2::new(f32::NAN, f32::NAN);
+        if clip.w < self.nearest_w() {
+            return Self::BEHIND;
         }
         let ndc = clip.truncate() / clip.w;
         Vec2::new(
             ((ndc.x * 0.5 + 0.5) * self.viewport_width as f64) as f32,
             ((0.5 - ndc.y * 0.5) * self.viewport_height as f64) as f32,
         )
+    }
+
+    /// Where [`world_to_screen`](Self::world_to_screen) puts what lies behind
+    /// the eye of a tilted view: far off the screen. The projection itself
+    /// would put it back on the screen, mirrored.
+    pub const BEHIND: Vec2 = Vec2::new(-1.0e6, 1.0e6);
+
+    /// How far in front of the eye a point must be to be on the picture.
+    fn nearest_w(&self) -> f64 {
+        self.eye_distance() * 0.02
+    }
+
+    /// A straight line on the chart as it runs over the screen, in pixels.
+    /// Tilted, a line that comes from behind the eye starts where it enters
+    /// the view; one wholly behind it is `None`.
+    pub fn segment_to_screen(&self, a: DVec2, b: DVec2) -> Option<[Vec2; 2]> {
+        let (mut a, mut b) = (a, b);
+        if self.tilt > 0.0 {
+            let m = self.view_projection_f64();
+            let w = |p: DVec2| {
+                let x = crate::render::projection::Projection::nearest_x(p.x, self.position.x);
+                (m * DVec4::new(x, p.y, 0.0, 1.0)).w
+            };
+            // A little inside, so that rounding does not put it out again.
+            let least = self.nearest_w() * 1.001;
+            let (wa, wb) = (w(a), w(b));
+            if wa < least && wb < least {
+                return None;
+            }
+            if wa < least {
+                a = b + (a - b) * ((wb - least) / (wb - wa));
+            } else if wb < least {
+                b = a + (b - a) * ((wa - least) / (wa - wb));
+            }
+        }
+        Some([self.world_to_screen(a.x, a.y), self.world_to_screen(b.x, b.y)])
     }
 
     /// Distance from the eye to the point it is looking at.

@@ -343,6 +343,14 @@ def main():
         nraw = [t.strip() for t in nrec["expanded"] if not t.startswith("OP(")]
         oraw = [t.strip() for t in orec["expanded"] if not t.startswith("OP(")]
 
+        # OpenCPN draws nothing for a wreck that lacks CATWRK or WATLEV; Manx
+        # draws the plain wreck symbol (src/s52/cs/wrecks.rs).
+        attrs = feats[fid].get("attrs", {}) if fid in feats else {}
+        if cls == "WRECKS" and fid in feats and not {"CATWRK", "WATLEV"} <= set(attrs):
+            if "VALSOU" not in attrs and not oraw and nraw in (["SY(WRECKS05)"], ["SY(WRECKS01)"]):
+                deviations["wreck without category or water level (not drawn by OpenCPN)"] += 1
+                nraw = []
+
         # OpenCPN's LIGHTS06 declares `orientstr` and leaves the assignment
         # commented out, so every directional light comes out as a question
         # mark whatever its ORIENT. manx draws the oriented flare the S-52
