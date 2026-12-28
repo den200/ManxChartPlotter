@@ -159,7 +159,6 @@ impl Reply {
 /// Parse a reply, turning a non-`1` result into an error.
 pub fn parse(xml: &str) -> Result<Reply, ShopError> {
     let mut reader = Reader::from_str(xml);
-    reader.trim_text(true);
 
     let mut reply = Reply::default();
     let mut path: Vec<String> = Vec::new();
@@ -184,8 +183,8 @@ pub fn parse(xml: &str) -> Result<Reply, ShopError> {
                 path.push(name);
                 text.clear();
             }
-            Ok(Event::Text(e)) => {
-                text = e.unescape().unwrap_or_default().into_owned();
+            Ok(ref ev @ (Event::Text(_) | Event::GeneralRef(_))) => {
+                text = crate::xml::whole_text(&mut reader, ev).unwrap_or_default();
             }
             Ok(Event::End(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
@@ -345,6 +344,13 @@ pub fn choose_download(installed: Option<Edition>, available: Edition) -> Downlo
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// XML 1.0, 4.6: `&amp;` is a character of the text, not the end of it.
+    #[test]
+    fn a_name_with_an_ampersand_comes_whole() {
+        let r = parse("<response><result>1</result> <key> Kattegat &amp; B&#230;lt </key></response>").unwrap();
+        assert_eq!(r.value("key"), Some("Kattegat & Bælt"));
+    }
 
     pub(crate) const CHART_LIST: &str = r#"
         <response>

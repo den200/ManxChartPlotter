@@ -16,7 +16,7 @@
 
 use quick_xml::events::Event;
 use quick_xml::name::QName;
-use quick_xml::{Reader, Writer};
+use quick_xml::{Reader, Writer, XmlVersion};
 use uuid::Uuid;
 
 use super::model::{LegKind, LegPlan, Route, RouteProvenance, Waypoint, WaypointSet};
@@ -75,7 +75,6 @@ const MOST_ATTRIBUTES: usize = 1000;
 /// Parse one GPX file.
 pub fn parse(text: &str) -> Result<GpxDocument, GpxError> {
     let mut reader = Reader::from_str(text);
-    reader.trim_text(true);
     let mut doc = GpxDocument::default();
     // Read to its closing tag. A file of zeros, or one cut short, is not an
     // empty document: what it held would be gone without a word.
@@ -96,7 +95,7 @@ pub fn parse(text: &str) -> Result<GpxDocument, GpxError> {
                             continue;
                         }
                         let value = attr
-                            .unescape_value()
+                            .normalized_value(XmlVersion::Implicit1_0)
                             .map_err(|e| GpxError::Xml(e.to_string()))?
                             .into_owned();
                         doc.root_attrs.push((key, value));
@@ -151,7 +150,7 @@ fn point_from_attrs(
     let mut lon: Option<f64> = None;
     for attr in start.attributes().take(MOST_ATTRIBUTES).flatten() {
         let v = attr
-            .unescape_value()
+            .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|e| GpxError::Xml(e.to_string()))?;
         match attr.key.as_ref() {
             b"lat" => lat = v.trim().parse().ok(),
@@ -189,6 +188,7 @@ fn parse_point(
                     let raw = reader
                         .read_text(QName(b"extensions"))
                         .map_err(|e| GpxError::Xml(e.to_string()))?;
+                    let raw = raw.decode().map_err(|e| GpxError::Xml(e.to_string()))?;
                     let split = split_extensions(&raw)?;
                     if let Some(id) = split.identity() {
                         wp.id = id;
@@ -236,6 +236,7 @@ fn parse_route(reader: &mut Reader<&[u8]>, doc: &mut GpxDocument) -> Result<(), 
                     let raw = reader
                         .read_text(QName(b"extensions"))
                         .map_err(|e| GpxError::Xml(e.to_string()))?;
+                    let raw = raw.decode().map_err(|e| GpxError::Xml(e.to_string()))?;
                     let split = split_extensions(&raw)?;
                     if let Some(id) = split.identity() {
                         route.id = id;
@@ -299,7 +300,10 @@ fn text_of(reader: &mut Reader<&[u8]>, tag: &str) -> Result<String, GpxError> {
     loop {
         match reader.read_event() {
             Ok(Event::Text(t)) => {
-                out.push_str(&t.unescape().map_err(|e| GpxError::Xml(e.to_string()))?)
+                out.push_str(&t.decode().map_err(|e| GpxError::Xml(e.to_string()))?)
+            }
+            Ok(Event::GeneralRef(r)) => {
+                out.push_str(&crate::xml::entity(&r).map_err(|e| GpxError::Xml(e.to_string()))?)
             }
             // CDATA is a separate event, not Text — without this arm a
             // <name><![CDATA[Fornæs & Anholt]]></name> written by another
@@ -365,6 +369,7 @@ fn split_extensions(raw: &str) -> Result<SplitExtensions, GpxError> {
                     let text = reader
                         .read_text(QName(name_str.as_bytes()))
                         .map_err(|e| GpxError::Xml(e.to_string()))?;
+                    let text = text.decode().map_err(|e| GpxError::Xml(e.to_string()))?;
                     apply_manx(&mut out, local, text.trim());
                 } else {
                     peeking_opencpn_guid = name_str == "opencpn:guid";
@@ -384,7 +389,7 @@ fn split_extensions(raw: &str) -> Result<SplitExtensions, GpxError> {
             Ok(Event::Text(t)) => {
                 if peeking_opencpn_guid {
                     out.opencpn_guid = Some(
-                        t.unescape()
+                        t.decode()
                             .map_err(|e| GpxError::Xml(e.to_string()))?
                             .into_owned(),
                     );
