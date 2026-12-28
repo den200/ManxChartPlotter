@@ -239,7 +239,7 @@ impl Core {
         let Some(path) = crate::nav::watch::path() else { return };
         if let Err(e) = self.watch.save(&path) {
             log::warn!("could not save the watch to {}: {e}", path.display());
-            self.trouble("The man overboard mark and anchor watch could not be saved for a restart", &e);
+            self.trouble("The man overboard mark, anchor watch and followed route could not be saved for a restart", &e);
         }
     }
 
@@ -269,6 +269,7 @@ impl Core {
                 now,
             );
         }
+        self.restore_followed();
     }
 
     /// The watch, once a frame: decide every alarm from the boat's state,

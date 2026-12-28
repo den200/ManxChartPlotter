@@ -1,4 +1,5 @@
-//! What is on watch, kept on disk: the man overboard mark and the anchor.
+//! What is on watch, kept on disk: the man overboard mark, the anchor and the
+//! route followed.
 //!
 //! A crash, a flat battery or Android closing the app must not lose the
 //! mark on a person in the water, nor leave a boat at anchor unwatched. The
@@ -29,10 +30,21 @@ pub struct Anchor {
     pub radius_m: f64,
 }
 
+/// The route being followed, and how far she has got.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Followed {
+    pub route: uuid::Uuid,
+    /// The leg she is on and the waypoint at its end; none before she has
+    /// reached the route's first.
+    pub on: Option<(usize, uuid::Uuid)>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Watch {
     pub mob: Option<Mob>,
     pub anchor: Option<Anchor>,
+    #[serde(default)]
+    pub followed: Option<Followed>,
 }
 
 /// After a restart the boat's data takes a while to arrive; on a Pi that
@@ -103,6 +115,7 @@ mod tests {
         let kept = Watch {
             mob: Some(mob()),
             anchor: Some(Anchor { at: LatLon::new(-36.8, 174.8), radius_m: 60.0 }),
+            followed: Some(Followed { route: uuid::Uuid::from_u128(7), on: Some((2, uuid::Uuid::from_u128(9))) }),
         };
         kept.save(&file).unwrap();
         assert_eq!(Watch::load(&file).unwrap(), kept);

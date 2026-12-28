@@ -24,8 +24,11 @@ pub struct RouteDisplay {
     /// The waypoint tapped last, by its place in the route.
     pub selected: Option<usize>,
     pub is_active: bool,
-    /// Index of the leg currently being sailed, when this route is active.
+    /// Index of the leg currently being sailed, when this route is active;
+    /// one past the last when it is done.
     pub active_leg: Option<usize>,
+    /// How far that leg is sailed: the place on it beside the boat.
+    pub abeam: Option<crate::geo::LatLon>,
     pub points: Vec<RoutePointDisplay>,
 }
 
@@ -43,10 +46,12 @@ pub struct RoutePointDisplay {
 /// planned route PLRTE, active planned route APLRT.
 const PLRTE: Color32 = Color32::from_rgb(220, 64, 37);
 const APLRT: Color32 = Color32::from_rgb(235, 125, 54);
+/// Its grey for what matters least, CHGRD: the part already sailed.
+const SAILED: Color32 = Color32::from_rgb(125, 137, 140);
 
 /// Routes on the chart. Dashed in PLRTE as S-52 draws a planned route; the
-/// active route in APLRT with its current leg solid and heavier; legs already
-/// sailed fall back to quiet.
+/// active route in APLRT with its current leg solid and heavier; what is
+/// already sailed, up to the boat, is grey.
 /// Might this leg put ink on the screen?
 ///
 /// Asked of the leg, not of its ends. Testing whether either end lands on the
@@ -119,30 +124,32 @@ pub fn draw_overlay(ctx: &Context, chart: &crate::render::chart_view::ChartView,
         // S-52's colour, brought down to the palette as the chart's own
         // PLRTE is (Night's table has it at 66,19,11).
         let colour = crate::render::theme::current().dim(if route.is_active { APLRT } else { PLRTE });
+        let grey = crate::render::theme::current().dim(SAILED);
         let at: Vec<egui::Pos2> = route.points.iter().map(|p| chart.at(p.at)).collect();
         for i in 0..at.len().saturating_sub(1) {
             let Some([a, b]) = chart.leg(route.points[i].at, route.points[i + 1].at) else { continue };
             if !leg_may_show(screen, a, b) {
                 continue;
             }
-            let sailed = route.active_leg.map(|l| i < l).unwrap_or(false);
-            let current = route.active_leg == Some(i);
-            if current {
-                painter.line_segment([a, b], egui::Stroke::new(3.0_f32, colour));
-            } else {
-                let stroke = egui::Stroke::new(
-                    2.0_f32,
-                    if sailed { colour.gamma_multiply(0.4) } else { colour },
-                );
+            let dashed = |a, b, colour| {
                 if let Some(part) = dashes_on_screen(screen, a, b, 14.0) {
-                    painter.add(egui::Shape::dashed_line(&part, stroke, 8.0, 6.0));
+                    painter.add(egui::Shape::dashed_line(&part, egui::Stroke::new(2.0_f32, colour), 8.0, 6.0));
                 }
+            };
+            if route.active_leg == Some(i) {
+                let boat = route.abeam.and_then(|p| Some(chart.leg(route.points[i].at, p)?[1])).unwrap_or(a);
+                dashed(a, boat, grey);
+                painter.line_segment([boat, b], egui::Stroke::new(3.0_f32, colour));
+            } else {
+                dashed(a, b, if route.active_leg.is_some_and(|l| i < l) { grey } else { colour });
             }
         }
         for (i, (p, pos)) in route.points.iter().zip(at).enumerate() {
             if !screen.contains(pos) {
                 continue;
             }
+            // A leg ends at the mark after the one it is numbered by.
+            let colour = if route.active_leg.is_some_and(|l| i <= l) { grey } else { colour };
             if route.editing {
                 // A handle, not a dot: something to put a finger on. Filled,
                 // so it reads over whatever the chart has under it.

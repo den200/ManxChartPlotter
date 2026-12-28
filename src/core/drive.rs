@@ -583,7 +583,12 @@ fn sail_at_random(seed: u64, steps: usize) {
                 b.act(UiAction::RouteEdit { route_id: None });
                 b.act(UiAction::RerouteKeep);
                 let was = kept(&b.core);
+                b.core.poll();
+                // One with a single mark left is no route to go on with.
+                let followed = b.core.route_follow.as_ref().filter(|f| !f.done()).map(|f| f.route_id);
+                let followed = followed.filter(|id| b.marks(*id).len() > 1);
                 b.restart();
+                assert_eq!(b.core.route_follow.as_ref().map(|f| f.route_id), followed, "{ctx}: the route followed");
                 assert_eq!(kept(&b.core), was, "{ctx}: lost in a restart");
                 // A plan not yet answered is not lost either.
                 keep.extend(b.core.route_store.as_ref().unwrap().routes().map(|r| r.id));
@@ -1496,4 +1501,42 @@ fn a_detour_ahead_does_not_keep_the_old_arrival() {
     let after = b.core.views.routes.guidance.clone().unwrap();
     assert!(after.dtg_nm > before.dtg_nm + 13.0, "{} {}", before.dtg_nm, after.dtg_nm);
     assert!(after.dest_plan_eta.is_none() || after.dest_plan_eta > before.dest_plan_eta, "{} NM more, arrival still {:?}", after.dtg_nm - before.dtg_nm, after.dest_plan_eta);
+}
+
+/// Manx is started again under way: the route goes on from where she had
+/// got to, and what she has sailed of it is shown as done.
+#[test]
+fn a_followed_route_goes_on_after_a_restart() {
+    let points = [nm(0.0, 0.0), nm(3.0, 0.0), nm(3.0, 3.0), nm(0.0, 3.0)];
+    let (mut b, id, m) = under_way(&points, &[nm(0.0, 0.0), nm(3.0, 0.0), nm(3.0, 3.0), nm(2.0, 3.0)]);
+    let sailed = |b: &Boat| {
+        let r = b.core.routes_display().into_iter().find(|r| r.is_active).unwrap();
+        (r.active_leg, r.abeam)
+    };
+    let sailed_leg = |b: &Boat| sailed(b).0;
+    b.restart();
+    // Before the GPS has spoken.
+    assert_eq!((b.steering_to(), sailed(&b)), (Some(m[3]), (Some(2), None)));
+    b.at(nm(1.5, 3.1));
+    assert_eq!(b.steering_to(), Some(m[3]));
+    let (leg, abeam) = sailed(&b);
+    assert!(leg == Some(2) && flat_m(abeam.unwrap(), nm(1.5, 3.0)) < 10.0, "{abeam:?}");
+
+    // Done: all of it is, and nothing is left to go on with.
+    b.at(nm(0.0, 3.0));
+    assert_eq!(sailed(&b), (Some(3), None));
+    b.restart();
+    assert_eq!(b.steering_to(), None);
+
+    // Short of the first mark it is still the first she goes to; and a route
+    // that was stopped stays so.
+    b.act(UiAction::RouteActivate { route_id: id });
+    b.at(nm(-1.0, 0.0));
+    b.restart();
+    assert_eq!((b.steering_to(), sailed_leg(&b)), (Some(m[0]), None));
+    b.at(nm(-0.9, 0.0));
+    assert_eq!(b.steering_to(), Some(m[0]));
+    b.act(UiAction::RouteDeactivate);
+    b.restart();
+    assert_eq!(b.steering_to(), None);
 }

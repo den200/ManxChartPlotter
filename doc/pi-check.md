@@ -36,7 +36,8 @@ and the time: the log has the rest.
 **One night**
 - [ ] 24 hours running with the boat's data. In the morning it is as quick as
       the evening before, and `ps -o rss= -C manx` is under 700,000.
-- [ ] Pull the plug while it runs. It starts again with routes, notes and MOB.
+- [ ] Pull the plug while it runs. It starts again with routes, notes and MOB,
+      and goes on with the route it was following.
 
 **On the Mac**
 - [ ] `tools/golden.sh --update`, after a look at the pictures.

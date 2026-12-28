@@ -13,6 +13,7 @@
 
 use uuid::Uuid;
 
+use super::watch::Followed;
 use super::model::{rhumb, Leg, LegKind, Route, WaypointSet};
 use crate::geo::{self, LatLon, METRES_PER_NM};
 
@@ -178,6 +179,36 @@ impl Following {
     pub fn under_way(mut self) -> Self {
         self.start = ToStart::Reached;
         self
+    }
+
+    /// What to keep of this for a restart: nothing once the route is done.
+    pub fn kept(&self, route: &Route) -> Option<Followed> {
+        let on = (self.start == ToStart::Reached).then(|| Some((self.leg, route.legs.get(self.leg)?.to))).flatten();
+        (!self.done).then_some(Followed { route: self.route_id, on })
+    }
+
+    /// As it was before the restart: what was behind her stays behind her.
+    pub fn restored(mut self, route: &Route, kept: Followed) -> Self {
+        // The route can have been changed meanwhile.
+        (self.leg, self.start) = match kept.on {
+            Some((leg, to)) if route.legs.get(leg).is_some_and(|l| l.to == to) => (leg, ToStart::Reached),
+            _ => (0, ToStart::From(None)),
+        };
+        self
+    }
+
+    /// How far the route is sailed: the leg she is on, one past the last when
+    /// the route is done, and the place on it abeam of her.
+    pub fn sailed_to(&self, route: &Route, set: &WaypointSet) -> Option<(usize, Option<LatLon>)> {
+        if self.done {
+            return Some((route.legs.len(), None));
+        }
+        let leg = self.leg()?;
+        let abeam = || {
+            let on = route.legs.get(leg)?;
+            Some(abeam_on_leg(set.get(on.from)?.position, set.get(on.to)?.position, self.last?))
+        };
+        Some((leg, abeam()))
     }
 
     /// The mark this follower is steering to, while the route still has it.
@@ -587,6 +618,23 @@ fn cross_track_nm(from: LatLon, to: LatLon, at: LatLon) -> f64 {
     xte_m / METRES_PER_NM
 }
 
+/// East and north of `from` on the Mercator chart, the short way round.
+fn on_the_chart(from: LatLon, p: LatLon) -> (f64, f64) {
+    let north = |p: LatLon| (std::f64::consts::FRAC_PI_4 + p.lat.to_radians() / 2.0).tan().ln();
+    let east = (p.lon - from.lon + 180.0).rem_euclid(360.0).to_radians() - std::f64::consts::PI;
+    (east, north(p) - north(from))
+}
+
+/// The place on the leg, as drawn on the chart, square to which the boat is;
+/// one of its ends when she is not beside it.
+fn abeam_on_leg(from: LatLon, to: LatLon, at: LatLon) -> LatLon {
+    let ((lx, ly), (px, py)) = (on_the_chart(from, to), on_the_chart(from, at));
+    let part = ((px * lx + py * ly) / (lx * lx + ly * ly).max(1e-24)).clamp(0.0, 1.0);
+    let north = (std::f64::consts::FRAC_PI_4 + from.lat.to_radians() / 2.0).tan().ln() + part * ly;
+    let lon = from.lon + (part * lx).to_degrees();
+    LatLon::new(north.sinh().atan().to_degrees(), (lon + 180.0).rem_euclid(360.0) - 180.0)
+}
+
 /// Signed distance from the rhumb line `from → to`, in nautical miles.
 /// Positive to starboard of the leg.
 ///
@@ -594,11 +642,7 @@ fn cross_track_nm(from: LatLon, to: LatLon, at: LatLon) -> f64 {
 /// measured there, square to it, and brought back to the ground by the scale
 /// at the boat. Exact for the small distances XTE is about.
 fn rhumb_cross_track_nm(from: LatLon, to: LatLon, at: LatLon) -> f64 {
-    let north = |p: LatLon| (std::f64::consts::FRAC_PI_4 + p.lat.to_radians() / 2.0).tan().ln();
-    // East of `from`, the short way round.
-    let east = |p: LatLon| (p.lon - from.lon + 180.0).rem_euclid(360.0).to_radians() - std::f64::consts::PI;
-    let (lx, ly) = (east(to), north(to) - north(from));
-    let (px, py) = (east(at), north(at) - north(from));
+    let ((lx, ly), (px, py)) = (on_the_chart(from, to), on_the_chart(from, at));
     let length = lx.hypot(ly);
     if length < 1e-12 {
         return 0.0;
