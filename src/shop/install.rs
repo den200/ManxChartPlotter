@@ -90,7 +90,7 @@ pub fn install(
         let entry = archive
             .by_index(i)
             .map_err(|e| InstallError::Zip(e.to_string()))?;
-        let name = entry.name().replace('\\', "/");
+        let name = entry.name().map_err(|e| InstallError::Zip(e.to_string()))?.replace('\\', "/");
         let top = name.split('/').next().unwrap_or("").to_string();
         if top.is_empty() {
             continue;
@@ -164,9 +164,10 @@ fn unpack(
             .by_index(i)
             .map_err(|e| InstallError::Zip(e.to_string()))?;
         progress(i + 1, total);
-        let Some(path) = safe_join(staging, entry.name()) else {
+        let name = entry.name().map_err(|e| InstallError::Zip(e.to_string()))?.into_owned();
+        let Some(path) = safe_join(staging, &name) else {
             // Without it the set would have a hole that nothing tells of.
-            return Err(InstallError::Shape(format!("it holds a file named {:?}", entry.name())));
+            return Err(InstallError::Shape(format!("it holds a file named {name:?}")));
         };
         if entry.is_dir() {
             std::fs::create_dir_all(&path)?;
@@ -283,7 +284,7 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
             for (name, bytes) in entries {
                 w.start_file(*name, opts).unwrap();
                 w.write_all(bytes).unwrap();
@@ -338,8 +339,8 @@ mod tests {
         let mut zip = Vec::new();
         {
             let mut w = zip::ZipWriter::new(Cursor::new(&mut zip));
-            let opts: zip::write::FileOptions<'_, ()> =
-                zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            let opts: zip::write::SimpleFileOptions =
+                zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
             for (name, bytes) in [
                 ("oeuSENC-X/ChartList.XML", &b"<new/>"[..]),
                 ("oeuSENC-X/new.oesu", &b"FIRST-NEW-CELL"[..]),
@@ -428,7 +429,7 @@ mod tests {
         let mut buf = Vec::new();
         {
             let mut w = zip::ZipWriter::new(Cursor::new(&mut buf));
-            let opts: zip::write::FileOptions<'_, ()> = zip::write::FileOptions::default();
+            let opts: zip::write::SimpleFileOptions = zip::write::SimpleFileOptions::default();
             w.start_file("oeuSENC-X/cell.oesu", opts).unwrap();
             w.write_all(b"good").unwrap();
             w.add_symlink("oeuSENC-X/link", outside.display().to_string(), opts)

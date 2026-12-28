@@ -143,7 +143,6 @@ impl KeyStore {
 
 pub(crate) fn parse_keylist(content: &str, source: &Path) -> DecryptResult<Vec<ChartKey>> {
     let mut reader = Reader::from_str(content);
-    reader.trim_text(true);
 
     let mut buf = Vec::new();
     let mut root_seen = false;
@@ -183,12 +182,12 @@ pub(crate) fn parse_keylist(content: &str, source: &Path) -> DecryptResult<Vec<C
                     _ => {}
                 }
             }
-            Event::Text(text) => {
-                if !in_chart {
+            ref ev @ (Event::Text(_) | Event::GeneralRef(_)) => {
+                let value = crate::xml::whole_text(&mut reader, ev)?;
+                if !in_chart || value.is_empty() {
                     continue;
                 }
 
-                let value = text.unescape()?.into_owned().trim().to_string();
                 match pending_tag {
                     Pending::FileName => current_name = Some(value),
                     Pending::InstallKey => current_key = Some(value),

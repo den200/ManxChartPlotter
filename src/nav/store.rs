@@ -311,19 +311,23 @@ impl RouteStore {
             // A mark that is still there is the same mark, for whoever is
             // steering to it. By its place: the server's marks can have no
             // names, and are then numbered along the route.
-            let mut there = earlier.as_ref().map(|r| r.waypoints.clone()).unwrap_or_default().into_iter();
+            let there = earlier.as_ref().map(|r| r.waypoints.clone()).unwrap_or_default();
+            let mut used = vec![false; there.len()];
+            let mut reached = 0;
             for i in 0..route.waypoints.len() {
                 let Some(mark) = wps.iter().find(|w| w.id == route.waypoints[i]) else { continue };
-                let same = |id: &Uuid| self.waypoints.get(*id).is_some_and(|w| same_place(w, mark));
-                let mut look = there.clone();
-                if let Some(id) = look.find(same) {
+                let same = |j: &usize| !used[*j] && self.waypoints.get(there[*j]).is_some_and(|w| same_place(w, mark));
+                // In order along the route; or from before, if it was put
+                // in another place in the list.
+                if let Some(j) = (reached..there.len()).chain(0..reached).find(same) {
+                    let id = there[j];
+                    (used[j], reached) = (true, reached.max(j + 1));
                     let mut renamed = self.waypoints.get(id).cloned();
                     if let Some(w) = renamed.as_mut().filter(|w| w.name != mark.name) {
                         w.name = mark.name.clone();
                         self.waypoints.insert(w.clone());
                     }
                     route.waypoints[i] = id;
-                    there = look;
                 }
             }
             route.id = earlier.map_or_else(Uuid::new_v4, |r| r.id);

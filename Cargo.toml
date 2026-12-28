@@ -21,7 +21,7 @@ s101 = { path = "s101" }
 # Existing
 anyhow = "1.0"
 log = "0.4"
-quick-xml = "0.31"
+quick-xml = "0.41"
 thiserror = "1.0"
 tempfile = "3.10"
 
@@ -82,7 +82,7 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 # turning defaults off removes the function that opens a connection. The same
 # trap as egui-winit's clipboard; see the egui-integration-traps note.
 tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 geographiclib-rs = "0.2.7"
 

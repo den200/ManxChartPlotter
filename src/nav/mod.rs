@@ -41,7 +41,7 @@ pub mod model;
 pub mod store;
 
 pub use model::{Comfort, Leg, LegKind, LegPlan, Route, RouteProvenance, RoutingConfig, Waypoint, WaypointSet, CREW_POLAR};
-pub use follow::{FollowConfig, Following, Guidance};
+pub use follow::{FollowConfig, Following, Guidance, Steady};
 pub use store::RouteStore;
 
 /// Why a download failed, for the crew: what it means at sea, not what the

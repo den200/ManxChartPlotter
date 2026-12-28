@@ -384,8 +384,11 @@ fn unpack(zip_path: &Path, dest: &Path) -> Result<(), String> {
         if entry.is_dir() {
             continue;
         }
-        // `enclosed_name` refuses absolute paths and `..`: a package must
-        // not write outside its folder.
+        // `enclosed_name` refuses `..` and strips the root off an absolute
+        // path; neither belongs in a package, so both are passed over.
+        if entry.name().map_or(true, |n| n.starts_with(['/', '\\'])) {
+            continue;
+        }
         let Some(name) = entry.enclosed_name() else { continue };
         let parts: Vec<_> = name.components().collect();
         let Some(at) = parts.iter().position(|c| c.as_os_str() == "ENC_ROOT") else {

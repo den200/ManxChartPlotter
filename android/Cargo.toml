@@ -23,4 +23,4 @@ pollster = "0.4"
 serde_json = "1.0"
 wgpu = "22.1"
 winit = { version = "0.30", features = ["android-native-activity"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.10", default-features = false, features = ["deflate"] }

@@ -280,7 +280,6 @@ impl LineStyleTable {
         let mut by_name: HashMap<String, LineStyleSymbol> = HashMap::new();
 
         let mut reader = Reader::from_str(&content);
-        reader.trim_text(true);
 
         // State for current line-style
         let mut in_line_style = false;
@@ -385,8 +384,11 @@ impl LineStyleTable {
                         _ => {}
                     }
                 }
-                Ok(Event::Text(ref e)) if in_line_style => {
-                    let text = e.unescape().unwrap_or_default().to_string();
+                Ok(ref ev @ (Event::Text(_) | Event::GeneralRef(_))) if in_line_style => {
+                    let text = crate::xml::whole_text(&mut reader, ev).unwrap_or_default();
+                    if text.is_empty() {
+                        continue;
+                    }
                     match current_element.as_str() {
                         "name" => current_name = text,
                         "description" => current_description = text,

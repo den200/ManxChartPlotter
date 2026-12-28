@@ -47,6 +47,7 @@ pub mod s52;
 pub mod s57;
 pub mod senc;
 pub mod tiles;
+mod xml;
 
 pub use cache::{CachedDecryptor, SencCache};
 pub use decrypt::{ChartDecryptor, ChartKey, DecryptError, KeyStore};

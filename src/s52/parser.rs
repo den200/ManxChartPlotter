@@ -15,7 +15,6 @@ pub fn parse_chartsymbols<P: AsRef<Path>>(path: P) -> Result<LookupTables, Strin
 
     let mut tables = LookupTables::new();
     let mut reader = Reader::from_str(&content);
-    reader.trim_text(true);
 
     // State for current color table (parse all palettes)
     let mut current_palette: Option<String> = None;
@@ -129,10 +128,9 @@ pub fn parse_chartsymbols<P: AsRef<Path>>(path: P) -> Result<LookupTables, Strin
                     // Some attrib-codes are empty, which means no filter
                 }
             }
-            Ok(Event::Text(ref e)) => {
-                if in_lookup {
-                    let text = e.unescape().map(|s| s.to_string()).unwrap_or_default();
-
+            Ok(ref ev @ (Event::Text(_) | Event::GeneralRef(_))) => {
+                let text = crate::xml::whole_text(&mut reader, ev).unwrap_or_default();
+                if in_lookup && !text.is_empty() {
                     match current_element.as_str() {
                         "table-name" => {
                             current_table_name = TableName::from_str(&text);

@@ -13,7 +13,7 @@
 
 use uuid::Uuid;
 
-use super::model::{LegKind, Route, WaypointSet};
+use super::model::{rhumb, Leg, LegKind, Route, WaypointSet};
 use crate::geo::{self, LatLon, METRES_PER_NM};
 
 /// Following-level configuration.
@@ -50,6 +50,11 @@ pub struct Following {
     /// was beyond the mark by the new leg, that is the edit's doing: she has
     /// passed it once she is past it coming from here.
     seen_from: Option<LatLon>,
+    /// The nearest she has been to the mark she makes for, metres.
+    nearest_m: f64,
+    /// The mark in the crew's hand. Swept past the boat it is not reached,
+    /// and which side of it she is on says nothing yet.
+    pub held: Option<Uuid>,
 }
 
 /// A route is entered at its beginning: steered straight to its second mark,
@@ -116,7 +121,7 @@ fn places_before(now: &[Uuid], before: &[Uuid]) -> Vec<Option<usize>> {
     was
 }
 
-/// One update's answer: everything a helm or an autopilot needs.
+/// One update's answer: everything the crew steer by.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Guidance {
     pub leg: usize,
@@ -164,7 +169,15 @@ impl Following {
             done: false,
             last: None,
             seen_from: None,
+            nearest_m: f64::INFINITY,
+            held: None,
         })
+    }
+
+    /// The route begins where she was when it was looked for: she is on it.
+    pub fn under_way(mut self) -> Self {
+        self.start = ToStart::Reached;
+        self
     }
 
     /// The mark this follower is steering to, while the route still has it.
@@ -201,7 +214,7 @@ impl Following {
             _ => {
                 let Some(leg) = route.legs.get(self.leg) else { return };
                 if leg.to == mark {
-                    (self.done, self.seen_from) = (false, self.last);
+                    (self.done, self.seen_from, self.nearest_m) = (false, self.last, f64::INFINITY);
                 } else if leg.from == mark {
                     self.seen_from = self.seen_from.or(self.last);
                 }
@@ -211,7 +224,7 @@ impl Following {
 
     /// To the route's first mark, from where she is.
     fn make_for_the_start(&mut self) {
-        (self.leg, self.done) = (0, false);
+        (self.leg, self.done, self.nearest_m) = (0, false, f64::INFINITY);
         (self.start, self.seen_from) = (ToStart::From(self.last), self.last);
     }
 
@@ -223,7 +236,7 @@ impl Following {
         if self.start == ToStart::Unknown {
             return None;
         }
-        (self.last, self.seen_from) = (now.last, now.last);
+        (self.last, self.seen_from, self.nearest_m) = (now.last, now.last, f64::INFINITY);
         if self.target(route) == steered_to {
             self.seen_from = now.seen_from.or(now.last);
             self.done = now.done;
@@ -271,7 +284,7 @@ impl Following {
         let old = leg_of(before, self.leg);
         if turned {
             self.leg = route.legs.len().saturating_sub(self.leg + 1);
-            (self.done, self.seen_from) = (false, self.last);
+            (self.done, self.seen_from, self.nearest_m) = (false, self.last, f64::INFINITY);
             return;
         }
         let was = places_before(now, before);
@@ -295,7 +308,7 @@ impl Following {
         }
         let new = leg_of(now, self.leg);
         if new.1 != old.1 {
-            self.seen_from = self.last;
+            (self.seen_from, self.nearest_m) = (self.last, f64::INFINITY);
         } else if new.0 != old.0 {
             self.seen_from = self.seen_from.or(self.last);
         }
@@ -315,6 +328,7 @@ impl Following {
         let (off_m, _) = geo::range_bearing(first.position, position);
         let radius_nm = first.arrival_radius_nm.unwrap_or(self.config.default_arrival_radius_nm);
         // The first leg with a length says which way the route goes.
+        let second_held = self.held.is_some() && self.held == route.waypoints.get(1).copied();
         let onward = route.legs.iter().filter_map(|l| set.get(l.to)).find(|w| geo::distance_m(first.position, w.position) > 1.0);
         let short = |at: LatLon| {
             onward.is_some_and(|next| {
@@ -322,10 +336,13 @@ impl Following {
                 (geo::range_bearing(first.position, at).1 - ahead).cos() < 0.0
             })
         };
-        self.seen_from = self.seen_from.filter(|at| !short(*at));
-        let short_of_it = onward.is_some()
-            && off_m / METRES_PER_NM > radius_nm
-            && match self.seen_from {
+        if !second_held {
+            self.seen_from = self.seen_from.filter(|at| !short(*at));
+        }
+        let outside = onward.is_some() && off_m / METRES_PER_NM > radius_nm;
+        let short_of_it = self.held == Some(first.id)
+            || outside && match self.seen_from {
+                _ if second_held => true,
                 // Like any mark: until she is past it.
                 Some(at) => !passed_abeam(at, first.position, position),
                 None => short(position),
@@ -339,22 +356,22 @@ impl Following {
             _ => position,
         };
         self.start = ToStart::From(Some(from));
-        let (dtw_m, btw) = geo::range_bearing(position, first.position);
+        let (dtw_m, btw) = rhumb(position, first.position);
         let dtw_nm = dtw_m / METRES_PER_NM;
         Some(Guidance {
             leg: 0,
             from: first.id,
             to: first.id,
             to_name: first.name.clone(),
-            xte_nm: cross_track_nm(from, first.position, position),
+            xte_nm: rhumb_cross_track_nm(from, first.position, position),
             btw_deg: btw.to_degrees(),
             dtw_nm,
-            bod_deg: geo::range_bearing(from, first.position).1.to_degrees(),
+            bod_deg: rhumb(from, first.position).1.to_degrees(),
             vmg_kt: None,
             dtg_nm: dtw_nm + route.legs.iter().map(|l| l.distance_nm).sum::<f64>(),
             sog_kt: None,
             wp_plan_eta: None,
-            dest_plan_eta: route.legs.last().and_then(|l| l.plan.as_ref()).map(|p| p.eta),
+            dest_plan_eta: planned_arrival(&route.legs[self.leg..]),
             arrived: false,
             finished: false,
         })
@@ -385,15 +402,18 @@ impl Following {
         }
 
         // Advance through any arrival circles we are already inside.
-        let mut finished = false;
         loop {
             let leg = &route.legs[self.leg];
+            if self.held == Some(leg.to) {
+                break;
+            }
             let to = set.get(leg.to)?;
             let (dist_m, _) = geo::range_bearing(position, to.position);
             let radius_nm = to
                 .arrival_radius_nm
                 .unwrap_or(self.config.default_arrival_radius_nm);
             let last = self.leg + 1 >= route.legs.len();
+            self.nearest_m = self.nearest_m.min(dist_m);
             // `<=` written so that a distance that is not a number (a mark
             // with a broken position) never counts as arrival.
             let inside = dist_m / METRES_PER_NM <= radius_nm;
@@ -411,33 +431,37 @@ impl Following {
                             || passed_abeam(from.position, to.position, at)
                     })
                 };
-                self.seen_from = self.seen_from.filter(|at| beyond(*at));
-                let passed = !last
-                    && match self.seen_from {
-                        Some(at) => passed_abeam(at, to.position, position),
-                        None => beyond(position),
-                    };
+                let from_held = self.held == Some(leg.from);
+                if !from_held {
+                    self.seen_from = self.seen_from.filter(|at| beyond(*at));
+                }
+                let abeam = match self.seen_from {
+                    _ if from_held => false,
+                    Some(at) => passed_abeam(at, to.position, position),
+                    None => beyond(position),
+                };
+                let passed = !last && (abeam || self.at_the_next(route, set, position, dist_m));
                 if !passed {
                     break;
                 }
             } else if last {
-                finished = true;
                 self.done = true;
                 break;
             }
             self.leg += 1;
-            self.seen_from = None;
+            (self.seen_from, self.nearest_m) = (None, f64::INFINITY);
         }
 
         let leg = &route.legs[self.leg];
         let from = set.get(leg.from)?;
         let to = set.get(leg.to)?;
 
-        let (dtw_m, btw_rad) = geo::range_bearing(position, to.position);
-        let bod_rad = match leg.kind {
-            LegKind::GreatCircle => geo::range_bearing(from.position, to.position).1,
-            LegKind::RhumbLine => super::model::rhumb(from.position, to.position).1,
+        let measure = match leg.kind {
+            LegKind::GreatCircle => geo::range_bearing,
+            LegKind::RhumbLine => rhumb,
         };
+        let (dtw_m, btw_rad) = measure(position, to.position);
+        let bod_rad = measure(from.position, to.position).1;
         let btw_deg = btw_rad.to_degrees();
         let dtw_nm = dtw_m / METRES_PER_NM;
         let radius_nm = to
@@ -470,10 +494,67 @@ impl Following {
             dtg_nm,
             sog_kt,
             wp_plan_eta: leg.plan.as_ref().map(|p| p.eta),
-            dest_plan_eta: route.legs.last().and_then(|l| l.plan.as_ref()).map(|p| p.eta),
-            arrived: dtw_nm <= radius_nm,
-            finished,
+            dest_plan_eta: planned_arrival(&route.legs[self.leg..]),
+            arrived: geo::distance_m(position, to.position) / METRES_PER_NM <= radius_nm,
+            finished: self.done,
         })
+    }
+
+    /// Whether she is in the circle of the mark after this one, and has been
+    /// much nearer to this one than she is now. A sharp turn cut on the
+    /// inside never crosses the line through its mark; but a mark that lies
+    /// beside the way out, for the way home, is no such sign.
+    fn at_the_next(&self, route: &Route, set: &WaypointSet, position: LatLon, dist_m: f64) -> bool {
+        let next = route.legs.get(self.leg + 1).map(|l| l.to).filter(|m| self.held != Some(*m));
+        next.and_then(|m| set.get(m)).is_some_and(|next| {
+            let radius_nm = next.arrival_radius_nm.unwrap_or(self.config.default_arrival_radius_nm);
+            geo::distance_m(position, next.position) / METRES_PER_NM <= radius_nm && self.nearest_m < dist_m / 2.0
+        })
+    }
+}
+
+/// When the weather router has her at the end of these legs. A leg put in by
+/// hand has no plan, and the ones after it are then reached later.
+fn planned_arrival(legs: &[Leg]) -> Option<chrono::DateTime<chrono::Utc>> {
+    legs.iter().map(|l| l.plan.as_ref().map(|p| p.eta)).collect::<Option<Vec<_>>>()?.pop()
+}
+
+/// How long a position far from the last ones must stand to be believed.
+const SETTLED_S: i64 = 10;
+
+/// Tells a boat's way from a jump of the GPS: one wild position would put
+/// every mark before it behind her.
+#[derive(Debug, Default)]
+pub struct Steady {
+    good: Option<(LatLon, i64)>,
+    /// A position no boat could have reached, when it was last there, and
+    /// since when.
+    doubt: Option<(LatLon, i64, i64)>,
+}
+
+impl Steady {
+    /// Whether to go by this position, had at `now` (seconds).
+    pub fn believe(&mut self, at: LatLon, now: i64) -> bool {
+        let sailed = |from| super::logbook::sailed(from, (at, now)).is_some();
+        let since = match self.doubt {
+            _ if self.good.is_none_or(sailed) => now - SETTLED_S,
+            Some((place, last, since)) if sailed((place, last)) => since,
+            _ => now,
+        };
+        let settled = now - since >= SETTLED_S;
+        if settled {
+            (self.good, self.doubt) = (Some((at, now)), None);
+        } else {
+            self.doubt = Some((at, now, since));
+        }
+        settled
+    }
+
+    /// So many seconds go by.
+    #[cfg(test)]
+    pub fn later(&mut self, seconds: i64) {
+        self.good.iter_mut().for_each(|g| g.1 -= seconds);
+        self.doubt.iter_mut().for_each(|d| (d.1, d.2) = (d.1 - seconds, d.2 - seconds));
     }
 }
 
