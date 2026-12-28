@@ -497,7 +497,7 @@ const TOO_FAST_KN: f64 = 100.0;
 /// The distance from one recorded position to the next, metres; none if no
 /// boat goes that far in the time, so that the GPS jumped. Within 200 m it
 /// may only be two readings close together in time, or the clock put right.
-fn sailed(a: (LatLon, i64), b: (LatLon, i64)) -> Option<f64> {
+pub(super) fn sailed(a: (LatLon, i64), b: (LatLon, i64)) -> Option<f64> {
     let d = crate::geo::distance_m(a.0, b.0);
     let reach = TOO_FAST_KN * crate::geo::METRES_PER_NM / 3600.0 * (b.1 - a.1).max(0) as f64;
     (d <= reach.max(200.0)).then_some(d)

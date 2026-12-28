@@ -255,10 +255,16 @@ impl Core {
             });
         match started {
             Some((f, name)) => {
-                self.route_follow = Some(f);
+                // A better way begins where she was when it was looked for; from
+                // where she is now it has not been checked.
+                let offered = self.views.weather.reroute.as_ref().is_some_and(|o| o.route_id == Some(route_id));
+                self.route_follow = Some(if offered { f.under_way() } else { f });
                 // Followed from the start again: no Undo takes that back.
                 self.route_undo.iter_mut().for_each(|s| s.follow = None);
                 self.replanned_at = None;
+                if offered {
+                    self.look_again_soon();
+                }
                 // The card that asked whether to keep it has its answer; its
                 // × would now delete the route she sails by.
                 if self.views.weather.planned.as_ref().is_some_and(|p| p.route_id == route_id) {
@@ -267,7 +273,7 @@ impl Core {
                 // The better route on offer, taken from the list: it is
                 // no longer an offer, to be thrown away unanswered. One for
                 // the route followed before is.
-                if self.views.weather.reroute.as_ref().is_some_and(|o| o.route_id == Some(route_id)) {
+                if offered {
                     self.views.weather.reroute = None;
                 }
                 self.drop_reroute();
@@ -725,13 +731,9 @@ impl Core {
         self.views.routes.selected = None;
     }
 
-    /// Advance the follower with the latest fix and feed strip and pilot.
+    /// Advance the follower with the latest fix and feed the strip.
     pub(crate) fn update_route_following(&mut self) {
-        // A mark still in the hand is not where it is going to be: swept
-        // past the boat, it is not a mark reached.
-        if self.route_drag.as_ref().is_some_and(|d| d.moved) {
-            return;
-        }
+        let held = self.route_drag.as_ref().filter(|d| d.moved).map(|d| d.waypoint);
         // Compute everything with short borrows, then write to the UI.
         let update = {
             let (Some(follow), Some(store)) =
@@ -767,6 +769,14 @@ impl Core {
                 )));
                 return;
             };
+            let here = crate::geo::LatLon::new(lat, lon);
+            if !self.steady.believe(here, crate::clock::since_boot().as_secs() as i64) {
+                self.guidance_waiting(Some(format!(
+                    "Following {name} — the position jumped, waiting for it to settle"
+                )));
+                return;
+            }
+            follow.held = held;
             // Signal K is SI: m/s and radians. Guidance speaks knots/degrees.
             let sog_kt = self
                 .fleet
@@ -782,7 +792,7 @@ impl Core {
                 .update(
                     route,
                     &store.waypoints,
-                    crate::geo::LatLon::new(lat, lon),
+                    here,
                     sog_kt,
                     cog_deg,
                 )
@@ -796,7 +806,7 @@ impl Core {
         let finished = update.as_ref().is_none_or(|g| g.finished);
         self.views.routes.weather_routed = by_weather && !finished;
         let planning = self.views.weather.busy;
-        if due && !finished && !planning {
+        if due && !finished && !planning && held.is_none() {
             self.spawn_replan(false);
         }
         let Some(guidance) = update else {

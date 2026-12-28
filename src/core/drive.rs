@@ -39,7 +39,14 @@ impl Boat {
         self.core.fleet.apply(&crate::signalk::delta::parse(&json).unwrap());
     }
 
+    /// Some time later she is here.
     fn at(&mut self, p: LatLon) {
+        self.core.steady.later(100_000);
+        self.at_once(p);
+    }
+
+    /// The next moment the GPS says this.
+    fn at_once(&mut self, p: LatLon) {
         self.say("navigation.position", format!(r#"{{"latitude":{},"longitude":{}}}"#, p.lat, p.lon));
         self.core.poll();
     }
@@ -101,7 +108,17 @@ const HERE: LatLon = LatLon { lat: 56.0, lon: 11.0 };
 /// So many miles north and east of [`HERE`], reckoned on a flat sea: a minute
 /// of latitude is a mile.
 fn nm(north: f64, east: f64) -> LatLon {
-    LatLon::new(HERE.lat + north / 60.0, HERE.lon + east / 60.0 / HERE.lat.to_radians().cos())
+    let here = WATERS.with(|b| b.get());
+    LatLon::new(here.lat + north / 60.0, short_way(here.lon + east / 60.0 / here.lat.to_radians().cos()))
+}
+
+thread_local! {
+    /// Where [`nm`] counts from, for the same trips in other waters.
+    static WATERS: std::cell::Cell<LatLon> = const { std::cell::Cell::new(HERE) };
+}
+
+fn short_way(lon: f64) -> f64 {
+    (lon + 180.0).rem_euclid(360.0) - 180.0
 }
 
 const M: f64 = 1.0 / 1852.0;
@@ -421,7 +438,7 @@ fn planned(name: &str, points: &[LatLon]) -> crate::nav::wxroute::WxPlanned {
 /// Metres on a flat sea, by other sums than Manx's own.
 fn flat_m(a: LatLon, b: LatLon) -> f64 {
     let north = (b.lat - a.lat) * 60.0 * 1852.0;
-    let east = (b.lon - a.lon) * 60.0 * 1852.0 * a.lat.to_radians().cos();
+    let east = short_way(b.lon - a.lon) * 60.0 * 1852.0 * a.lat.to_radians().cos();
     north.hypot(east)
 }
 
@@ -1121,7 +1138,7 @@ fn sail_and_edit(seed: u64) {
                 let mark = place(&b, mark);
                 let far = flat_m(at, mark) / 1852.0;
                 let go = (0.3 / far.max(1e-9)).min(1.0);
-                at = LatLon::new(at.lat + (mark.lat - at.lat) * go, at.lon + (mark.lon - at.lon) * go);
+                at = LatLon::new(at.lat + (mark.lat - at.lat) * go, short_way(at.lon + short_way(mark.lon - at.lon) * go));
                 b.at(at);
                 let now = b.steering_to().unwrap();
                 let (was, is) = (list.iter().position(|m| Some(*m) == to).unwrap(), list.iter().position(|m| *m == now).unwrap());
@@ -1156,7 +1173,7 @@ fn sail_and_edit(seed: u64) {
             if k > 0 && k + 1 < list_now.len() {
                 let (from, mark) = (place(&b, list_now[k - 1]), place(&b, m));
                 let east = mark.lat.to_radians().cos();
-                let by = (mark.lat - from.lat) * (at.lat - mark.lat) + (mark.lon - from.lon) * (at.lon - mark.lon) * east * east;
+                let by = (mark.lat - from.lat) * (at.lat - mark.lat) + short_way(mark.lon - from.lon) * short_way(at.lon - mark.lon) * east * east;
                 if by > 0.0 && b.steering_to() == Some(list_now[k + 1]) {
                     rounded.insert(m);
                 }
@@ -1195,4 +1212,288 @@ fn whatever_is_done_to_her_route_she_sails_all_of_it_in_order() {
 #[ignore = "the same for longer"]
 fn whatever_is_done_to_her_route_for_longer() {
     (100..4000).for_each(sail_and_edit);
+}
+
+/// A mark is held while the GPS falls silent: the strip may not go on showing
+/// the bearing and distance of a minute ago as if they were live.
+#[test]
+fn a_held_mark_does_not_freeze_the_guidance() {
+    let (mut b, _, m) = under_way(&line(), &[nm(0.0, 0.0), nm(1.0, 0.0)]);
+    b.core.route_drag_begin(m[3]);
+    b.core.route_drag_move(nm(9.0, 1.0));
+    b.at(nm(2.0, 0.0));
+    let shown = b.core.views.routes.guidance.as_ref().map(|g| g.dtw_nm);
+    b.silence(60);
+    let silent = b.core.views.routes.guidance.as_ref().map(|g| g.dtw_nm);
+    assert!(shown.is_none_or(|d| (d - 1.0).abs() < 0.01) && silent.is_none(), "a mile off: {shown:?}, no GPS: {silent:?}");
+}
+
+/// She rounds a hairpin mark while a mark far ahead is held.
+#[test]
+fn a_hairpin_rounded_while_a_mark_is_held() {
+    let points = [nm(0.0, 0.0), nm(3.0, 0.0), nm(0.0, 1.0), nm(-3.0, 1.0)];
+    let (mut b, _, m) = under_way(&points, &[nm(0.0, 0.0), nm(2.7, 0.0)]);
+    b.core.route_drag_begin(m[3]);
+    b.core.route_drag_move(nm(-3.0, 2.0));
+    for p in [nm(2.95, 0.0), nm(3.0, 0.0), nm(2.7, 0.1)] {
+        b.at(p);
+    }
+    b.core.route_drag_end();
+    b.at(nm(2.4, 0.2));
+    assert_eq!(b.steering_to(), Some(m[2]));
+}
+
+/// One wild position, eight miles off, and the next is right again.
+#[test]
+fn one_wild_position_does_not_pass_marks() {
+    let points = [nm(0.0, 0.0), nm(3.0, 0.0), nm(3.0, 3.0), nm(6.0, 3.0), nm(6.0, 6.0)];
+    let (mut b, _, m) = under_way(&points, &[nm(0.0, 0.0), nm(1.0, 0.0)]);
+    b.at_once(nm(8.0, 8.0));
+    assert!(b.core.views.routes.guidance.is_none() && b.core.views.routes.guidance_waiting.is_some(), "it says so");
+    b.at_once(nm(1.01, 0.0));
+    assert_eq!(b.steering_to(), Some(m[1]), "three marks lie ahead of her");
+    // One that stays is where she is: the GPS had been wrong before.
+    b.at_once(nm(1.0, 2.0));
+    b.core.steady.later(12);
+    b.at_once(nm(1.0, 2.0));
+    assert_eq!(b.steering_to(), Some(m[1]));
+}
+
+/// At the end of the route she sails on into the harbour.
+#[test]
+fn a_route_completed_does_not_call_her_back() {
+    let (mut b, _, _) = under_way(&line(), &[nm(0.0, 0.0), nm(3.0, 0.0), nm(6.0, 0.0), nm(9.0, 0.0)]);
+    assert!(b.core.views.routes.guidance.as_ref().unwrap().finished);
+    b.at(nm(9.3, 0.0));
+    let g = b.core.views.routes.guidance.clone();
+    assert!(g.as_ref().is_none_or(|g| g.finished), "{g:?}");
+}
+
+/// The destination is taken out of the route on the last leg.
+#[test]
+fn the_destination_deleted_does_not_call_her_back() {
+    let (mut b, id, _) = under_way(&line(), &[nm(0.0, 0.0), nm(3.0, 0.0), nm(6.0, 0.0), nm(8.0, 0.0)]);
+    b.delete(id, 3);
+    b.at(nm(8.1, 0.0));
+    let g = b.core.views.routes.guidance.clone();
+    assert!(g.as_ref().is_none_or(|g| g.finished), "{g:?}");
+}
+
+/// The better way begins where she was when it was looked for; its first
+/// tack is away from the one she is on, and it is taken ten minutes later.
+#[test]
+fn a_better_way_does_not_send_her_back_to_where_she_was() {
+    use crate::nav::wxroute::Replanned;
+    let (mut b, id, _) = under_way(&line(), &[nm(0.0, 0.0), nm(1.0, 0.0)]);
+    let new = planned("better", &[nm(1.0, 0.0), nm(2.0, -3.0), nm(9.0, 0.0)]);
+    b.core.replanning = true;
+    b.core.take_replanned(id, Ok(Replanned::Better(Box::new(new), "sooner".into())));
+    // On the other tack, 45 degrees; the new leg lies 288.
+    b.at(nm(1.7, 0.7));
+    b.act(UiAction::RerouteTake);
+    let g = b.core.views.routes.guidance.clone().unwrap();
+    let followed = b.core.route_follow.as_ref().unwrap().route_id;
+    assert_eq!(g.to, b.marks(followed)[1], "{g:?}");
+}
+
+/// A sharp turn, cut on the inside just outside the circle.
+#[test]
+fn a_sharp_turn_cut_inside() {
+    let points = [nm(0.0, 0.0), nm(3.0, 0.0), nm(0.0, 1.0), nm(-3.0, 1.0)];
+    let (mut b, _, m) = under_way(&points, &[nm(0.0, 0.0), nm(2.7, 0.0), nm(2.88, 0.03), nm(2.7, 0.1), nm(1.5, 0.5), nm(0.0, 1.0), nm(-1.0, 1.0)]);
+    b.at(nm(-1.1, 1.0));
+    assert_eq!(b.steering_to(), Some(m[3]), "{:?}", b.core.views.routes.guidance);
+}
+
+/// Out and home again: the first mark of the way home lies beside the way
+/// out. She tacks through its circle, and still goes round the far one.
+#[test]
+fn a_mark_for_the_way_home_does_not_skip_the_far_one() {
+    let points = [nm(0.0, 0.0), nm(5.0, 0.0), nm(2.0, 0.05), nm(-2.0, 0.5)];
+    let (mut b, _, m) = under_way(&points, &[nm(0.0, 0.0), nm(1.5, -0.3), nm(2.2, 0.4), nm(1.95, 0.05), nm(2.0, 0.05), nm(4.0, 0.2)]);
+    assert_eq!(b.steering_to(), Some(m[1]));
+    b.at(nm(5.0, 0.05));
+    assert_eq!(b.steering_to(), Some(m[2]));
+}
+
+/// Abeam of a mark, 0.2 miles off; it is put a cable back; she sails on.
+#[test]
+fn a_mark_moved_a_little_back_does_not_hold_her_for_good() {
+    let points = [nm(0.0, 0.0), nm(3.0, 0.0), nm(6.0, -3.0), nm(9.0, -3.0)];
+    let (mut b, _, m) = under_way(&points, &[nm(0.0, 0.0), nm(1.0, -0.1), nm(2.98, -0.2)]);
+    b.drag(m[1], nm(2.9, 0.0));
+    for p in [nm(3.2, -0.3), nm(4.5, -1.6), nm(6.0, -3.0), nm(7.0, -3.0)] {
+        b.at(p);
+    }
+    assert_eq!(b.steering_to(), Some(m[3]), "{:?}", b.core.views.routes.guidance);
+}
+
+/// The copy of the server's route, with these places, followed so far.
+fn fetched_again(first: &[LatLon], sailed: &[LatLon], then: &[LatLon]) -> (usize, Option<LatLon>) {
+    use super::plans::RouteNetEvent;
+    use crate::nav::model::{Route, Waypoint};
+    let mut b = Boat::new();
+    let rid = uuid::Uuid::new_v4();
+    let fetched = |points: &[LatLon]| {
+        let mut r = Route::new("theirs");
+        r.id = rid;
+        let marks: Vec<_> = points.iter().enumerate().map(|(i, p)| Waypoint::new(format!("WP {}", i + 1), p.lat, p.lon)).collect();
+        r.waypoints = marks.iter().map(|w| w.id).collect();
+        RouteNetEvent::Fetched(vec![(r, marks)])
+    };
+    let tx = b.core.route_net_sender();
+    for points in [&first[..2], first] {
+        tx.send(fetched(points)).unwrap();
+        b.core.poll();
+    }
+    let copy = b.core.route_store.as_ref().unwrap().routes().find(|r| r.name.ends_with("(Signal K)")).unwrap().id;
+    b.at(sailed[0]);
+    b.act(UiAction::RouteActivate { route_id: copy });
+    sailed.iter().for_each(|p| b.at(*p));
+    tx.send(fetched(then)).unwrap();
+    b.core.poll();
+    b.at(*sailed.last().unwrap());
+    let to = b.steering_to().unwrap();
+    let at = b.core.route_store.as_ref().unwrap().waypoints.get(to).unwrap().position;
+    (b.marks(copy).iter().position(|m| *m == to).unwrap(), Some(at))
+}
+
+#[test]
+fn two_marks_behind_her_swapped_on_the_server() {
+    let p: Vec<_> = (0..5).map(|k| nm(3.0 * k as f64, (k % 2) as f64)).collect();
+    let (i, at) = fetched_again(&p, &[p[0], p[1], p[2], nm(7.5, 0.5)], &[p[0], p[2], p[1], p[3], p[4]]);
+    assert_eq!((i, at), (3, Some(p[3])));
+}
+
+#[test]
+fn turned_round_on_the_server() {
+    let p: Vec<_> = (0..4).map(|k| nm(3.0 * k as f64, (k % 2) as f64)).collect();
+    let back: Vec<_> = p.iter().rev().copied().collect();
+    let (_, at) = fetched_again(&p, &[p[0], p[1], nm(4.5, 0.5)], &back);
+    assert_eq!(at, Some(p[1]), "back along the leg she is on");
+}
+
+/// 120 miles along 56 N: the line drawn and checked is the parallel, course
+/// 090. Steered by the bearing shown she stays on it.
+#[test]
+fn the_bearing_shown_keeps_her_on_the_line() {
+    let points = [nm(0.0, 0.0), nm(0.0, 120.0)];
+    let (mut b, _, _) = under_way(&points, &[nm(0.0, 0.0), nm(0.0, 0.2)]);
+    let (mut at, mut worst) = (nm(0.0, 0.2), 0f64);
+    let first = b.core.views.routes.guidance.as_ref().unwrap().btw_deg;
+    for _ in 0..119 {
+        let g = b.core.views.routes.guidance.clone().unwrap();
+        worst = worst.max((at.lat - 56.0).abs() * 60.0);
+        let c = g.btw_deg.to_radians();
+        at = LatLon::new(at.lat + c.cos() / 60.0, at.lon + c.sin() / 60.0 / at.lat.to_radians().cos());
+        b.at(at);
+    }
+    assert!(worst < 0.1, "bearing {first:.1}, {worst:.2} miles off the parallel");
+}
+
+/// The random trips in other waters: both sides of the date line, the
+/// equator, south, and far north.
+#[test]
+fn the_same_trips_in_other_waters() {
+    let mut failed = Vec::new();
+    for (lat, lon) in [(0.0, 179.97), (-17.0, 179.95), (-0.05, -0.05), (-45.0, 170.0), (70.0, 179.9), (78.0, 15.0)] {
+        let bad = (1..=60).filter(|&seed| {
+            std::panic::catch_unwind(|| {
+                WATERS.with(|b| b.set(LatLon::new(lat, lon)));
+                sail_and_edit(seed);
+            }).is_err()
+        }).collect::<Vec<_>>();
+        if !bad.is_empty() { failed.push((lat, lon, bad)); }
+    }
+    WATERS.with(|b| b.set(HERE));
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
+/// Passing her marks up to half a mile wide, she is given each in turn,
+/// whatever is done meanwhile to a mark far ahead or far behind, or to
+/// another route. (No turn is sharper than square.)
+#[test]
+fn marks_passed_wide_while_others_are_edited() {
+    for seed in 1..=300u64 {
+        let mut dice = Dice(seed * 6_364_136_223 + 11);
+        let points: Vec<_> = (0..8).map(|k| nm(3.0 * k as f64, dice.between(-1.0, 1.0))).collect();
+        let (mut b, id, m) = under_way(&points, &[points[0]]);
+        for step in 0..100 {
+            let north = 0.2 * step as f64 + 0.1;
+            let k = (north / 3.0) as usize + 1;
+            // Between this mark's line and the last one's, clear of both.
+            if k > 5 { break; }
+            let part = north - 3.0 * (k - 1) as f64;
+            let e = |i: usize| (points[i].lon - points[0].lon) * 60.0 * points[0].lat.to_radians().cos() + 0.0;
+            let on = e(k - 1) + (e(k) - e(k - 1)) * part / 3.0;
+            let east = on + dice.between(-0.5, 0.5);
+            let first = (points[0].lon - HERE.lon) * 60.0 * HERE.lat.to_radians().cos();
+            b.at(nm(north, first + east));
+            match dice.roll(6) {
+                0 => b.drag(m[7], nm(21.0, dice.between(-1.0, 1.0))),
+                1 => b.add(nm(24.0, dice.between(-1.0, 1.0))),
+                2 if b.marks(id).len() > 8 => b.delete(id, 8),
+                3 if b.core.views.routes.undo.is_some() => b.act(UiAction::RouteWaypointUndo),
+                _ => {}
+            }
+            if (0.6..2.4).contains(&part) {
+                assert_eq!(b.steering_to(), Some(m[k]), "seed {seed} step {step} mark {k}");
+                let g = b.core.views.routes.guidance.as_ref().unwrap();
+                let off = (on - east) * -1.0;
+                assert!((g.xte_nm - off * (1.0 / (1.0 + ((e(k) - e(k - 1)) / 3.0).powi(2)).sqrt())).abs() < 0.01, "seed {seed}: {} for {off}", g.xte_nm);
+            }
+        }
+    }
+}
+
+/// The mark she makes for is dragged in another route that shares it, and
+/// that route is deleted: she goes to the mark where it now is.
+#[test]
+fn a_mark_shared_with_another_route() {
+    let mut b = Boat::new();
+    let (one, two) = (b.draw(&line()), b.draw(&[HERE]));
+    let m = b.marks(one);
+    b.core.edit_route(two, |r| { r.waypoints = vec![m[2], m[1]]; true });
+    b.at(HERE);
+    b.act(UiAction::RouteActivate { route_id: one });
+    b.at(nm(1.0, 0.0));
+    b.act(UiAction::RouteEdit { route_id: Some(two) });
+    b.drag(m[1], nm(0.5, 0.5));
+    assert_eq!(b.steering_to(), Some(m[1]));
+    b.act(UiAction::RouteDelete { route_id: two });
+    assert_eq!(b.steering_to(), Some(m[1]));
+    b.at(nm(0.5, 0.5));
+    assert_eq!(b.steering_to(), Some(m[2]));
+}
+
+/// A weather route is made 16 miles longer by hand, far ahead: the arrival
+/// planned for the end of the short one is not that of the long one.
+#[test]
+fn a_detour_ahead_does_not_keep_the_old_arrival() {
+    use crate::nav::model::{LegPlan, PointOfSail, TackState};
+    let mut p = planned("wx", &line());
+    let start = chrono::Utc::now();
+    for (i, leg) in p.route.legs.iter_mut().enumerate() {
+        leg.plan = Some(LegPlan {
+            eta: start + chrono::Duration::minutes(30 * (i as i64 + 1)),
+            twa_deg: 90.0, tws_kt: 12.0, point_of_sail: PointOfSail::BeamReach, expected_stw_kt: 6.0, tack_state: TackState::Port,
+        });
+    }
+    let mut b = Boat::new();
+    b.core.ensure_route_store();
+    let id = p.route.id;
+    let store = b.core.route_store.as_mut().unwrap();
+    p.waypoints.into_iter().for_each(|w| { store.waypoints.insert(w); });
+    store.upsert_route(p.route).unwrap();
+    b.at(HERE);
+    b.act(UiAction::RouteActivate { route_id: id });
+    b.act(UiAction::RouteEdit { route_id: Some(id) });
+    let before = b.core.views.routes.guidance.clone().unwrap();
+    // A mark eight miles to the side, put into the second leg.
+    let extra = b.draw(&[nm(4.5, 8.0)]);
+    let far = b.marks(extra)[0];
+    b.core.edit_route(id, |r| { r.waypoints.insert(2, far); true });
+    let after = b.core.views.routes.guidance.clone().unwrap();
+    assert!(after.dtg_nm > before.dtg_nm + 13.0, "{} {}", before.dtg_nm, after.dtg_nm);
+    assert!(after.dest_plan_eta.is_none() || after.dest_plan_eta > before.dest_plan_eta, "{} NM more, arrival still {:?}", after.dtg_nm - before.dtg_nm, after.dest_plan_eta);
 }

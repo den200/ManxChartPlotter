@@ -61,6 +61,7 @@ pub struct Core {
     pub(crate) route_store: Option<crate::nav::RouteStore>,
     /// Active-route following state, when a route is activated.
     pub(crate) route_follow: Option<crate::nav::Following>,
+    pub(crate) steady: crate::nav::Steady,
     /// Results coming back from route network jobs (Signal K PUT/GET).
     pub(crate) route_net_rx: Option<std::sync::mpsc::Receiver<RouteNetEvent>>,
     pub(crate) route_net_tx: Option<std::sync::mpsc::Sender<RouteNetEvent>>,
@@ -165,6 +166,7 @@ impl Core {
             fleet: Default::default(),
             route_store: None,
             route_follow: None,
+            steady: Default::default(),
             route_net_rx: None,
             route_net_tx: None,
             chart_root: None,
@@ -559,7 +561,7 @@ impl Core {
             UiAction::ReplanNow => self.spawn_replan(true),
             UiAction::RerouteTake => {
                 let old = self.route_follow.as_ref().map(|f| f.route_id);
-                let new = self.views.weather.reroute.take().and_then(|r| r.route_id);
+                let new = self.views.weather.reroute.as_ref().and_then(|r| r.route_id);
                 if let Some(new) = new {
                     self.activate_route(new);
                     if let Some(old) = old {
@@ -568,6 +570,7 @@ impl Core {
                     self.refresh_route_rows();
                     self.needs_redraw = true;
                 }
+                self.views.weather.reroute = None;
             }
             UiAction::RerouteKeep => self.drop_reroute(),
             UiAction::PlanUnderCable => {
