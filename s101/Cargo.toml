@@ -8,7 +8,7 @@ license = "MPL-2.0"
 publish = false
 
 [dependencies]
-quick-xml = "0.31"
+quick-xml = "0.41"
 # S-100 Part 13 defines the rules' language as Lua 5.1. Built from its bundled
 # C source, so nothing has to be installed.
 mlua = { version = "0.12", default-features = false, features = ["lua51", "vendored"] }

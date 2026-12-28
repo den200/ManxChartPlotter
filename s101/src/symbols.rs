@@ -59,7 +59,7 @@ pub struct Pattern {
 
 fn attribute(tag: &BytesStart, name: &str) -> Option<String> {
     let a = tag.try_get_attribute(name).ok()??;
-    Some(a.unescape_value().ok()?.into_owned())
+    Some(a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.into_owned())
 }
 
 /// The straight lines of an SVG path: `M`, `L`, `h` and `Z`.
@@ -240,7 +240,6 @@ fn where_is(p: Point, paths: &[Vec<Point>]) -> (bool, f64) {
 /// `reference` or that of its parent, and the text.
 fn texts(xml: &str) -> Result<Vec<(String, String)>, String> {
     let mut reader = quick_xml::Reader::from_str(xml);
-    reader.trim_text(true);
     let (mut out, mut open) = (Vec::new(), Vec::<String>::new());
     loop {
         match reader.read_event().map_err(|e| e.to_string())? {
@@ -259,8 +258,11 @@ fn texts(xml: &str) -> Result<Vec<(String, String)>, String> {
             Event::End(tag) if tag.name().as_ref() != b"pen" => {
                 open.pop();
             }
-            Event::Text(text) => {
-                let text = text.unescape().map_err(|e| e.to_string())?.into_owned();
+            ref ev @ (Event::Text(_) | Event::GeneralRef(_)) => {
+                let text = crate::xml::whole_text(&mut reader, ev).map_err(|e| e.to_string())?;
+                if text.is_empty() {
+                    continue;
+                }
                 let tail = open[open.len().saturating_sub(2)..].join("/");
                 out.push((tail, text));
             }

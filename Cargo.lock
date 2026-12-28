@@ -3347,7 +3347,7 @@ name = "s101"
 version = "0.1.0"
 dependencies = [
  "mlua",
- "quick-xml 0.31.0",
+ "quick-xml",
 ]
 
 [[package]]

@@ -9,6 +9,8 @@
 //! class and attribute behind each S-101 one, and the Portrayal Catalogue
 //! holds the rules. `tools/fetch_s101.sh` downloads both.
 
+#[path = "../../src/xml.rs"]
+mod xml;
 mod adapter;
 mod catalogue;
 mod drawing;

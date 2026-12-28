@@ -53,7 +53,7 @@ impl Catalogue {
     pub fn parse(xml: &str) -> Result<Self, String> {
         let mut out = Self::default();
         let mut reader = quick_xml::Reader::from_str(xml);
-        reader.trim_text(true).expand_empty_elements(true);
+        reader.config_mut().expand_empty_elements = true;
         // The elements around the present one, inside an entry.
         let mut path: Vec<String> = Vec::new();
         let mut entry: Option<Entry> = None;
@@ -99,14 +99,17 @@ impl Catalogue {
                     }
                     path.push(name);
                 }
-                Event::Text(text) => {
+                ref ev @ (Event::Text(_) | Event::GeneralRef(_)) => {
+                    let text = crate::xml::whole_text(&mut reader, ev).map_err(|e| format!("feature catalogue: {e}"))?;
                     let Some(e) = &mut entry else { continue };
-                    let text = text.unescape().map_err(|e| format!("feature catalogue: {e}"))?;
+                    if text.is_empty() {
+                        continue;
+                    }
                     let path: Vec<&str> = path.iter().map(String::as_str).collect();
                     match path[..] {
-                        ["code"] => e.code = text.into_owned(),
-                        ["alias"] => e.aliases.push(text.into_owned()),
-                        ["valueType"] => e.value_type = text.into_owned(),
+                        ["code"] => e.code = text,
+                        ["alias"] => e.aliases.push(text),
+                        ["valueType"] => e.value_type = text,
                         ["attributeBinding" | "subAttributeBinding", "multiplicity", bound] => {
                             let (Some(b), Ok(n)) = (e.bindings.last_mut(), text.parse::<u32>()) else { continue };
                             match bound {
