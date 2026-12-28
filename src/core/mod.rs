@@ -256,6 +256,7 @@ impl Core {
         let heard = self.poll_signalk();
         self.update_route_following();
         self.drain_route_net();
+        self.keep_followed();
         self.update_watch();
         heard
     }

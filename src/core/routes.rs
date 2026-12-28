@@ -153,7 +153,6 @@ impl Core {
         };
         let ui = &self.views;
         let active = ui.routes.active;
-        let active_leg = self.route_follow.as_ref().and_then(|f| f.leg());
         store
             .routes()
             .filter(|r| {
@@ -192,12 +191,14 @@ impl Core {
                     })
                     .collect();
                 let editing = ui.routes.editing == Some(r.id);
+                let sailed = self.route_follow.as_ref().filter(|_| is_active).and_then(|f| f.sailed_to(r, &store.waypoints));
                 crate::render::ui_routes::RouteDisplay {
                     name: r.name.clone(),
                     editing,
                     selected: ui.routes.selected.filter(|_| editing),
                     is_active,
-                    active_leg: is_active.then(|| active_leg).flatten(),
+                    active_leg: sailed.map(|s| s.0),
+                    abeam: sailed.and_then(|s| s.1),
                     points,
                 }
             })
@@ -287,6 +288,27 @@ impl Core {
             }
         }
         self.refresh_route_rows();
+    }
+
+    /// Go on with the route followed when Manx last ran.
+    pub(crate) fn restore_followed(&mut self) {
+        let Some(kept) = self.watch.followed else { return };
+        self.activate_route(kept.route);
+        let route = self.route_store.as_ref().and_then(|s| s.route(kept.route));
+        if let (Some(follow), Some(route)) = (self.route_follow.take(), route) {
+            self.route_follow = Some(follow.restored(route, kept));
+        }
+    }
+
+    /// Keep which route is followed, and how far, for a restart.
+    pub(crate) fn keep_followed(&mut self) {
+        let route = |id| self.route_store.as_ref()?.route(id);
+        let now = self.route_follow.as_ref().and_then(|f| f.kept(route(f.route_id)?));
+        // Not for a capture, which shows the boat of its own run.
+        if now != self.watch.followed && std::env::var_os("MANX_SHOT").is_none() {
+            self.watch.followed = now;
+            self.save_watch();
+        }
     }
 
     /// Rebuild the routes window's table from the store.
